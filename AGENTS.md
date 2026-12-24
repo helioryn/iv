@@ -77,3 +77,10 @@ tight, review early/pre-alpha packages carefully, and follow `~/Projects/studio/
 for any UI. **Boundary:** Blood crypto/TLS (`std.crypto`, `tls`, `jwt`, `bls`, `kzg`, `merkle`,
 `secp256k1` and anything built on them) stays out (unaudited). Network/HTTP beyond loopback, public
 serving/publishing, releases, money, secrets still owner-required.
+
+## Naming rule (owner 2026-12-24)
+
+This is the blood project: **never use "Studio" or "Floor"** in IV branding, visuals, UI labels, copy or
+docs — keep everything in relation to the **IV**: IV, The Drip, the bag, drip rate, bag level, dose,
+infusion, vein, cells, bloodstream. (The bag mockup reads "IV"; the live view is "IV / The Drip", not
+"The Floor"; the agents are the roster cells in the bloodstream.)
