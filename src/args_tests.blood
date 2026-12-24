@@ -1,0 +1,36 @@
+namespace iv.tests_args
+
+test "parses drip arguments" {
+    let args: Vec<str> = ["drip", "--task", "T-20260115-001", "--budget", "900", "--out", "out", "--source", "/studio"]
+    let cmd = cli.parse<iv.args.Command>(args)?
+    match cmd {
+        iv.args.Command.Drip(d) => {
+            assert d.task == "T-20260115-001"
+            assert d.budget == "900"
+            assert d.out == "out"
+            assert d.source == "/studio"
+        },
+    }
+}
+
+test "defaults apply when optional flags are omitted" {
+    let args: Vec<str> = ["drip", "--task", "T-1", "--budget", "10"]
+    let cmd = cli.parse<iv.args.Command>(args)?
+    match cmd {
+        iv.args.Command.Drip(d) => {
+            assert d.task == "T-1"
+            assert d.budget == "10"
+            assert d.out == "context-pack"
+            assert d.source == ""
+        },
+    }
+}
+
+test "budget parsing accepts digits only" {
+    assert iv.args.parse_budget("0") is .Some(0)
+    assert iv.args.parse_budget("4000") is .Some(4000)
+    assert iv.args.parse_budget("") is .None
+    assert iv.args.parse_budget("-5") is .None
+    assert iv.args.parse_budget("12abc") is .None
+    assert iv.args.parse_budget("99999999999999999999") is .None
+}

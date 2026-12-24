@@ -1,0 +1,242 @@
+/// Small pure text helpers shared by the ingest readers, ranking and renderers.
+namespace iv.textutil
+
+/// ASCII lowercase (non-ASCII bytes are preserved unchanged).
+pub fn ascii_lower(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c >= 'A' && c <= 'Z' {
+            b.push_byte(c + 32)
+        } else {
+            b.push_byte(c)
+        }
+    }
+    b.to_str() ?? s.clone()
+}
+
+priv fn is_word_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+/// Word-boundary, case-insensitive token match: `"live"` matches `"live 1.1.3"` but not
+/// `"deliver"`, and `"approved"` does not match inside `"unapproved"`.
+pub fn contains_token_ci(haystack: str, token: str) -> bool {
+    let h = ascii_lower(haystack)
+    let t = ascii_lower(token)
+    if t.is_empty() || t.len() > h.len() {
+        return false
+    }
+    let last = h.len() - t.len()
+    let i = 0
+    while i <= last {
+        let k = 0
+        let matched = true
+        while k < t.len() {
+            if h.byte(i + k) != t.byte(k) {
+                matched = false
+                break
+            }
+            k += 1
+        }
+        if matched {
+            let left_ok = i == 0 || !is_word_byte(h.byte(i - 1))
+            let right_pos = i + t.len()
+            let right_ok = right_pos >= h.len() || !is_word_byte(h.byte(right_pos))
+            if left_ok && right_ok {
+                return true
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+/// Truncate text at a char boundary, appending `...` only when something was cut.
+pub fn limit(s: str, max: u64) -> str {
+    if s.len() <= max {
+        return s.clone()
+    }
+    let cut = s.floor_char_boundary(max)
+    "${s[..cut]}..."
+}
+
+/// Collapse runs of ASCII whitespace into single spaces and trim the ends.
+pub fn collapse_ws(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let pending = false
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == 32 || c == 9 || c == 10 || c == 13 {
+            if out.len() > 0 {
+                pending = true
+            }
+        } else {
+            if pending {
+                out.push_byte(32)
+                pending = false
+            }
+            out.push_byte(c)
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+pub fn is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+pub fn is_hex_byte(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')
+}
+
+/// Last path component.
+pub fn basename(path: str) -> str {
+    let parts = path.split("/")
+    if parts.len() == 0 {
+        return path.clone()
+    }
+    parts[parts.len() - 1].clone()
+}
+
+/// Basename without a trailing `.md`.
+pub fn basename_no_md(path: str) -> str {
+    let name = basename(path)
+    if name.ends_with(".md") && name.len() >= 3 {
+        return name[..name.len() - 3].clone()
+    }
+    name
+}
+
+/// First line of `text`, or `""`.
+pub fn first_line(text: str) -> str {
+    let lines = text.lines()
+    if lines.len() == 0 {
+        return ""
+    }
+    lines[0].trim()
+}
+
+/// Expand a leading `~/` (or bare `~`) against `home`.
+pub fn expand_home(path: str, home: str) -> str {
+    if path == "~" {
+        return home.clone()
+    }
+    if path.starts_with("~/") {
+        return "${home}/${path[2..]}"
+    }
+    path.clone()
+}
+
+/// Zero-pad a small number to four digits (`F0001`-style fact ids).
+pub fn pad4(n: u64) -> str {
+    let s = ""
+    std.text.push_u64(mut s, n)
+    if s.len() == 1 {
+        return "000${s}"
+    }
+    if s.len() == 2 {
+        return "00${s}"
+    }
+    if s.len() == 3 {
+        return "0${s}"
+    }
+    s
+}
+
+/// Common English function words excluded from task keyword extraction.
+priv fn is_stopword(w: str) -> bool {
+    let stops: Vec<str> = [
+        "the", "and", "for", "with", "from", "that", "this", "into", "over", "under", "onto",
+        "via", "each", "not", "are", "was", "were", "has", "have", "had", "its", "our", "your",
+        "their", "all", "any", "only", "when", "then", "than", "also", "more", "most", "less",
+        "new", "one", "two", "but", "can", "will", "should", "would", "could", "about", "after",
+        "before", "every", "other", "some", "such", "them", "they", "these", "those", "what",
+        "which", "while", "within", "without", "per", "out", "off", "yes", "use", "using", "used",
+        "add", "added", "run", "runs", "make", "made", "keep", "keeps", "kept", "still", "just",
+        "now", "here", "there", "how", "why", "who", "may", "might", "must", "need", "needs",
+        "needed", "where", "to", "of", "on", "in", "by", "is", "it", "as", "at", "be", "or",
+        "an", "if", "no", "so", "we", "do", "up", "id", "ids", "a", "i",
+    ]
+    let low = ascii_lower(w)
+    if low.len() < 2 {
+        return true
+    }
+    for i in 0..stops.len() {
+        if low == stops[i] {
+            return true
+        }
+    }
+    false
+}
+
+/// Extract lowercase keyword tokens from `text` (word characters, at least 2 chars, no
+/// stopwords, no pure digits, unique in first-seen order, at most `max`).
+pub fn keywords(text: str, max: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let seen = Set.new<str>()
+    let cur = std.bytes.Bytes.with_capacity(32)
+    for i in 0..=text.len() {
+        let is_word = i < text.len() && is_word_byte(text.byte(i))
+        if is_word {
+            let b = text.byte(i)
+            if b >= 'A' && b <= 'Z' {
+                cur.push_byte(b + 32)
+            } else {
+                cur.push_byte(b)
+            }
+        } else if cur.len() > 0 {
+            let w = cur.to_str() ?? ""
+            cur.clear()
+            let all_digits = true
+            for k in 0..w.len() {
+                if !is_digit(w.byte(k)) {
+                    all_digits = false
+                }
+            }
+            if !all_digits && !is_stopword(w) && out.len() < max {
+                if seen.insert(w.clone()) {
+                    out.push(w)
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Extract task ids (`T-YYYYMMDD-NNN`) from `text` in first-seen order, excluding `exclude`.
+pub fn task_ids(text: str, exclude: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let seen = Set.new<str>()
+    let i: u64 = 0
+    while i + 4 < text.len() {
+        if text.byte(i) == 'T' && text.byte(i + 1) == '-' && is_digit(text.byte(i + 2)) {
+            let had_left = i == 0 || !is_word_byte(text.byte(i - 1))
+            let j: u64 = i + 2
+            let digits: u64 = 0
+            while j < text.len() && digits < 8 && is_digit(text.byte(j)) {
+                digits += 1
+                j += 1
+            }
+            let end: u64 = j
+            let ok_prefix = had_left && digits == 8 && end < text.len() && text.byte(end) == '-'
+            if ok_prefix {
+                end += 1
+                let num_start: u64 = end
+                while end < text.len() && end - num_start < 4 && is_digit(text.byte(end)) {
+                    end += 1
+                }
+                let ok_right = end > num_start
+                    && (end >= text.len() || !is_word_byte(text.byte(end)))
+                if ok_right {
+                    let id = text[i..end].clone()
+                    if id != exclude && seen.insert(id.clone()) {
+                        out.push(id)
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    out
+}

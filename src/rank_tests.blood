@@ -1,0 +1,204 @@
+namespace iv.tests_rank
+
+fn fixture(rel: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text("fixtures/studio/$rel")?
+}
+
+fn read_fixtures() -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let files: Vec<str> = [
+        "work/ledger.md",
+        "work/decisions.md",
+        "work/tasks/T-20260115-001.md",
+        "work/tasks/T-20260115-002.md",
+        "work/tasks/T-20260114-099.md",
+        "work/features/alpha.md",
+        "work/knowledge/alpha-notes.md",
+        "work/notes/fixture-note.md",
+        "docs/guide.md",
+        "scripts/demo.mjs",
+    ]
+    let texts: Vec<str> = []
+    for i in 0..files.len() {
+        texts.push(fixture(files[i])?)
+    }
+    texts
+}
+
+priv fn seed(texts: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let files: Vec<str> = [
+        "work/ledger.md",
+        "work/decisions.md",
+        "work/tasks/T-20260115-001.md",
+        "work/tasks/T-20260115-002.md",
+        "work/tasks/T-20260114-099.md",
+        "work/features/alpha.md",
+        "work/knowledge/alpha-notes.md",
+        "work/notes/fixture-note.md",
+        "docs/guide.md",
+        "scripts/demo.mjs",
+    ]
+    std.sys.Fs.make_dir_all("/studio/work/tasks")?
+    std.sys.Fs.make_dir_all("/studio/work/features")?
+    std.sys.Fs.make_dir_all("/studio/work/knowledge")?
+    std.sys.Fs.make_dir_all("/studio/work/notes")?
+    std.sys.Fs.make_dir_all("/studio/docs")?
+    std.sys.Fs.make_dir_all("/studio/scripts")?
+    for i in 0..files.len() {
+        std.sys.write_text("/studio/${files[i]}", texts[i].clone())?
+    }
+}
+
+test "task context finds title, keywords and cross references" {
+    let texts = provide { std.sys.Host } { read_fixtures()? }
+    let log = provide { std.sys.Host } { std.sys.Fs.read_text("fixtures/gitlog.txt")? }
+    provide { std.sys.MemFs } {
+        seed(texts)?
+        let c = iv.collect.collect_local("/studio", "/home/test")
+        c.available = true
+        iv.collect.add_commits(mut c, log)
+        let ctx = iv.rank.context(c, "T-20260115-001")
+        assert ctx.found
+        assert ctx.target_path == "work/tasks/T-20260115-001.md"
+        assert ctx.title.contains("Fixture context drip")
+        assert ctx.keywords.contains("context")
+        assert ctx.keywords.contains("drip")
+        assert ctx.keywords.contains("receipt")
+        assert ctx.ref_ids.len() == 1
+        assert ctx.ref_ids[0] == "T-20260115-002"
+        let unknown = iv.rank.context(c, "T-20990101-001")
+        assert !unknown.found
+        assert unknown.title == ""
+        assert unknown.target_path == ""
+    }
+}
+
+test "ranking prefers target task, mentions, keywords and cross references" {
+    let texts = provide { std.sys.Host } { read_fixtures()? }
+    let log = provide { std.sys.Host } { std.sys.Fs.read_text("fixtures/gitlog.txt")? }
+    provide { std.sys.MemFs } {
+        seed(texts)?
+        let c = iv.collect.collect_local("/studio", "/home/test")
+        c.available = true
+        iv.collect.add_commits(mut c, log)
+        let ranked = iv.rank.rank(c, "T-20260115-001")
+        let facts = ranked.facts
+        assert facts.len() > 10
+        for i in 1..facts.len() {
+            assert facts[i - 1].score >= facts[i].score
+            assert facts[i].id == "F${iv.textutil.pad4(i + 1)}"
+        }
+        assert facts[0].receipt.path == "work/tasks/T-20260115-001.md"
+        assert facts[0].reason.contains("target task file")
+        let has_ledger_mention = false
+        let has_decision_mention = false
+        let has_feature_mention = false
+        let has_commit_mention = false
+        let has_cross_ref = false
+        let has_keyword = false
+        let has_zero = false
+        for i in 0..facts.len() {
+            let f = facts[i].clone()
+            if f.reason.contains("ledger row for task") {
+                has_ledger_mention = true
+            }
+            if f.reason.contains("decision mentions task") {
+                has_decision_mention = true
+            }
+            if f.reason.contains("feature map mentions task") {
+                has_feature_mention = true
+            }
+            if f.reason.contains("commit mentions task") {
+                has_commit_mention = true
+            }
+            if f.reason.contains("cross-ref T-20260115-002") {
+                has_cross_ref = true
+            }
+            if f.reason.contains("keywords:") {
+                has_keyword = true
+            }
+            if f.score == 0 {
+                has_zero = true
+                if f.omitted_reason == "duplicate" {
+                    assert f.omitted_reason == "duplicate"
+                } else {
+                    assert f.omitted_reason == "excluded_unnecessary"
+                }
+            }
+        }
+        assert has_ledger_mention && has_decision_mention && has_feature_mention
+        assert has_commit_mention && has_cross_ref && has_keyword
+        assert has_zero
+        let first_zero: u64 = facts.len()
+        for i in 0..facts.len() {
+            if facts[i].score == 0 {
+                first_zero = i
+                break
+            }
+        }
+        assert first_zero > 0
+        assert facts[first_zero - 1].score > 0
+        let older = false
+        for i in 0..facts.len() {
+            if facts[i].receipt.path == "work/tasks/T-20260114-099.md" {
+                older = true
+                assert !facts[i].reason.contains("target task file")
+            }
+        }
+        assert older
+    }
+}
+
+test "duplicates are marked deterministically" {
+    let c = iv.collect.empty("/studio", "studio")
+    c.available = true
+    let r1 = iv.model.Receipt.file("file", "work/notes/a.md", 1, 1)?
+    let r2 = iv.model.Receipt.file("file", "work/notes/b.md", 1, 1)?
+    let c1 = iv.model.Candidate.new("note", "Same context text", r1)?
+    let c2 = iv.model.Candidate.new("note", "same  context text", r2)?
+    let cands: Vec<iv.model.Candidate> = [c1.clone(), c2.clone()]
+    c.source_facts = cands
+    let ranked = iv.rank.rank(c, "T-20990101-001")
+    assert ranked.facts.len() == 2
+    assert ranked.facts[0].omitted_reason == "excluded_unnecessary"
+    assert ranked.facts[1].omitted_reason == "duplicate"
+}
+
+test "ranking is deterministic across two runs" {
+    let texts = provide { std.sys.Host } { read_fixtures()? }
+    let log = provide { std.sys.Host } { std.sys.Fs.read_text("fixtures/gitlog.txt")? }
+    provide { std.sys.MemFs } {
+        seed(texts)?
+        let c = iv.collect.collect_local("/studio", "/home/test")
+        c.available = true
+        iv.collect.add_commits(mut c, log)
+        let a = iv.rank.rank(c, "T-20260115-001")
+        let b = iv.rank.rank(c, "T-20260115-001")
+        assert a.ctx == b.ctx
+        assert a.facts == b.facts
+    }
+}
+
+test "unknown task still ranks candidates but marks context not found" {
+    let texts = provide { std.sys.Host } { read_fixtures()? }
+    let log = provide { std.sys.Host } { std.sys.Fs.read_text("fixtures/gitlog.txt")? }
+    provide { std.sys.MemFs } {
+        seed(texts)?
+        let c = iv.collect.collect_local("/studio", "/home/test")
+        c.available = true
+        iv.collect.add_commits(mut c, log)
+        let ranked = iv.rank.rank(c, "T-20990101-001")
+        assert !ranked.ctx.found
+        assert ranked.facts.len() > 0
+        for i in 0..ranked.facts.len() {
+            assert !ranked.facts[i].reason.contains("target task file")
+        }
+    }
+}
+
+test "token estimate heuristic is ceil(bytes/4)" {
+    assert iv.rank.estimate_tokens(0) == 0
+    assert iv.rank.estimate_tokens(1) == 1
+    assert iv.rank.estimate_tokens(4) == 1
+    assert iv.rank.estimate_tokens(5) == 2
+    assert iv.rank.estimate_tokens(16) == 4
+}

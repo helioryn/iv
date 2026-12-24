@@ -1,0 +1,56 @@
+namespace iv.tests_commits
+
+test "parses fixture git log lines with unit separators" {
+    let text = provide { std.sys.Host } { std.sys.Fs.read_text("fixtures/gitlog.txt")? }
+    let cs = iv.commits.parse_git_log(text)
+    assert cs.len() == 4
+    assert cs[0].sha == "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    assert cs[0].subject == "feat: fixture context drip slice"
+    assert cs[1].subject == "fix: fixture follow-up for T-20260115-001"
+    assert cs[3].subject == "feat: related fixture beta T-20260115-002"
+    let facts = iv.commits.facts(cs)
+    assert facts.len() == 4
+    assert facts[0].kind == "commit"
+    assert facts[0].text == "aaaaaaa feat: fixture context drip slice"
+    assert facts[0].receipt.kind == "commit"
+    assert facts[0].receipt.sha == "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    assert facts[0].receipt.reference == "commit:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    assert iv.model.Receipt.is_valid(facts[0].receipt)
+}
+
+test "skips malformed git log lines" {
+    let cs = iv.commits.parse_git_log("garbage line\n\n")
+    assert cs.len() == 0
+    let cs2 = iv.commits.parse_git_log("aaaaaaa\u{1f}short sha stays skipped\n")
+    assert cs2.len() == 0
+    let cs3 = iv.commits.parse_git_log("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n")
+    assert cs3.len() == 0
+    let cs4 = iv.commits.parse_git_log("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\u{1f}subject\n")
+    assert cs4.len() == 1
+}
+
+/// Seeded property: generated commits round-trip through the parser and facts validate.
+test "property: git log lines round-trip" (seed: u64) {
+    let state = seed + 17
+    let n = (state % 6) + 1
+    let text = "junk without separators\n"
+    let shas: Vec<str> = []
+    for i in 0..n {
+        let hex = "abcdef0123456789"
+        let sha = "${hex[0..4]}${hex[0..4]}${hex[0..4]}${hex[0..4]}${hex[0..4]}${hex[0..4]}${hex[0..4]}${hex[0..4]}${hex[0..4]}${hex[0..4]}"
+        shas.push(sha.clone())
+        text.push("${sha}\u{1f}subject ${i}\n")
+    }
+    let cs = iv.commits.parse_git_log(text)
+    assert cs.len() == n
+    for i in 0..n {
+        assert cs[i].sha == shas[i]
+        assert cs[i].subject == "subject ${i}"
+    }
+    let facts = iv.commits.facts(cs)
+    assert facts.len() == n
+    for i in 0..facts.len() {
+        assert iv.model.Receipt.is_valid(facts[i].receipt)
+        assert facts[i].receipt.sha == shas[i]
+    }
+}

@@ -5,6 +5,12 @@ build/
 .blood/
 .blood-db/
 
+# compiled binary (blood build)
+/iv
+
+# default drip output (the committed demo lives under examples/)
+/context-pack/
+
 # scratch / secrets
 tmp/
 *.log
