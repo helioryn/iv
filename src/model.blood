@@ -251,15 +251,39 @@ pub struct SourceInfo {
     pub statuses: Vec<SourceStatus>
 }
 
+/// One omitted candidate shown in the compact explain section (also in JSON under `explain`).
+@derive(Eq, std.Json)
+pub struct ExplainEntry {
+    pub id: str
+    pub kind: str
+    pub score: u64
+    pub omitted_reason: str
+    pub reason: str
+    pub reference: str
+}
+
+/// The explanation attached to a pack: the selection rule and the capped omitted candidates
+/// rendered in `context-pack.md`. The full candidate list lives in `facts[]` / `omitted[]`.
+@derive(Eq, std.Json)
+pub struct ExplainInfo {
+    pub logic: str
+    pub omitted_cap: u64
+    pub omitted_total: u64
+    pub omitted_shown: Vec<ExplainEntry>
+}
+
 /// The machine-readable context pack written as `context-pack.json`.
 @derive(Eq, std.Json)
 pub struct Pack {
     pub schema: u64
     pub generator: str
     pub toolchain: str
+    pub mode: str
     pub task: str
     pub task_title: str
     pub task_found: bool
+    pub question: str
+    pub question_found: bool
     pub budget: u64
     pub budget_scope: str
     pub estimated_tokens: u64
@@ -268,6 +292,7 @@ pub struct Pack {
     pub notes: Vec<str>
     pub source: SourceInfo
     pub stats: PackStats
+    pub explain: ExplainInfo
     pub facts: Vec<Fact>
     pub omitted: Vec<OmittedFact>
 }

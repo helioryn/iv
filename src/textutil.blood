@@ -157,6 +157,8 @@ priv fn is_stopword(w: str) -> bool {
         "now", "here", "there", "how", "why", "who", "may", "might", "must", "need", "needs",
         "needed", "where", "to", "of", "on", "in", "by", "is", "it", "as", "at", "be", "or",
         "an", "if", "no", "so", "we", "do", "up", "id", "ids", "a", "i",
+        "does", "did", "doing", "done", "please", "explain", "describe", "tell", "show",
+        "redacted",
     ]
     let low = ascii_lower(w)
     if low.len() < 2 {

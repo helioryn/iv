@@ -76,12 +76,15 @@ test "pack JSON round-trips" {
         omitted_reason: ""
     }
     let pack = iv.model.Pack {
-        schema: 1
-        generator: "iv 0.1.0"
+        schema: 2
+        generator: "iv 0.2.0"
         toolchain: "blood 0.0.21"
+        mode: "task"
         task: "T-20261224-177"
         task_title: "IV"
         task_found: true
+        question: ""
+        question_found: false
         budget: 100
         budget_scope: "context-pack.md"
         estimated_tokens: 12
@@ -102,6 +105,12 @@ test "pack JSON round-trips" {
             omit_duplicate: 0
             omit_excluded_unnecessary: 0
             omit_unknown_task: 0
+        }
+        explain: iv.model.ExplainInfo {
+            logic: "ranked by task signals; included in strict rank order"
+            omitted_cap: 8
+            omitted_total: 0
+            omitted_shown: []
         }
         facts: [fact]
         omitted: []

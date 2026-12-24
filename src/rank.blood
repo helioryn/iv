@@ -1,14 +1,18 @@
-/// Deterministic, explainable ranking of candidate facts for one task.
+/// Deterministic, explainable ranking of candidate facts for one task or question.
 ///
-/// Signals: target task-file presence, task-id mentions, keyword overlap with the task title and
-/// headings, related task cross-references, and commit recency. Ties break deterministically by
-/// source path, line, text, kind and receipt. Duplicates and zero-score candidates are marked.
+/// Task mode signals: target task-file presence, task-id mentions, keyword overlap with the task
+/// title and headings, related task cross-references, and commit recency. Question mode signals:
+/// keyword overlap with the (redacted) question text, at most 6 matched keywords. Ties break
+/// deterministically by source path, line, text, kind and receipt. Duplicates and zero-score
+/// candidates are marked.
 namespace iv.rank
 
 @derive(Eq)
 pub struct TaskContext {
+    pub mode: str
     pub id: str
     pub title: str
+    pub question: str
     pub keywords: Vec<str>
     pub ref_ids: Vec<str>
     pub target_path: str
@@ -48,8 +52,10 @@ pub fn context(c: iv.collect.Collected, task_id: str) -> TaskContext {
                 }
             }
             TaskContext {
+                mode: "task"
                 id: task_id.clone()
                 title: doc.title.clone()
+                question: ""
                 keywords: kws
                 ref_ids: refs
                 target_path: doc.path.clone()
@@ -57,13 +63,33 @@ pub fn context(c: iv.collect.Collected, task_id: str) -> TaskContext {
             }
         }
         .None => TaskContext {
+            mode: "task"
             id: task_id.clone()
             title: ""
+            question: ""
             keywords: iv.textutil.keywords(task_id, 4)
             ref_ids: []
             target_path: ""
             found: false
         },
+    }
+}
+
+/// Build the question-mode context. The question is scrubbed before keyword extraction and
+/// storage so credential-like text never becomes a keyword or reaches the pack.
+pub fn question_context(raw_question: str) -> TaskContext {
+    let cleaned = iv.textutil.collapse_ws(iv.sanitize.scrub(raw_question))
+    let stored = iv.textutil.limit(cleaned, 300)
+    let kws = iv.textutil.keywords(cleaned, 12)
+    TaskContext {
+        mode: "question"
+        id: ""
+        title: ""
+        question: stored
+        keywords: kws
+        ref_ids: []
+        target_path: ""
+        found: true
     }
 }
 
@@ -75,19 +101,34 @@ pub struct Assembled {
 
 /// Assemble all candidate facts for a task: task-file facts (full for the target and
 /// cross-referenced/mentioning task files, title-only for the rest) plus the collected sources.
+/// In question mode, task files whose raw text contains a question keyword contribute full
+/// facts (bounded to the first 6 matching files in sorted path order); the rest contribute
+/// title facts only.
 pub fn assemble(c: iv.collect.Collected, ctx: TaskContext) -> Assembled {
     let out: Vec<iv.model.Candidate> = []
     let dropped_receipt: u64 = 0
     let dropped_empty: u64 = 0
+    let is_question = ctx.mode == "question"
+    let expanded: u64 = 0
     for i in 0..c.tasks.len() {
         let doc = c.tasks[i].clone()
-        let is_target = doc.id == ctx.id
-        let mentioned = iv.textutil.contains_token_ci(doc.raw, ctx.id)
-        let is_ref = ctx.ref_ids.contains(doc.id)
-        let batch = if is_target || mentioned || is_ref {
-            iv.tasks.facts(doc)
+        let batch = if is_question {
+            let matched = question_matches_file(doc.raw, ctx.keywords)
+            if matched && expanded < 6 {
+                expanded += 1
+                iv.tasks.facts(doc)
+            } else {
+                iv.tasks.title_candidate(doc)
+            }
         } else {
-            iv.tasks.title_candidate(doc)
+            let is_target = doc.id == ctx.id
+            let mentioned = iv.textutil.contains_token_ci(doc.raw, ctx.id)
+            let is_ref = ctx.ref_ids.contains(doc.id)
+            if is_target || mentioned || is_ref {
+                iv.tasks.facts(doc)
+            } else {
+                iv.tasks.title_candidate(doc)
+            }
         }
         dropped_receipt += batch.dropped_receipt
         dropped_empty += batch.dropped_empty
@@ -101,7 +142,45 @@ pub fn assemble(c: iv.collect.Collected, ctx: TaskContext) -> Assembled {
     Assembled { candidates: out, dropped_receipt, dropped_empty }
 }
 
+priv fn question_matches_file(raw: str, keywords: Vec<str>) -> bool {
+    for i in 0..keywords.len() {
+        if iv.textutil.contains_token_ci(raw, keywords[i]) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn score_question(ctx: TaskContext, cand: iv.model.Candidate) -> (u64, str) {
+    let matched: Vec<str> = []
+    let matched_count: u64 = 0
+    for i in 0..ctx.keywords.len() {
+        if matched_count >= 6 {
+            break
+        }
+        let kw = ctx.keywords[i]
+        if iv.textutil.contains_token_ci(cand.text, kw) {
+            matched.push(kw.clone())
+            matched_count += 1
+        }
+    }
+    if matched_count == 0 {
+        return (0, "")
+    }
+    let reason = "keywords: "
+    for i in 0..matched.len() {
+        if i > 0 {
+            reason.push(", ")
+        }
+        reason.push(matched[i].clone())
+    }
+    (matched_count * 10, reason)
+}
+
 priv fn score_one(ctx: TaskContext, cand: iv.model.Candidate, commit_pos: u64) -> (u64, str) {
+    if ctx.mode == "question" {
+        return score_question(ctx, cand)
+    }
     let score: u64 = 0
     let reason = ""
     let has_reason = false
@@ -248,6 +327,17 @@ priv fn cmp_facts(a: iv.model.Fact, b: iv.model.Fact) -> Ordering {
 pub fn rank(c: iv.collect.Collected, task_id: str) -> Ranked {
     let ctx = context(c, task_id)
     let asm = assemble(c, ctx)
+    rank_scored(ctx, asm)
+}
+
+/// Rank the collected facts for a question by deterministic keyword overlap.
+pub fn rank_question(c: iv.collect.Collected, raw_question: str) -> Ranked {
+    let ctx = question_context(raw_question)
+    let asm = assemble(c, ctx)
+    rank_scored(ctx, asm)
+}
+
+priv fn rank_scored(ctx: TaskContext, asm: Assembled) -> Ranked {
     let cands = asm.candidates
     let scored: Vec<iv.model.Fact> = []
     let commit_pos: u64 = 0
@@ -298,7 +388,7 @@ pub fn rank(c: iv.collect.Collected, task_id: str) -> Ranked {
             omitted_reason: omitted
         })
     }
-    Ranked { ctx, facts: out, dropped_receipt: asm.dropped_receipt, dropped_empty: asm.dropped_empty }
+    Ranked { ctx: ctx.clone(), facts: out, dropped_receipt: asm.dropped_receipt, dropped_empty: asm.dropped_empty }
 }
 
 /// Tokens for one markdown fact block (shared by the pack renderer and the per-fact `tokens`).

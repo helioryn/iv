@@ -149,7 +149,7 @@ test "header-only budget too small still emits a clear note" {
         let c = seed_collected(texts, log)?
         let ranked = iv.rank.rank(c, "T-20260115-001")
         let found = false
-        for budget in 40..260 {
+        for budget in 40..900 {
             let res = iv.pack.build("T-20260115-001", budget, "studio", "studio", [], ranked)
             let pack = res.pack.clone()
             if pack.budget_too_small && pack.stats.included == 0 && res.markdown.contains("no fact fits") {
@@ -171,7 +171,7 @@ test "unknown task emits an empty pack with a clear note" {
     provide { std.sys.MemFs } {
         let c = seed_collected(texts, log)?
         let ranked = iv.rank.rank(c, "T-20990101-001")
-        let res = iv.pack.build("T-20990101-001", 400, "studio", "studio", [], ranked)
+        let res = iv.pack.build("T-20990101-001", 900, "studio", "studio", [], ranked)
         let pack = res.pack.clone()
         assert !pack.task_found
         assert pack.stats.included == 0
@@ -188,7 +188,7 @@ test "unknown task emits an empty pack with a clear note" {
             assert !pack.facts[i].included
             assert pack.facts[i].omitted_reason == "unknown_task" || pack.facts[i].omitted_reason == "duplicate" || pack.facts[i].omitted_reason == "excluded_unnecessary"
         }
-        assert pack.estimated_tokens <= 400
+        assert pack.estimated_tokens <= 900
         let unknown_ranked = iv.rank.rank(iv.collect.empty("/studio", "studio"), "T-20990101-001")
         let res2 = iv.pack.build("T-20990101-001", 200, "studio", "studio", [], unknown_ranked)
         assert res2.pack.stats.candidates == 0
@@ -478,8 +478,10 @@ test "hostile fixture shapes never survive in markdown or json" {
 
 test "dropped task candidates surface in status and notes" {
     let ctx = iv.rank.TaskContext {
+        mode: "task"
         id: "T-20990101-001"
         title: "Dropped fixture task"
+        question: ""
         keywords: []
         ref_ids: []
         target_path: ""

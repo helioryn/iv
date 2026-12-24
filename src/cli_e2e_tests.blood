@@ -40,16 +40,30 @@ priv fn run_drip_offline(source: str, home: str, task: str, budget: u64, out_dir
     let source_name = iv.textutil.basename(source)
     let ranked = iv.rank.rank(c, task)
     let res = iv.pack.build(task, budget, source_name, display, statuses, ranked)
-    iv.write_pack(res, out_dir)?
+    let snap = iv.snapshot.build(source, res.pack)
+    iv.write_pack(res, snap, out_dir)?
 }
 
-priv fn dotted_leak_passes_gate(res: iv.pack.DripResult, leak: str, out_dir: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad } {
+/// Same as `run_drip_offline` for question mode.
+priv fn run_question_offline(source: str, home: str, question: str, budget: u64, out_dir: str) -> u8 needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad } {
+    let c = iv.collect.collect_local(source, home)
+    let display = c.display.clone()
+    let statuses = c.statuses.clone()
+    let source_name = iv.textutil.basename(source)
+    let ranked = iv.rank.rank_question(c, question)
+    let res = iv.pack.build_question(budget, source_name, display, statuses, ranked)
+    let snap = iv.snapshot.build(source, res.pack)
+    iv.write_pack(res, snap, out_dir)?
+}
+
+priv fn dotted_leak_passes_gate(source: str, res: iv.pack.DripResult, leak: str, out_dir: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad } {
     let bad_pack = res.pack.clone()
     bad_pack.facts[0].text = leak.clone()
     let bad_res = iv.pack.DripResult { pack: bad_pack, markdown: res.markdown.clone() }
     let json_text = std.json.format_pretty(std.json.encode(bad_res.pack.clone()))?
+    let snap = iv.snapshot.build(source, res.pack)
     let safe = iv.pack.output_is_safe(bad_res, json_text)
-    let code = iv.write_pack(bad_res, out_dir)?
+    let code = iv.write_pack(bad_res, snap, out_dir)?
     safe || code == 0
 }
 
@@ -165,29 +179,118 @@ test "e2e: a genuine leaked secret in fact text or markdown still fails the gate
         let ranked = iv.rank.rank(c, "T-20260901-004")
         let res = iv.pack.build("T-20260901-004", 2000, "neg", "neg", [], ranked)
         let json_text = std.json.format_pretty(std.json.encode(res.pack.clone()))?
-        // Clean pack passes.
+        let snap = iv.snapshot.build("/neg", res.pack)
+        let snap_text = std.json.format_pretty(std.json.encode(snap.clone()))?
+        // Clean pack + snapshot pass.
         assert iv.pack.output_is_safe(res, json_text)
+        assert iv.snapshot.snapshot_is_safe(snap, snap_text)
         // Leaked secret in a fact text fails both the gate predicate and write_pack.
         let bad_pack = res.pack.clone()
         bad_pack.facts[0].text = "PASSWORD=hunter2"
         let bad_res = iv.pack.DripResult { pack: bad_pack, markdown: res.markdown.clone() }
         let bad_json = std.json.format_pretty(std.json.encode(bad_res.pack.clone()))?
         assert !iv.pack.output_is_safe(bad_res, bad_json)
-        assert iv.write_pack(bad_res, "/out-bad")? == 1
+        assert iv.write_pack(bad_res, snap, "/out-bad")? == 1
         assert !exists("/out-bad/context-pack.md")
+        assert !exists("/out-bad/context-pack.json")
+        assert !exists("/out-bad/snapshot.json")
         // Leaked secret in the rendered markdown fails too.
         let bad_md = iv.pack.DripResult { pack: res.pack.clone(), markdown: "${res.markdown}\nPASSWORD=hunter2\n" }
         assert !iv.pack.output_is_safe(bad_md, json_text)
-        assert iv.write_pack(bad_md, "/out-bad2")? == 1
+        assert iv.write_pack(bad_md, snap, "/out-bad2")? == 1
         assert !exists("/out-bad2/context-pack.md")
+        // Leaked secret in snapshot evidence fails the snapshot gate and write_pack too.
+        let bad_snap = snap.clone()
+        bad_snap.facts[0].evidence = ["PASSWORD=hunter2"]
+        let bad_snap_text = std.json.format_pretty(std.json.encode(bad_snap.clone()))?
+        assert !iv.snapshot.snapshot_is_safe(bad_snap, bad_snap_text)
+        assert iv.write_pack(res, bad_snap, "/out-bad-snap")? == 1
+        assert !exists("/out-bad-snap/snapshot.json")
+        assert !exists("/out-bad-snap/context-pack.md")
         // Dotted credential keys also fail the gate when leaked into fact text.
         let leaks: Vec<str> = [
             "db.password=hunter2", "spring.datasource.password=supersecret", "jwt.secret=abc123",
             r#"{"db.password": "dottedpw"}"#, "aws.secret.access_key = awsval",
         ]
         for i in 0..leaks.len() {
-            assert !dotted_leak_passes_gate(res, leaks[i], "/out-bad-dotted")?
+            assert !dotted_leak_passes_gate("/neg", res, leaks[i], "/out-bad-dotted")?
         }
         assert !exists("/out-bad-dotted/context-pack.md")
+    }
+}
+
+test "e2e: question mode writes markdown, json and snapshot deterministically" {
+    let files: Vec<str> = [
+        "work/tasks/T-20260115-001.md",
+        "work/tasks/T-20260115-002.md",
+        "work/notes/fixture-note.md",
+        "docs/guide.md",
+        "work/knowledge/alpha-notes.md",
+    ]
+    let texts = provide { std.sys.Host } { read_files("fixtures/studio", files)? }
+    provide { std.sys.MemFs } {
+        seed("/e2e-q", files, texts)?
+        let code = run_question_offline("/e2e-q", "/home/test", "fixture context drip receipts budget", 1200, "/out-q")?
+        assert code == 0
+        assert exists("/out-q/context-pack.md")
+        assert exists("/out-q/context-pack.json")
+        assert exists("/out-q/snapshot.json")
+        let md = std.sys.Fs.read_text("/out-q/context-pack.md")?
+        let js = std.sys.Fs.read_text("/out-q/context-pack.json")?
+        let sn = std.sys.Fs.read_text("/out-q/snapshot.json")?
+        assert md.starts_with("# IV context pack — question\n")
+        assert md.contains("Question: fixture context drip receipts budget")
+        assert md.contains("## explain")
+        assert js.contains("\"mode\": \"question\"")
+        assert js.contains("\"question\": \"fixture context drip receipts budget\"")
+        assert js.contains("\"task\": \"\"")
+        let pack: iv.model.Pack = std.json.decode(js)?
+        let snap: iv.snapshot.Snapshot = std.json.decode(sn)?
+        assert pack.mode == "question"
+        assert pack.question_found
+        assert pack.stats.included > 0
+        assert snap.mode == "question"
+        assert snap.pack_schema == 2
+        assert snap.facts.len() == pack.facts.len()
+        assert snap.facts[0].id == pack.facts[0].id
+        assert iv.pack.output_is_safe(iv.pack.DripResult { pack: pack.clone(), markdown: md.clone() }, js)
+        assert iv.snapshot.snapshot_is_safe(snap, sn)
+        // Determinism: a second run writes byte-identical files.
+        let code2 = run_question_offline("/e2e-q", "/home/test", "fixture context drip receipts budget", 1200, "/out-q2")?
+        assert code2 == 0
+        assert std.sys.Fs.read_text("/out-q2/context-pack.md")? == md
+        assert std.sys.Fs.read_text("/out-q2/context-pack.json")? == js
+        assert std.sys.Fs.read_text("/out-q2/snapshot.json")? == sn
+    }
+}
+
+test "e2e: credential-like question writes a safe pack with the question redacted" {
+    let files: Vec<str> = [
+        "work/tasks/T-20260115-001.md",
+        "work/notes/fixture-note.md",
+        "docs/guide.md",
+    ]
+    let texts = provide { std.sys.Host } { read_files("fixtures/studio", files)? }
+    provide { std.sys.MemFs } {
+        seed("/e2e-qc", files, texts)?
+        let code = run_question_offline("/e2e-qc", "/home/test", "explain password=hunter2 and ghp_abcdef123456 context drip", 1200, "/out-qc")?
+        assert code == 0
+        assert exists("/out-qc/context-pack.md")
+        assert exists("/out-qc/snapshot.json")
+        let md = std.sys.Fs.read_text("/out-qc/context-pack.md")?
+        let js = std.sys.Fs.read_text("/out-qc/context-pack.json")?
+        let sn = std.sys.Fs.read_text("/out-qc/snapshot.json")?
+        assert md.contains("Question: explain [redacted] and [redacted] context drip")
+        assert !md.contains("hunter2")
+        assert !js.contains("hunter2")
+        assert !sn.contains("hunter2")
+        assert !md.contains("ghp_")
+        assert !js.contains("ghp_")
+        assert !sn.contains("ghp_")
+        assert iv.sanitize.is_safe_output(md)
+        assert iv.sanitize.is_safe_output(js)
+        assert iv.sanitize.is_safe_output(sn)
+        let snap: iv.snapshot.Snapshot = std.json.decode(sn)?
+        assert iv.snapshot.snapshot_is_safe(snap, sn)
     }
 }

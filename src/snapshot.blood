@@ -1,0 +1,230 @@
+/// Frozen evidence snapshot written next to the pack as `snapshot.json`.
+///
+/// `context-pack.json` records the pack decision (every candidate's id, kind, text, receipt,
+/// score, reason and inclusion state). The snapshot records the **source evidence** behind every
+/// candidate as it existed when the pack was built: the scrubbed cited source lines for file,
+/// ledger and decision receipts (capped at 8 lines per fact, 240 chars per line, with an honest
+/// note when truncated/unavailable), and the commit SHA + subject for commit receipts. Same
+/// redaction boundary and safety gate as the pack; no timestamps, host paths or crypto hashes.
+namespace iv.snapshot
+
+/// Maximum cited source lines captured per candidate.
+pub fn max_evidence_lines() -> u64 {
+    8
+}
+
+/// Maximum characters kept per captured source line (after scrubbing).
+pub fn max_evidence_chars() -> u64 {
+    240
+}
+
+/// Maximum source file size read for evidence capture.
+pub fn max_source_bytes() -> u64 {
+    1048576
+}
+
+@derive(Eq, std.Json)
+pub struct SnapshotCommit {
+    pub sha: str
+    pub subject: str
+    pub included: bool
+}
+
+@derive(Eq, std.Json)
+pub struct SnapshotFact {
+    pub id: str
+    pub kind: str
+    pub receipt: iv.model.Receipt
+    pub score: u64
+    pub reason: str
+    pub excerpt: str
+    pub included: bool
+    pub omitted_reason: str
+    pub evidence: Vec<str>
+    pub evidence_note: str
+}
+
+@derive(Eq, std.Json)
+pub struct Snapshot {
+    pub schema: u64
+    pub generator: str
+    pub toolchain: str
+    pub pack_schema: u64
+    pub mode: str
+    pub task: str
+    pub question: str
+    pub budget: u64
+    pub source: iv.model.SourceInfo
+    pub stats: iv.model.PackStats
+    pub commits: Vec<SnapshotCommit>
+    pub facts: Vec<SnapshotFact>
+}
+
+priv fn read_lines(source_dir: str, rel: str) -> Option<Vec<str>> needs { std.sys.Fs } {
+    let full = std.path.join(source_dir, rel)
+    let ok: Result<bool, str> = try {
+        let st = std.sys.Fs.lstat(full)?
+        Result.Ok(st.kind == .File && st.len <= max_source_bytes())
+    } catch {
+        std.sys.IoError { .. } => Result.Err("stat"),
+    }
+    match ok {
+        .Ok(true) => {
+            let r: Result<str, str> = try {
+                Result.Ok(std.sys.Fs.read_text(full)?)
+            } catch {
+                std.sys.IoError { .. } => Result.Err("io"),
+                std.Malformed { .. } => Result.Err("utf8"),
+            }
+            match r {
+                .Ok(t) => Option.Some(t.lines()),
+                .Err(_) => Option.None,
+            }
+        },
+        _ => Option.None,
+    }
+}
+
+priv fn scrub_line(raw: str) -> str {
+    let s = iv.sanitize.scrub(raw)
+    let t = s.trim().clone()
+    iv.textutil.limit(t, max_evidence_chars())
+}
+
+priv fn commit_subject(text: str) -> str {
+    let found: Option<u64> = try { Option.Some(text.find(" ")?) } catch { NotFound { .. } => Option.None }
+    match found {
+        .Some(pos) => text[pos + 1..].clone(),
+        .None => text.clone(),
+    }
+}
+
+/// Capture the source evidence for every candidate in `pack.facts` (same order and ids as
+/// `context-pack.json`), for the source root that was read. Deterministic and read-only.
+pub fn build(source_dir: str, pack: iv.model.Pack) -> Snapshot needs { std.sys.Fs } {
+    let cache = Map.new<str, Vec<str>>()
+    let loaded = Set.new<str>()
+    let committed = Set.new<str>()
+    let commits: Vec<SnapshotCommit> = []
+    let facts: Vec<SnapshotFact> = []
+    let cap = max_evidence_lines()
+    for i in 0..pack.facts.len() {
+        let f = pack.facts[i].clone()
+        let evidence: Vec<str> = []
+        let note = ""
+        if f.receipt.kind == "commit" {
+            note = "commit receipt (see commits)"
+            if committed.insert(f.receipt.sha.clone()) {
+                commits.push(SnapshotCommit {
+                    sha: f.receipt.sha.clone()
+                    subject: commit_subject(f.text)
+                    included: f.included
+                })
+            }
+        } else {
+            let path = f.receipt.path.clone()
+            if !loaded.contains(path.clone()) {
+                let ls = match read_lines(source_dir, path) {
+                    .Some(v) => v,
+                    .None => [],
+                }
+                cache.insert(path.clone(), ls)
+                loaded.insert(path.clone())
+            }
+            let ls = match cache.lookup(path.clone()) {
+                .Some(v) => v.clone(),
+                .None => [],
+            }
+            if ls.len() == 0 || f.receipt.line_start == 0 || f.receipt.line_start > ls.len() {
+                note = "source lines unavailable at snapshot time"
+            } else {
+                let last = if f.receipt.line_end > ls.len() { ls.len() } else { f.receipt.line_end }
+                let total = last - f.receipt.line_start + 1
+                let idx = f.receipt.line_start - 1
+                let count: u64 = 0
+                while idx < last && count < cap {
+                    evidence.push(scrub_line(ls[idx].clone()))
+                    idx += 1
+                    count += 1
+                }
+                if total > cap {
+                    note = "truncated to ${cap} of ${total} cited lines"
+                }
+            }
+        }
+        facts.push(SnapshotFact {
+            id: f.id.clone()
+            kind: f.kind.clone()
+            receipt: f.receipt.clone()
+            score: f.score
+            reason: f.reason.clone()
+            excerpt: f.text.clone()
+            included: f.included
+            omitted_reason: f.omitted_reason.clone()
+            evidence
+            evidence_note: note
+        })
+    }
+    Snapshot {
+        schema: 1
+        generator: pack.generator.clone()
+        toolchain: pack.toolchain.clone()
+        pack_schema: pack.schema
+        mode: pack.mode.clone()
+        task: pack.task.clone()
+        question: pack.question.clone()
+        budget: pack.budget
+        source: pack.source.clone()
+        stats: pack.stats
+        commits
+        facts
+    }
+}
+
+/// Privacy gate for `snapshot.json`: the serialized JSON and every content field pass
+/// `is_safe_output`; receipts are validated structurally with `Receipt.is_valid` +
+/// `is_safe_reference`. `iv` refuses to write any pack file when this returns false.
+pub fn snapshot_is_safe(s: Snapshot, json_text: str) -> bool {
+    if !iv.sanitize.is_safe_output(json_text) {
+        return false
+    }
+    if !iv.sanitize.is_safe_output(s.generator) || !iv.sanitize.is_safe_output(s.toolchain) || !iv.sanitize.is_safe_output(s.mode) {
+        return false
+    }
+    if !iv.sanitize.is_safe_output(s.task) || !iv.sanitize.is_safe_output(s.question) {
+        return false
+    }
+    if !iv.sanitize.is_safe_output(s.source.name) || !iv.sanitize.is_safe_output(s.source.display) {
+        return false
+    }
+    for i in 0..s.source.statuses.len() {
+        let st = s.source.statuses[i].clone()
+        if !iv.sanitize.is_safe_output(st.source) || !iv.sanitize.is_safe_output(st.detail) {
+            return false
+        }
+    }
+    for i in 0..s.commits.len() {
+        let c = s.commits[i].clone()
+        if !iv.sanitize.is_safe_output(c.sha) || !iv.sanitize.is_safe_output(c.subject) {
+            return false
+        }
+    }
+    for i in 0..s.facts.len() {
+        let f = s.facts[i].clone()
+        if !iv.sanitize.is_safe_output(f.id) || !iv.sanitize.is_safe_output(f.kind) || !iv.sanitize.is_safe_output(f.reason) || !iv.sanitize.is_safe_output(f.excerpt) || !iv.sanitize.is_safe_output(f.omitted_reason) || !iv.sanitize.is_safe_output(f.evidence_note) {
+            return false
+        }
+        if !iv.model.Receipt.is_valid(f.receipt) {
+            return false
+        }
+        if !iv.sanitize.is_safe_reference(f.receipt.reference) || !iv.sanitize.is_safe_reference(f.receipt.path) {
+            return false
+        }
+        for k in 0..f.evidence.len() {
+            if !iv.sanitize.is_safe_output(f.evidence[k]) {
+                return false
+            }
+        }
+    }
+    true
+}

@@ -1,0 +1,165 @@
+namespace iv.tests_question
+
+fn fixture(rel: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text("fixtures/studio/$rel")?
+}
+
+fn fixture_files() -> Vec<str> {
+    [
+        "work/ledger.md",
+        "work/decisions.md",
+        "work/tasks/T-20260115-001.md",
+        "work/tasks/T-20260115-002.md",
+        "work/tasks/T-20260114-099.md",
+        "work/features/alpha.md",
+        "work/knowledge/alpha-notes.md",
+        "work/notes/fixture-note.md",
+        "work/notes/hostile-note.md",
+        "docs/guide.md",
+        "scripts/demo.mjs",
+    ]
+}
+
+priv fn seed(texts: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let files = fixture_files()
+    std.sys.Fs.make_dir_all("/studio/work/tasks")?
+    std.sys.Fs.make_dir_all("/studio/work/features")?
+    std.sys.Fs.make_dir_all("/studio/work/knowledge")?
+    std.sys.Fs.make_dir_all("/studio/work/notes")?
+    std.sys.Fs.make_dir_all("/studio/docs")?
+    std.sys.Fs.make_dir_all("/studio/scripts")?
+    for i in 0..files.len() {
+        std.sys.write_text("/studio/${files[i]}", texts[i].clone())?
+    }
+}
+
+test "question context scrubs credential-like text and extracts keywords" {
+    let q = iv.rank.question_context("How does the context drip handle password=hunter2 and ghp_abcdef123456?")
+    assert q.mode == "question"
+    assert q.found
+    assert q.id == ""
+    assert q.keywords.contains("context")
+    assert q.keywords.contains("drip")
+    assert !q.keywords.contains("how")
+    assert !q.keywords.contains("does")
+    assert !q.keywords.contains("redacted")
+    assert q.question.contains("[redacted]")
+    assert !q.question.contains("hunter2")
+    assert !q.question.contains("ghp_")
+    assert q.question.len() <= 300
+    let stop = iv.rank.question_context("the and of 12345")
+    assert stop.keywords.len() == 0
+    assert stop.mode == "question"
+}
+
+test "question ranking scores keyword overlap deterministically" {
+    let files = fixture_files()
+    let texts = provide { std.sys.Host } {
+        let v: Vec<str> = []
+        for i in 0..files.len() {
+            v.push(fixture(files[i])?)
+        }
+        v
+    }
+    let log = provide { std.sys.Host } { std.sys.Fs.read_text("fixtures/gitlog.txt")? }
+    provide { std.sys.MemFs } {
+        seed(texts)?
+        let c = iv.collect.collect_local("/studio", "/home/test")
+        c.available = true
+        iv.collect.add_commits(mut c, log)
+        let ranked = iv.rank.rank_question(c, "fixture context drip receipts budget")
+        assert ranked.ctx.mode == "question"
+        let facts = ranked.facts.clone()
+        assert facts.len() > 10
+        let positives: u64 = 0
+        for i in 0..facts.len() {
+            let f = facts[i].clone()
+            assert f.id == "F${iv.textutil.pad4(i + 1)}"
+            if i > 0 {
+                assert facts[i - 1].score >= f.score
+            }
+            assert f.score <= 60
+            if f.score > 0 {
+                positives += 1
+                assert f.score % 10 == 0
+                assert f.reason.starts_with("keywords: ")
+                assert f.omitted_reason == "" || f.omitted_reason == "duplicate"
+            } else {
+                assert f.omitted_reason == "excluded_unnecessary" || f.omitted_reason == "duplicate"
+            }
+            assert iv.model.Receipt.is_valid(f.receipt)
+            assert iv.sanitize.is_safe_output(f.text)
+        }
+        assert positives > 0
+        assert facts[0].score > 0
+        let top = iv.textutil.ascii_lower(facts[0].text.clone())
+        let hit = top.contains("context") || top.contains("drip") || top.contains("fixture") || top.contains("receipt") || top.contains("budget")
+        assert hit
+        // Determinism: a second ranking is byte-like equal.
+        let ranked2 = iv.rank.rank_question(c, "fixture context drip receipts budget")
+        assert ranked2.ctx == ranked.ctx
+        assert ranked2.facts == ranked.facts
+    }
+}
+
+test "question ranking expands matching task files to reach body facts" {
+    let files = fixture_files()
+    let texts = provide { std.sys.Host } {
+        let v: Vec<str> = []
+        for i in 0..files.len() {
+            v.push(fixture(files[i])?)
+        }
+        v
+    }
+    let log = provide { std.sys.Host } { std.sys.Fs.read_text("fixtures/gitlog.txt")? }
+    provide { std.sys.MemFs } {
+        seed(texts)?
+        let c = iv.collect.collect_local("/studio", "/home/test")
+        c.available = true
+        iv.collect.add_commits(mut c, log)
+        // `prompt` only appears in the task body (not the title), so this fact exists only
+        // because the matching task file is expanded in question mode.
+        let ranked = iv.rank.rank_question(c, "prompt mode serving")
+        let found_body = false
+        for i in 0..ranked.facts.len() {
+            let f = ranked.facts[i].clone()
+            if f.receipt.path == "work/tasks/T-20260115-001.md" && f.text.contains("Out of scope: prompt mode") {
+                found_body = true
+                assert f.score > 0
+                assert f.reason.contains("prompt")
+            }
+        }
+        assert found_body
+    }
+}
+
+test "question ranking with no match marks every candidate omitted" {
+    let files = fixture_files()
+    let texts = provide { std.sys.Host } {
+        let v: Vec<str> = []
+        for i in 0..files.len() {
+            v.push(fixture(files[i])?)
+        }
+        v
+    }
+    provide { std.sys.MemFs } {
+        seed(texts)?
+        let c = iv.collect.collect_local("/studio", "/home/test")
+        c.available = true
+        let ranked = iv.rank.rank_question(c, "zzzunmatchedvizword")
+        assert ranked.facts.len() > 0
+        for i in 0..ranked.facts.len() {
+            let f = ranked.facts[i].clone()
+            assert f.score == 0
+            assert f.omitted_reason == "excluded_unnecessary" || f.omitted_reason == "duplicate"
+            assert f.reason == ""
+        }
+    }
+}
+
+test "question context with only stopwords has no keywords" {
+    let ctx = iv.rank.question_context("the and of how why")
+    assert ctx.keywords.len() == 0
+    assert ctx.question == "the and of how why"
+    assert ctx.mode == "question"
+}

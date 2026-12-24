@@ -1,0 +1,362 @@
+namespace iv.tests_explain
+
+fn fixture(rel: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text("fixtures/studio/$rel")?
+}
+
+fn fixture_files() -> Vec<str> {
+    [
+        "work/ledger.md",
+        "work/decisions.md",
+        "work/tasks/T-20260115-001.md",
+        "work/tasks/T-20260115-002.md",
+        "work/tasks/T-20260114-099.md",
+        "work/features/alpha.md",
+        "work/knowledge/alpha-notes.md",
+        "work/notes/fixture-note.md",
+        "docs/guide.md",
+        "scripts/demo.mjs",
+    ]
+}
+
+priv fn seed_fixture(files: Vec<str>, texts: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/studio/work/tasks")?
+    std.sys.Fs.make_dir_all("/studio/work/features")?
+    std.sys.Fs.make_dir_all("/studio/work/knowledge")?
+    std.sys.Fs.make_dir_all("/studio/work/notes")?
+    std.sys.Fs.make_dir_all("/studio/docs")?
+    std.sys.Fs.make_dir_all("/studio/scripts")?
+    for i in 0..files.len() {
+        std.sys.write_text("/studio/${files[i]}", texts[i].clone())?
+    }
+}
+
+priv fn marker_tokens(budget: u64) -> u64 {
+    let m = "# IV context pack — question\nbudget too small: ${budget} tokens cannot fit the pack header\n"
+    iv.rank.estimate_tokens(m.len())
+}
+
+/// Check that the markdown explain section and the JSON explain/facts/omitted fields agree.
+priv fn check_explain(res: iv.pack.DripResult) {
+    let pack = res.pack.clone()
+    let md = res.markdown.clone()
+    let stats = pack.stats
+    let ex = pack.explain.clone()
+    assert ex.logic.len() > 0
+    assert ex.omitted_cap == 8
+    assert ex.omitted_total == stats.omitted
+    assert ex.omitted_shown.len() <= ex.omitted_cap
+    assert stats.included + stats.omitted == stats.candidates
+    assert stats.candidates == pack.facts.len()
+    assert pack.omitted.len() == stats.omitted
+    assert stats.omit_budget + stats.omit_lower_score + stats.omit_duplicate + stats.omit_excluded_unnecessary + stats.omit_unknown_task == stats.omitted
+    // Markdown fact blocks carry the same included ids/scores as JSON facts[].
+    let included_lines: u64 = 0
+    for i in 0..pack.facts.len() {
+        let f = pack.facts[i].clone()
+        if f.included {
+            included_lines += 1
+            assert md.contains("### ${f.id} · ${f.kind} · score ${f.score}")
+        } else {
+            assert !md.contains("### ${f.id} ·")
+        }
+    }
+    assert included_lines == stats.included
+    if md.contains("## explain") {
+        assert md.contains("Logic: ${ex.logic}")
+        assert md.contains("Omitted candidates shown: ${ex.omitted_shown.len()} of ${ex.omitted_total} (cap ${ex.omitted_cap};")
+        assert md.contains("Included: ${stats.included} ")
+        let seen = Set.new<str>()
+        for i in 0..ex.omitted_shown.len() {
+            let e = ex.omitted_shown[i].clone()
+            assert seen.insert(e.id.clone())
+            assert md.contains("- ${e.id} · ${e.kind} · score ${e.score} · ${e.omitted_reason} ·")
+            assert md.contains(e.reference)
+            // Each shown entry resolves to an omitted fact in JSON with identical score/reason.
+            let found = false
+            for k in 0..pack.facts.len() {
+                let f = pack.facts[k].clone()
+                if f.id == e.id {
+                    found = true
+                    assert !f.included
+                    assert f.kind == e.kind
+                    assert f.score == e.score
+                    assert f.omitted_reason == e.omitted_reason
+                    assert f.receipt.reference == e.reference
+                }
+            }
+            assert found
+            let in_omitted = false
+            for k in 0..pack.omitted.len() {
+                let o = pack.omitted[k].clone()
+                if o.id == e.id {
+                    in_omitted = true
+                    assert o.score == e.score
+                    assert o.omitted_reason == e.omitted_reason
+                    assert o.reference == e.reference
+                }
+            }
+            assert in_omitted
+        }
+        // When any budget/score/unknown omission exists, priority entries come first.
+        let priority_exists = false
+        for i in 0..pack.omitted.len() {
+            let r = pack.omitted[i].omitted_reason
+            if r == "budget" || r == "lower_score" || r == "unknown_task" {
+                priority_exists = true
+            }
+        }
+        if priority_exists && ex.omitted_shown.len() > 0 {
+            let r0 = ex.omitted_shown[0].clone().omitted_reason
+            assert r0 == "budget" || r0 == "lower_score" || r0 == "unknown_task"
+        }
+    }
+}
+
+test "question pack has mode, question header, explain section and stays in budget" {
+    let files = fixture_files()
+    let texts = provide { std.sys.Host } {
+        let v: Vec<str> = []
+        for i in 0..files.len() {
+            v.push(fixture(files[i])?)
+        }
+        v
+    }
+    let log = provide { std.sys.Host } { std.sys.Fs.read_text("fixtures/gitlog.txt")? }
+    provide { std.sys.MemFs } {
+        seed_fixture(files, texts)?
+        let c = iv.collect.collect_local("/studio", "/home/test")
+        c.available = true
+        iv.collect.add_commits(mut c, log)
+        let ranked = iv.rank.rank_question(c, "fixture context drip receipts budget")
+        let res = iv.pack.build_question(1200, "studio", "studio", [], ranked)
+        let pack = res.pack.clone()
+        assert pack.schema == 2
+        assert pack.mode == "question"
+        assert pack.task == ""
+        assert pack.task_title == ""
+        assert !pack.task_found
+        assert pack.question == "fixture context drip receipts budget"
+        assert pack.question_found
+        assert pack.stats.included > 0
+        assert pack.estimated_tokens == iv.rank.estimate_tokens(res.markdown.len())
+        assert pack.estimated_tokens <= 1200
+        assert res.markdown.starts_with("# IV context pack — question\n")
+        assert res.markdown.contains("Question: fixture context drip receipts budget\n")
+        assert res.markdown.contains("## explain")
+        assert res.markdown.contains("## omitted")
+        assert !res.markdown.contains("Task:")
+        check_explain(res)
+        let json_text = std.json.format_pretty(std.json.encode(pack.clone()))?
+        assert iv.pack.output_is_safe(res, json_text)
+        assert iv.sanitize.is_safe_output(json_text)
+        let back: iv.model.Pack = std.json.decode(json_text)?
+        assert back == pack
+        // Determinism: the same input gives byte-identical markdown and pack.
+        let res2 = iv.pack.build_question(1200, "studio", "studio", [], ranked)
+        assert res2.markdown == res.markdown
+        assert res2.pack == res.pack
+    }
+}
+
+test "question with no match yields an empty pack with an honest note" {
+    let files = fixture_files()
+    let texts = provide { std.sys.Host } {
+        let v: Vec<str> = []
+        for i in 0..files.len() {
+            v.push(fixture(files[i])?)
+        }
+        v
+    }
+    provide { std.sys.MemFs } {
+        seed_fixture(files, texts)?
+        let c = iv.collect.collect_local("/studio", "/home/test")
+        let ranked = iv.rank.rank_question(c, "zzzunmatchedvizword")
+        let res = iv.pack.build_question(800, "studio", "studio", [], ranked)
+        let pack = res.pack.clone()
+        assert pack.mode == "question"
+        assert !pack.question_found
+        assert pack.stats.included == 0
+        assert pack.stats.omitted == pack.stats.candidates
+        assert pack.stats.candidates > 0
+        assert pack.estimated_tokens <= 800
+        let has_note = false
+        for i in 0..pack.notes.len() {
+            if pack.notes[i].contains("question matches no facts") {
+                has_note = true
+            }
+        }
+        assert has_note
+        assert res.markdown.contains("Question: zzzunmatchedvizword")
+        assert res.markdown.contains("Note: question matches no facts (no keyword overlap)")
+        assert res.markdown.contains("## explain")
+        check_explain(res)
+        assert iv.pack.output_is_safe(res, std.json.encode(pack.clone()))
+
+        // A stopword-only question still parses as a question and has a clear note.
+        let stop_ranked = iv.rank.rank_question(c, "the and of")
+        let stop = iv.pack.build_question(800, "studio", "studio", [], stop_ranked)
+        assert !stop.pack.question_found
+        assert stop.pack.stats.included == 0
+        let has_stop_note = false
+        for i in 0..stop.pack.notes.len() {
+            if stop.pack.notes[i].contains("no searchable keywords") {
+                has_stop_note = true
+            }
+        }
+        assert has_stop_note
+        assert stop.markdown.contains("Question: the and of")
+        check_explain(stop)
+    }
+}
+
+test "credential-like question text is redacted and never refused" {
+    let files = fixture_files()
+    let texts = provide { std.sys.Host } {
+        let v: Vec<str> = []
+        for i in 0..files.len() {
+            v.push(fixture(files[i])?)
+        }
+        v
+    }
+    provide { std.sys.MemFs } {
+        seed_fixture(files, texts)?
+        let c = iv.collect.collect_local("/studio", "/home/test")
+        let ranked = iv.rank.rank_question(c, "explain password=hunter2 and ghp_abcdef123456 for the context drip")
+        let res = iv.pack.build_question(1200, "studio", "studio", [], ranked)
+        let pack = res.pack.clone()
+        assert pack.mode == "question"
+        assert pack.question.contains("[redacted]")
+        assert !pack.question.contains("hunter2")
+        assert !pack.question.contains("ghp_")
+        assert pack.stats.included > 0
+        assert res.markdown.contains("[redacted]")
+        assert !res.markdown.contains("hunter2")
+        assert !res.markdown.contains("ghp_")
+        let json_text = std.json.format_pretty(std.json.encode(pack.clone()))?
+        assert !json_text.contains("hunter2")
+        assert !json_text.contains("ghp_")
+        assert iv.pack.output_is_safe(res, json_text)
+        check_explain(res)
+        let snap = iv.snapshot.build("/studio", pack)
+        let snap_text = std.json.format_pretty(std.json.encode(snap.clone()))?
+        assert iv.snapshot.snapshot_is_safe(snap, snap_text)
+        assert !snap_text.contains("hunter2")
+    }
+}
+
+test "explain markdown and JSON agree on task and question packs" {
+    let files = fixture_files()
+    let texts = provide { std.sys.Host } {
+        let v: Vec<str> = []
+        for i in 0..files.len() {
+            v.push(fixture(files[i])?)
+        }
+        v
+    }
+    let log = provide { std.sys.Host } { std.sys.Fs.read_text("fixtures/gitlog.txt")? }
+    provide { std.sys.MemFs } {
+        seed_fixture(files, texts)?
+        let c = iv.collect.collect_local("/studio", "/home/test")
+        c.available = true
+        iv.collect.add_commits(mut c, log)
+        let task_ranked = iv.rank.rank(c, "T-20260115-001")
+        let task_res = iv.pack.build("T-20260115-001", 900, "studio", "studio", [], task_ranked)
+        assert task_res.pack.mode == "task"
+        assert task_res.pack.task_found
+        assert task_res.pack.question == ""
+        assert !task_res.pack.question_found
+        check_explain(task_res)
+        let q_ranked = iv.rank.rank_question(c, "fixture context drip receipts budget")
+        let q_res = iv.pack.build_question(1200, "studio", "studio", [], q_ranked)
+        check_explain(q_res)
+    }
+}
+
+test "question mode small budgets keep invariants and the marker label" {
+    let files = fixture_files()
+    let texts = provide { std.sys.Host } {
+        let v: Vec<str> = []
+        for i in 0..files.len() {
+            v.push(fixture(files[i])?)
+        }
+        v
+    }
+    provide { std.sys.MemFs } {
+        seed_fixture(files, texts)?
+        let c = iv.collect.collect_local("/studio", "/home/test")
+        let ranked = iv.rank.rank_question(c, "fixture context drip receipts budget")
+        let budgets: Vec<u64> = [0, 1, 5, 12, 20, 30, 40, 60, 100, 160, 240, 400, 520]
+        for b in 0..budgets.len() {
+            let budget = budgets[b]
+            let res = iv.pack.build_question(budget, "studio", "studio", [], ranked)
+            let pack = res.pack.clone()
+            assert pack.estimated_tokens == iv.rank.estimate_tokens(res.markdown.len())
+            assert pack.stats.included + pack.stats.omitted == pack.stats.candidates
+            check_explain(res)
+            let mt = marker_tokens(budget)
+            if budget >= mt {
+                assert pack.estimated_tokens <= budget
+            }
+            if pack.estimated_tokens > budget {
+                assert pack.budget_too_small
+                assert pack.stats.included == 0
+                assert res.markdown.contains("budget too small")
+            }
+            for i in 0..pack.facts.len() {
+                let f = pack.facts[i].clone()
+                if f.included {
+                    assert f.omitted_reason == ""
+                } else {
+                    assert !f.omitted_reason.is_empty()
+                }
+            }
+        }
+    }
+}
+
+/// Seeded property: question-mode budget selection keeps every pack invariant.
+test "property: question budgets keep all pack invariants" (seed: u64) {
+    let files = fixture_files()
+    let texts = provide { std.sys.Host } {
+        let v: Vec<str> = []
+        for i in 0..files.len() {
+            v.push(fixture(files[i])?)
+        }
+        v
+    }
+    let log = provide { std.sys.Host } { std.sys.Fs.read_text("fixtures/gitlog.txt")? }
+    provide { std.sys.MemFs } {
+        seed_fixture(files, texts)?
+        let c = iv.collect.collect_local("/studio", "/home/test")
+        c.available = true
+        iv.collect.add_commits(mut c, log)
+        let ranked = iv.rank.rank_question(c, "fixture context drip receipts budget")
+        let budget = 5 + (seed * 173) % 1200
+        let res = iv.pack.build_question(budget, "studio", "studio", [], ranked)
+        let pack = res.pack.clone()
+        let md_tokens = iv.rank.estimate_tokens(res.markdown.len())
+        assert pack.mode == "question"
+        assert pack.estimated_tokens == md_tokens
+        assert pack.pack_bytes == res.markdown.len()
+        check_explain(res)
+        let mt = marker_tokens(budget)
+        if budget >= mt {
+            assert md_tokens <= budget
+        }
+        if md_tokens > budget {
+            assert pack.budget_too_small
+            assert pack.stats.included == 0
+            assert res.markdown.contains("budget too small")
+        }
+        assert iv.sanitize.is_safe_output(res.markdown)
+        let encoded = std.json.encode(pack.clone())
+        assert iv.sanitize.is_safe_output(encoded)
+        let snap = iv.snapshot.build("/studio", pack)
+        assert snap.mode == "question"
+        assert snap.facts.len() == pack.facts.len()
+        let snap_encoded = std.json.encode(snap.clone())
+        assert iv.sanitize.is_safe_output(snap_encoded)
+        assert iv.snapshot.snapshot_is_safe(snap, snap_encoded)
+    }
+}

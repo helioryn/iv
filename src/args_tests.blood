@@ -9,6 +9,21 @@ test "parses drip arguments" {
             assert d.budget == "900"
             assert d.out == "out"
             assert d.source == "/studio"
+            assert d.question == ""
+        },
+    }
+}
+
+test "parses question mode arguments" {
+    let args: Vec<str> = ["drip", "--question", "how does the context drip work", "--budget", "1200"]
+    let cmd = cli.parse<iv.args.Command>(args)?
+    match cmd {
+        iv.args.Command.Drip(d) => {
+            assert d.question == "how does the context drip work"
+            assert d.task == ""
+            assert d.budget == "1200"
+            assert d.out == "context-pack"
+            assert d.source == ""
         },
     }
 }
@@ -26,6 +41,63 @@ test "defaults apply when optional flags are omitted" {
     }
 }
 
+test "task and question are mutually exclusive and one is required" {
+    let neither = iv.args.validate_target("", "")
+    assert neither.is_err()
+    let blank = iv.args.validate_target("   ", "   ")
+    assert blank.is_err()
+    let both = iv.args.validate_target("T-20260115-001", "context drip")
+    assert both.is_err()
+    let task_only = match iv.args.validate_target(" T-20260115-001 ", "") {
+        .Ok(t) => t,
+        .Err(_) => {
+            assert false
+            iv.args.Target { mode: "", task: "", question: "" }
+        },
+    }
+    assert task_only.mode == "task"
+    assert task_only.task == "T-20260115-001"
+    assert task_only.question == ""
+    let q_only = match iv.args.validate_target("", " explain the context drip ") {
+        .Ok(t) => t,
+        .Err(_) => {
+            assert false
+            iv.args.Target { mode: "", task: "", question: "" }
+        },
+    }
+    assert q_only.mode == "question"
+    assert q_only.task == ""
+    assert q_only.question == "explain the context drip"
+    // Punctuation-only question text is a usage error; stopword-only text is still a question
+    // (it becomes a no-match pack later).
+    assert iv.args.validate_target("", "???").is_err()
+    assert iv.args.validate_target("", "--- ...").is_err()
+    assert iv.args.validate_target("", "the and of").is_ok()
+}
+
+test "resolve_paths returns None for usage errors and sets question mode" {
+    provide { std.sys.Host } {
+        let bad_none = iv.resolve_paths(iv.args.DripArgs { task: "", question: "", budget: "100", out: "", source: "/studio" })
+        assert bad_none is .None
+        let bad_both = iv.resolve_paths(iv.args.DripArgs { task: "T-1", question: "q", budget: "100", out: "", source: "/studio" })
+        assert bad_both is .None
+        let bad_budget = iv.resolve_paths(iv.args.DripArgs { task: "", question: "q", budget: "-1", out: "", source: "/studio" })
+        assert bad_budget is .None
+        let good = iv.resolve_paths(iv.args.DripArgs { task: "", question: "explain context", budget: "100", out: "out", source: "/studio" })
+        match good {
+            .Some(p) => {
+                assert p.mode == "question"
+                assert p.task == ""
+                assert p.question == "explain context"
+                assert p.budget == 100
+                assert p.source == "/studio"
+                assert p.out_dir == "out"
+            },
+            .None => assert false,
+        }
+    }
+}
+
 test "budget parsing accepts digits only" {
     assert iv.args.parse_budget("0") is .Some(0)
     assert iv.args.parse_budget("4000") is .Some(4000)
@@ -33,4 +105,17 @@ test "budget parsing accepts digits only" {
     assert iv.args.parse_budget("-5") is .None
     assert iv.args.parse_budget("12abc") is .None
     assert iv.args.parse_budget("99999999999999999999") is .None
+}
+
+test "usage errors return exit code 2" {
+    provide { std.sys.Host } {
+        let both = iv.run_drip(iv.args.DripArgs { task: "T-1", question: "q", budget: "100", out: "", source: "/studio" })?
+        assert both == 2
+        let neither = iv.run_drip(iv.args.DripArgs { task: "", question: "", budget: "100", out: "", source: "/studio" })?
+        assert neither == 2
+        let blank_q = iv.run_drip(iv.args.DripArgs { task: "", question: "   ", budget: "100", out: "", source: "/studio" })?
+        assert blank_q == 2
+        let no_budget = iv.run_drip(iv.args.DripArgs { task: "", question: "context", budget: "", out: "", source: "/studio" })?
+        assert no_budget == 2
+    }
 }

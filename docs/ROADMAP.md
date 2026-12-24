@@ -18,10 +18,11 @@ Each slice below is separately owner-gated.
 
 ## v1 slices — context drip (local-only)
 
-- **S1 (first)** — Blood scaffold + ingest readers (markdown/ledger/decisions/tasks/git log) + receipt
+- **S1 (done)** — Blood scaffold + ingest readers (markdown/ledger/decisions/tasks/git log) + receipt
   model + deterministic rank + `iv drip --task <id> --budget <n>` → Markdown/JSON context pack + tests.
-- **S2** — prompt/question mode (`iv drip --question "..."`), explain/why output (included/omitted +
-  scores), snapshot of source facts per pack; fixture-based property tests.
+- **S2 (done)** — prompt/question mode (`iv drip --question "..."`), explain/why output (included/omitted +
+  scores in Markdown and JSON), snapshot of source facts per pack (`snapshot.json`); fixture-based
+  property tests; `pkg/git`/`pkg/walk`/`pkg/md` evaluated and skipped.
 - **S3** — agent recipes: session-start context file for OpenCode/Claude Code/Codex (local), optional
   `iv pack --out FILE`; docs + examples.
 - **S4** — owner review; then decide on MCP/HTTP serving, incremental index, and IV family modules.
