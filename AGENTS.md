@@ -55,3 +55,25 @@ Do not build beyond the approved slice; record ideas in `work/features/iv.md`.
   transcripts or personal paths in context packs.
 - Scratch in `~/Projects/studio/work/.tmp/<task-id>/`; never large files in `/tmp`.
 - Report: what changed, branch + PR, checks run with results, risk tier, unverified, next step.
+
+## Decision authority (owner 2026-12-24)
+
+The owner pre-approved amber steps in IV that advance this approved vision/roadmap (slices, IV family
+modules under the IV name, private repos/components inside IV, private design choices): the Studio
+Master/session may decide and record them when comfortable — independent reviewer green, tests/checks
+green, local-only Blood rules, no personal data/secrets. **Still owner-required:** public/publishing
+(public repo, release, launch post, web/network/MCP serving beyond loopback), money, secrets,
+destructive actions, anything outside the approved vision. Record decisions in the task file/ledger.
+
+## Blood packages/extensions (owner approved 2026-12-24)
+
+The owner approved using Blood's own packages (`blood pkg add <name>`) and Blood-ecosystem Git packages
+where they make IV better — e.g. `walk`, `git` (read local repo history/diffs), `fuzzy`, `regex`,
+`syntax`, `tree_sitter`, `md`, `toml`/`yaml`, `diff`, `kv`/`bsqlite`/`sql`, `cache`, `graph`, `trie`,
+`watch`, `verify`, `semver`, `time`, `log`, `metrics`; for UI: `ui`/`ui.app`/`ui.desktop`/`ui.web`,
+`tui`/`terminal`, `svg`, `image`, `motion`, `color`, `shader`, `gpu`, `audio`, `timeline`. Evaluate with
+`blood guide packages` / `blood map '<pkg>.*' --docs`, pin versions + `package.lock`, keep `caps`/`grants`
+tight, review early/pre-alpha packages carefully, and follow `~/Projects/studio/docs/blood-visual-style.md`
+for any UI. **Boundary:** Blood crypto/TLS (`std.crypto`, `tls`, `jwt`, `bls`, `kzg`, `merkle`,
+`secp256k1` and anything built on them) stays out (unaudited). Network/HTTP beyond loopback, public
+serving/publishing, releases, money, secrets still owner-required.
