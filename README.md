@@ -7,7 +7,24 @@ project and **drips only the right facts into each agent session, within a token
 
 > Pre-alpha, early. Local-first, no telemetry, no accounts.
 
-## What it does (v1 — context drip)
+## Vision — a standalone Blood studio (best of Studio + T3 Code)
+
+**IV is a complete, Blood-native, standalone AI development studio** — not a plugin for Studio. It takes
+the best of both worlds:
+
+- **From T3 Code (the cockpit):** multi-harness control plane (OpenCode, Claude Code, Codex, … — bring your
+  own subscriptions/keys), threads with per-thread git worktrees, inline diff review + one-click
+  commit/push/PR, permission modes (Supervised / Auto-accept / Auto / Full access), desktop + web + phone
+  clients and remote access, fast and polished.
+- **From Studio (the institution):** a named team with roles (master, chief, engineer, webmaster, uiux,
+  director, reviewer, radar), an explicit autonomy policy (green/amber/red), ledger of record + decisions
+  + approval gates, independent review before merge, receipts/backstage (every claim cites a commit/PR/
+  ledger/task), and The Floor's live agent visualisation (roster orbs, particle flows, task rail).
+- **New in Blood:** native speed, local-first single binary, the **context drip** (receipt-backed memory
+  dripped into sessions within a token budget), benign IV family modules later (I/O lens, Identity vault,
+  Intent visualizer).
+
+## What it does first (v1 — context drip)
 
 - **Ingest** a project's real trail: repo files/commits, notes, ledger/decisions/task records.
 - **Index** facts with receipts (file + line, commit SHA, ledger row, decision).

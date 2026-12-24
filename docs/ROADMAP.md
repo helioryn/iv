@@ -3,6 +3,19 @@
 Charter: T-20261224-177 (owner go 2026-12-24: name **IV**; start with **context drip**; all listed
 IV ideas live under the IV umbrella).
 
+## Vision — standalone Blood studio (best of Studio + T3 Code; owner 2026-12-24)
+
+- **Context drip** — receipt-backed project memory dripped into sessions within a token budget (first build).
+- **Cockpit (T3-inspired):** multi-harness control plane (OpenCode/Claude Code/Codex/…, bring your own keys),
+  threads with worktree-per-thread, diff review + one-click commit/push/PR, permission modes, desktop/web/
+  phone, remote access.
+- **Institution (Studio-inspired):** named agent team roles, autonomy policy (green/amber/red), ledger/
+  decisions/approvals, independent reviewer before merge, receipts (Backstage), live Floor visualisation.
+- **IV family modules:** I/O lens, Identity vault, Intent visualizer, Interactive visualizer.
+- Native Blood UI where it fits (Blood native UI/Wasm); local-first; single binary later.
+
+Each slice below is separately owner-gated.
+
 ## v1 slices — context drip (local-only)
 
 - **S1 (first)** — Blood scaffold + ingest readers (markdown/ledger/decisions/tasks/git log) + receipt

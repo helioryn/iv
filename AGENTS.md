@@ -19,6 +19,15 @@ Everything IV owns is written in **Blood** — https://blood-lang.org · https:/
   over HTTP/MCP or any public surface is a separate owner decision.
 - Thin shell may call read-only `git` / `gh` for metadata; no JS/TS/Python business logic.
 
+## Product vision (owner 2026-12-24)
+
+IV is a **complete Blood-native standalone studio** — best of Studio + T3 Code: the T3 cockpit (multi-harness
+threads, worktree per thread, one-click PR, permission modes, desktop/web/phone, remote) plus Studio's
+institution (agent team roles, green/amber/red autonomy policy, ledger/decisions/approvals, independent
+review, receipts, live Floor visualisation) plus IV's own context drip. Slices start with **context drip**
+(the memory layer everything else uses); the cockpit/governance UI comes in later slices, each owner-gated.
+Do not build beyond the approved slice; record ideas in `work/features/iv.md`.
+
 ## What IV v1 must do (context drip)
 
 - Ingest a project's real trail (read-only): repo files + git log/commits, notes/markdown, Studio-style
