@@ -55,3 +55,12 @@ Do not build beyond the approved slice; record ideas in `work/features/iv.md`.
   transcripts or personal paths in context packs.
 - Scratch in `~/Projects/studio/work/.tmp/<task-id>/`; never large files in `/tmp`.
 - Report: what changed, branch + PR, checks run with results, risk tier, unverified, next step.
+
+## Decision authority (owner 2026-12-24)
+
+The owner pre-approved amber steps in IV that advance this approved vision/roadmap (slices, IV family
+modules under the IV name, private repos/components inside IV, private design choices): the Studio
+Master/session may decide and record them when comfortable — independent reviewer green, tests/checks
+green, local-only Blood rules, no personal data/secrets. **Still owner-required:** public/publishing
+(public repo, release, launch post, web/network/MCP serving beyond loopback), money, secrets,
+destructive actions, anything outside the approved vision. Record decisions in the task file/ledger.
