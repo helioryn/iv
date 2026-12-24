@@ -6,6 +6,8 @@ project and **drips only the right facts into each agent session, within a token
 *Intravenous: direct into the bloodstream of your workflow.*
 
 > Pre-alpha, early. Local-first, no telemetry, no accounts.
+>
+> **Status (owner, 2026-12-24):** IV is an independent exploratory project — **not a product yet, no release schedule**, not tied to any launch. Research, prototypes and specs only.
 
 ## Vision — a standalone Blood studio (best of Studio + T3 Code)
 
