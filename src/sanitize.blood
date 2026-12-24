@@ -149,31 +149,70 @@ priv fn redact_prefix_ci(text: str, prefix_lower: str) -> str {
     out
 }
 
-/// Replace every `ses_<id>` with `[redacted-session]`.
-priv fn redact_sessions(text: str) -> str {
-    let out = ""
-    let rest = text
-    loop {
-        let at = find_opt_from(rest, "ses_", 0)
-        if at is .Some(pos) {
-            out.push(rest[..pos])
-            out.push("[redacted-session]")
-            let i = pos + 4
-            while i < rest.len() {
-                let b = rest.byte(i)
-                let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
-                if !ok {
-                    break
-                }
-                i += 1
-            }
-            rest = rest[i..]
-        } else {
+/// A session id shape: `ses_` on a word boundary followed by at least 6 id-like chars
+/// (`[A-Za-z0-9_]`). Benign names such as `responses_notes.md` do not match.
+priv fn session_match_end(s: str, pos: u64) -> Option<u64> {
+    if pos > 0 && is_wordish(s.byte(pos - 1)) {
+        return .None
+    }
+    let i = pos + 4
+    let start = i
+    while i < s.len() {
+        let b = s.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+        if !ok {
             break
         }
+        i += 1
     }
-    out.push(rest)
+    if i - start >= 6 {
+        .Some(i)
+    } else {
+        .None
+    }
+}
+
+/// Replace every `ses_<id>` (id-like tail >= 6 chars, word boundary) with `[redacted-session]`.
+priv fn redact_sessions(text: str) -> str {
+    let out = ""
+    let seg: u64 = 0
+    let from: u64 = 0
+    loop {
+        let found = find_opt_from(text, "ses_", from)
+        if found is .Some(pos) {
+            match session_match_end(text, pos) {
+                .Some(end) => {
+                    out.push(text[seg..pos])
+                    out.push("[redacted-session]")
+                    seg = end
+                    from = end
+                },
+                .None => {
+                    from = pos + 1
+                },
+            }
+            continue
+        }
+        break
+    }
+    out.push(text[seg..])
     out
+}
+
+pub fn contains_session(text: str) -> bool {
+    let from: u64 = 0
+    loop {
+        let found = find_opt_from(text, "ses_", from)
+        if found is .Some(pos) {
+            if session_match_end(text, pos) is .Some(_) {
+                return true
+            }
+            from = pos + 1
+            continue
+        }
+        break
+    }
+    false
 }
 
 // --- email redaction ---
@@ -435,6 +474,11 @@ priv fn sensitive_key(low: str) -> bool {
     if low.is_empty() {
         return false
     }
+    // Path-like tokens (`token-budget.md:1-3`, `authorization.md`, `docs/token.json`) are file
+    // references, not credential assignments.
+    if low.contains(".") || low.contains("/") || low.contains("\\") {
+        return false
+    }
     let counters: Vec<str> = ["_count", "-count", "_budget", "-budget", "_limit", "-limit", "_usage", "-usage"]
     for i in 0..counters.len() {
         if low.ends_with(counters[i]) {
@@ -599,7 +643,18 @@ priv fn assignment_end(s: str, p: u64) -> Option<(u64, u64)> {
     if key_end <= key_start {
         return .None
     }
-    let key_low = iv.textutil.ascii_lower(s[key_start..key_end].clone())
+    // Strip trailing JSON string escapes (`\"` closing quote leaves a trailing backslash in the key).
+    let raw_key = s[key_start..key_end].clone()
+    let key_cut = raw_key.len()
+    while key_cut > 0 {
+        let kb = raw_key.byte(key_cut - 1)
+        if kb == '\\' || kb == '"' {
+            key_cut -= 1
+        } else {
+            break
+        }
+    }
+    let key_low = iv.textutil.ascii_lower(raw_key[..key_cut].clone())
     if !sensitive_key(key_low) {
         return .None
     }
@@ -763,7 +818,7 @@ pub fn is_safe_output(text: str) -> bool {
     if text.contains("/home/") || text.contains("/Users/") {
         return false
     }
-    if text.contains("ses_") {
+    if contains_session(text) {
         return false
     }
     if contains_email(text) || contains_phone(text) {
@@ -793,7 +848,7 @@ priv fn contains_sensitive_prefix(text: str) -> bool {
 /// sensitive-key heuristic, so legitimate paths such as `work/notes/token-budget.md`,
 /// `authorization.md` or `password-policy.md` stay valid citations.
 pub fn is_safe_reference(text: str) -> bool {
-    if text.contains("/home/") || text.contains("/Users/") || text.contains("ses_") {
+    if text.contains("/home/") || text.contains("/Users/") || contains_session(text) {
         return false
     }
     if text.contains("\n") || text.contains("\r") || text.contains("\t") {

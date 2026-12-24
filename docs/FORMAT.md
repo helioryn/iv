@@ -209,7 +209,9 @@ Omitted: <N> (budget <a>, lower_score <b>, duplicate <c>, excluded_unnecessary <
 All emitted text (fact excerpts, reasons, notes, status details, JSON) is scrubbed:
 
 - `/home/<user>/…` and `/Users/<user>/…` become `~/…`;
-- `ses_<id>` becomes `[redacted-session]`;
+- session ids (`ses_` on a word boundary with an id-like `[A-Za-z0-9_]` tail of at least 6 chars,
+  e.g. `ses_d5adb6ccbffdMTYlPA8YiTmTH1`) become `[redacted-session]`; benign names such as
+  `responses_notes.md` are preserved;
 - email addresses (`local@domain.tld`, letter-only TLD) become `[redacted-email]`;
 - phone-like numbers (`+<10-15 digits>` with optional separators, `(ddd) ddd-dddd`,
   `ddd-ddd-dddd`) become `[redacted-phone]` (dates, task ids and versions are preserved);
@@ -232,13 +234,25 @@ All emitted text (fact excerpts, reasons, notes, status details, JSON) is scrubb
   `maybe`, `on`, `off`, `auto`, `default`, `enabled`, `disabled`, `required`, `optional`, `na`,
   `n/a`) are not treated as credentials (so `secret: not really?` and `auth: ok` stay intact).
   YAML block scalars (`|` / `>`) and indented key continuations redact the following more-indented
-  lines until dedent (so `PASSWORD: |` bodies are covered). Examples: `PASSWORD=hunter2`,
-  `TOKEN=uppertok`, `AWS_SECRET_ACCESS_KEY=awsval`, `"api_key": "…"`.
+  lines until dedent (so `PASSWORD: |` bodies are covered) when the scrubber sees real newlines;
+  note that markdown chunks join lines with spaces before scrubbing, so in a drip pack a header-key
+  or block-scalar match can extend to the end of that joined chunk (secrets are still removed, and
+  extra prose in the same chunk may be redacted with them). Keys that look like paths (containing
+  `.`, `/` or `\`), keys with a plural/counter suffix, and JSON-escaped quoted keys (e.g.
+  `\"token_count\": 7` in the serialized pack) are not treated as credential assignments, so
+  receipt references such as `token-budget.md:1-3` and counter objects stay intact. Examples:
+  `PASSWORD=hunter2`, `TOKEN=uppertok`, `AWS_SECRET_ACCESS_KEY=awsval`, `"api_key": "…"`.
 
-`is_safe_output` rejects output containing any of these forms (absolute home paths, `ses_`, email
-addresses, phone-like numbers, token prefixes or sensitive assignments); tests run it over the
-emitted Markdown and JSON and `iv` refuses to write a pack that fails this check (exit 1). Receipts
-are source-relative. No network, TLS or crypto code exists in IV.
+`is_safe_output` rejects output containing any of these forms (absolute home paths, session-id
+shapes, email addresses, phone-like numbers, token prefixes or sensitive assignments). The write
+gate (`iv.pack.output_is_safe`, used by `iv` before writing) checks both serialized streams
+(`context-pack.md` and the JSON text) **and** every content field (fact text/reason/kind/id, notes,
+statuses, task title) with `is_safe_output`, while every receipt is validated structurally with
+`is_safe_reference` + `Receipt.is_valid` (receipt `path:line` references are never passed through
+the assignment heuristic). A pack that fails the gate is not written and `iv` exits 1. Tests cover
+both the positive paths (token-named receipt files, JSON-escaped counter keys) and a negative
+leaked-secret case, end to end. Receipts are source-relative. No network, TLS or crypto code exists
+in IV.
 
 ## Determinism
 

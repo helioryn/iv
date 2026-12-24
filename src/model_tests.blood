@@ -40,7 +40,7 @@ test "commit receipts carry a full sha" {
 
 test "candidates require valid receipts and scrub text" {
     let r = iv.model.Receipt.file("file", "work/notes.md", 2, 2)?
-    let c = iv.model.Candidate.new("note", "read /home/alice/x in ses_abc with ghp_123\nnext line", r)?
+    let c = iv.model.Candidate.new("note", "read /home/alice/x in ses_abc123 with ghp_123\nnext line", r)?
     assert c.text == "read ~/x in [redacted-session] with [redacted] next line"
     assert iv.sanitize.is_safe_output(c.text)
     let bad = iv.model.Receipt { kind: "file", reference: "work/notes.md", path: "work/notes.md", line_start: 1, line_end: 1, sha: "" }
@@ -129,7 +129,7 @@ test "receipt paths named like sensitive keys stay valid citations" {
     assert !iv.model.Receipt.is_valid(bad)
     let home = iv.model.Receipt { kind: "file", reference: "/home/a/x.md:1", path: "/home/a/x.md", line_start: 1, line_end: 1, sha: "" }
     assert !iv.model.Receipt.is_valid(home)
-    let ses = iv.model.Receipt { kind: "file", reference: "work/notes/ses_abc.md:1", path: "work/notes/ses_abc.md", line_start: 1, line_end: 1, sha: "" }
+    let ses = iv.model.Receipt { kind: "file", reference: "work/notes/ses_d5adb6ccbffdMTYlPA8YiTmTH1.md:1", path: "work/notes/ses_d5adb6ccbffdMTYlPA8YiTmTH1.md", line_start: 1, line_end: 1, sha: "" }
     assert !iv.model.Receipt.is_valid(ses)
 }
 
