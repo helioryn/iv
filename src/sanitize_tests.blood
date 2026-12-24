@@ -106,3 +106,51 @@ test "property: scrub is idempotent and safe" (seed: u64) {
     assert once == twice
     assert iv.sanitize.is_safe_output(once)
 }
+
+test "redacts header values, cookies, YAML blocks and PEM bodies" {
+    assert iv.sanitize.scrub("Authorization: Basic dXNlcjpwYXNz") == "[redacted]"
+    assert iv.sanitize.scrub("Authorization: Digest username=\"x\", response=\"deadbeef\"") == "[redacted]"
+    assert iv.sanitize.scrub("Cookie: session=abc123; sid=def456\nnext line") == "[redacted]\nnext line"
+    assert iv.sanitize.scrub("set-cookie: sid=ghi789\nok") == "[redacted]\nok"
+    assert iv.sanitize.scrub("proxy-authorization: Basic abc") == "[redacted]"
+    assert iv.sanitize.scrub("x-api-key: abcdef123456") == "[redacted]"
+    let yaml = "PASSWORD: |\n  blockline1secret\n  blockline2secret\nnext: ok"
+    assert iv.sanitize.scrub(yaml) == "[redacted]\nnext: ok"
+    let folded = "PASSWORD: >\n  foldedsecret\nnext: ok"
+    assert iv.sanitize.scrub(folded) == "[redacted]\nnext: ok"
+    let pem = "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSj\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSj\n-----END PRIVATE KEY-----\nafter"
+    assert iv.sanitize.scrub(pem) == "-----[redacted]\nafter"
+    let rsa = "-----BEGIN RSA PRIVATE KEY-----\nMIIEvQIBADAN\n-----END RSA PRIVATE KEY-----"
+    assert iv.sanitize.scrub(rsa) == "-----[redacted]"
+    let raws: Vec<str> = [
+        "Authorization: Basic dXNlcjpwYXNz",
+        "Authorization: Digest username=\"x\", response=\"deadbeef\"",
+        "Cookie: session=abc123; sid=def456",
+        "set-cookie: sid=ghi789",
+        "PASSWORD: |\n  blockline1secret",
+        pem,
+        rsa,
+    ]
+    for i in 0..raws.len() {
+        assert !iv.sanitize.is_safe_output(raws[i])
+        assert iv.sanitize.is_safe_output(iv.sanitize.scrub(raws[i]))
+    }
+}
+
+test "ordinary prose and identifiers are not false positives" {
+    assert iv.sanitize.scrub("this is a secret: not really?") == "this is a secret: not really?"
+    assert iv.sanitize.scrub("token_count: 7") == "token_count: 7"
+    assert iv.sanitize.scrub("auth: ok") == "auth: ok"
+    assert iv.sanitize.scrub("auth: none") == "auth: none"
+    assert iv.sanitize.scrub("re_export the module") == "re_export the module"
+    assert iv.sanitize.scrub("re_short") == "re_short"
+    assert iv.sanitize.is_safe_output("this is a secret: not really?")
+    assert iv.sanitize.is_safe_output("token_count: 7")
+    assert iv.sanitize.is_safe_output("auth: ok")
+    assert iv.sanitize.is_safe_output("re_export")
+    // Still catches real shapes.
+    assert iv.sanitize.scrub("re_ResendKey123") == "[redacted]"
+    assert iv.sanitize.scrub("re_abcdefghijklmnop") == "[redacted]"
+    assert !iv.sanitize.is_safe_output("re_ResendKey123")
+    assert !iv.sanitize.is_safe_output("re_abcdefghijklmnop")
+}

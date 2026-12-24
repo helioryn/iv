@@ -18,6 +18,8 @@ pub struct TaskContext {
 pub struct Ranked {
     pub ctx: TaskContext
     pub facts: Vec<iv.model.Fact>
+    pub dropped_receipt: u64
+    pub dropped_empty: u64
 }
 
 pub fn find_task(c: iv.collect.Collected, task_id: str) -> Option<iv.tasks.TaskDoc> {
@@ -65,28 +67,38 @@ pub fn context(c: iv.collect.Collected, task_id: str) -> TaskContext {
     }
 }
 
+pub struct Assembled {
+    pub candidates: Vec<iv.model.Candidate>
+    pub dropped_receipt: u64
+    pub dropped_empty: u64
+}
+
 /// Assemble all candidate facts for a task: task-file facts (full for the target and
 /// cross-referenced/mentioning task files, title-only for the rest) plus the collected sources.
-pub fn assemble(c: iv.collect.Collected, ctx: TaskContext) -> Vec<iv.model.Candidate> {
+pub fn assemble(c: iv.collect.Collected, ctx: TaskContext) -> Assembled {
     let out: Vec<iv.model.Candidate> = []
+    let dropped_receipt: u64 = 0
+    let dropped_empty: u64 = 0
     for i in 0..c.tasks.len() {
         let doc = c.tasks[i].clone()
         let is_target = doc.id == ctx.id
         let mentioned = iv.textutil.contains_token_ci(doc.raw, ctx.id)
         let is_ref = ctx.ref_ids.contains(doc.id)
-        let fs = if is_target || mentioned || is_ref {
+        let batch = if is_target || mentioned || is_ref {
             iv.tasks.facts(doc)
         } else {
             iv.tasks.title_candidate(doc)
         }
-        for k in 0..fs.len() {
-            out.push(fs[k].clone())
+        dropped_receipt += batch.dropped_receipt
+        dropped_empty += batch.dropped_empty
+        for k in 0..batch.facts.len() {
+            out.push(batch.facts[k].clone())
         }
     }
     for i in 0..c.source_facts.len() {
         out.push(c.source_facts[i].clone())
     }
-    out
+    Assembled { candidates: out, dropped_receipt, dropped_empty }
 }
 
 priv fn score_one(ctx: TaskContext, cand: iv.model.Candidate, commit_pos: u64) -> (u64, str) {
@@ -235,7 +247,8 @@ priv fn cmp_facts(a: iv.model.Fact, b: iv.model.Fact) -> Ordering {
 /// Score, sort, number and classify every candidate. Pure and deterministic.
 pub fn rank(c: iv.collect.Collected, task_id: str) -> Ranked {
     let ctx = context(c, task_id)
-    let cands = assemble(c, ctx)
+    let asm = assemble(c, ctx)
+    let cands = asm.candidates
     let scored: Vec<iv.model.Fact> = []
     let commit_pos: u64 = 0
     for i in 0..cands.len() {
@@ -285,7 +298,7 @@ pub fn rank(c: iv.collect.Collected, task_id: str) -> Ranked {
             omitted_reason: omitted
         })
     }
-    Ranked { ctx, facts: out }
+    Ranked { ctx, facts: out, dropped_receipt: asm.dropped_receipt, dropped_empty: asm.dropped_empty }
 }
 
 /// Tokens for one markdown fact block (shared by the pack renderer and the per-fact `tokens`).

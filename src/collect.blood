@@ -239,8 +239,37 @@ priv fn add_facts(mut dst: Vec<iv.model.Candidate>, src: Vec<iv.model.Candidate>
     }
 }
 
-priv fn repo_file_facts(rel: str, text: str) -> Vec<iv.model.Candidate> {
-    let out: Vec<iv.model.Candidate> = []
+priv fn add_batch(mut dst: Vec<iv.model.Candidate>, batch: iv.model.Batch) {
+    for i in 0..batch.facts.len() {
+        dst.push(batch.facts[i].clone())
+    }
+}
+
+/// Status state for a source given counts/unreadable/dropped candidates.
+priv fn state_of(loaded: u64, failed: u64, dropped: u64) -> str {
+    if failed > 0 || dropped > 0 {
+        "partial"
+    } else if loaded == 0 {
+        "empty"
+    } else {
+        "ok"
+    }
+}
+
+priv fn drop_suffix(r: u64, e: u64) -> str {
+    iv.model.drop_suffix(r, e)
+}
+
+priv fn unreadable_part(failed: u64) -> str {
+    if failed > 0 {
+        "${failed} unreadable, "
+    } else {
+        ""
+    }
+}
+
+priv fn repo_file_facts(rel: str, text: str) -> iv.model.Batch {
+    let b = iv.model.Batch.empty()
     let lines = text.lines()
     let picked = ""
     let first: u64 = 0
@@ -266,11 +295,11 @@ priv fn repo_file_facts(rel: str, text: str) -> Vec<iv.model.Candidate> {
     }
     if count > 0 {
         match (try iv.model.Receipt.file("file", rel, first, last)) {
-            .Ok(r) => iv.model.push_candidate(mut out, "repo", picked, r),
-            .Err(_) => (),
+            .Ok(r) => iv.model.Batch.add(mut b, "repo", picked, r),
+            .Err(_) => b.dropped_receipt += 1,
         }
     }
-    out
+    b
 }
 
 priv fn push_status(mut c: Collected, source: str, state: str, detail: str) {
@@ -294,14 +323,17 @@ pub fn collect_local(source_dir: str, home: str) -> Collected needs { std.sys.Fs
     match read_text_opt(source_dir, "work/ledger.md") {
         .Some(text) => {
             let ledger = iv.ledger.parse(text)
-            let facts = iv.ledger.facts(ledger, "work/ledger.md")
-            let n = facts.len()
-            add_facts(mut c.source_facts, facts)
-            if n == 0 {
-                push_status(mut c, "ledger", "empty", "work/ledger.md has no ledger rows")
+            let batch = iv.ledger.facts(ledger, "work/ledger.md")
+            let n = batch.facts.len()
+            let dropped = batch.dropped_receipt + batch.dropped_empty
+            add_batch(mut c.source_facts, batch)
+            let state = state_of(n, 0, dropped)
+            let detail = if n == 0 && dropped == 0 {
+                "work/ledger.md has no ledger rows"
             } else {
-                push_status(mut c, "ledger", "ok", "${n} ledger rows")
+                "${n} ledger rows${drop_suffix(batch.dropped_receipt, batch.dropped_empty)}"
             }
+            push_status(mut c, "ledger", state, detail)
         }
         .None => push_status(mut c, "ledger", "unavailable", "work/ledger.md not found or unreadable"),
     }
@@ -311,14 +343,17 @@ pub fn collect_local(source_dir: str, home: str) -> Collected needs { std.sys.Fs
         .Some(text) => {
             let entries = iv.decisions.parse(text)
             let sections = entries.len()
-            let facts = iv.decisions.facts(entries, "work/decisions.md")
-            let n = facts.len()
-            add_facts(mut c.source_facts, facts)
-            if n == 0 {
-                push_status(mut c, "decisions", "empty", "work/decisions.md has no sections")
+            let batch = iv.decisions.facts(entries, "work/decisions.md")
+            let n = batch.facts.len()
+            let dropped = batch.dropped_receipt + batch.dropped_empty
+            add_batch(mut c.source_facts, batch)
+            let state = state_of(n, 0, dropped)
+            let detail = if n == 0 && dropped == 0 {
+                "work/decisions.md has no sections"
             } else {
-                push_status(mut c, "decisions", "ok", "${sections} sections, ${n} fact chunks")
+                "${sections} sections, ${n} fact chunks${drop_suffix(batch.dropped_receipt, batch.dropped_empty)}"
             }
+            push_status(mut c, "decisions", state, detail)
         }
         .None => push_status(mut c, "decisions", "unavailable", "work/decisions.md not found or unreadable"),
     }
@@ -358,6 +393,8 @@ pub fn collect_local(source_dir: str, home: str) -> Collected needs { std.sys.Fs
             let loaded: u64 = 0
             let failed: u64 = 0
             let facts_all: Vec<iv.model.Candidate> = []
+            let dropped_receipt: u64 = 0
+            let dropped_empty: u64 = 0
             for i in 0..names.len() {
                 let rel = "work/features/${names[i]}"
                 if !file_allowed(rel) {
@@ -365,21 +402,25 @@ pub fn collect_local(source_dir: str, home: str) -> Collected needs { std.sys.Fs
                 }
                 match read_text_opt(source_dir, rel) {
                     .Some(text) => {
-                        add_facts(mut facts_all, iv.features.facts(rel, text))
+                        let batch = iv.features.facts(rel, text)
+                        dropped_receipt += batch.dropped_receipt
+                        dropped_empty += batch.dropped_empty
+                        add_batch(mut facts_all, batch)
                         loaded += 1
                     }
                     .None => failed += 1,
                 }
             }
             let n = facts_all.len()
+            let dropped = dropped_receipt + dropped_empty
             add_facts(mut c.source_facts, facts_all)
-            if failed > 0 {
-                push_status(mut c, "features", "partial", "${loaded} feature files, ${failed} unreadable, ${n} facts")
-            } else if n == 0 {
-                push_status(mut c, "features", "empty", "${loaded} feature files, no facts")
+            let state = state_of(n, failed, dropped)
+            let detail = if n == 0 && failed == 0 && dropped == 0 {
+                "${loaded} feature files, no facts".clone()
             } else {
-                push_status(mut c, "features", "ok", "${loaded} feature files, ${n} facts")
+                "${loaded} feature files, ${unreadable_part(failed)}${n} facts${drop_suffix(dropped_receipt, dropped_empty)}"
             }
+            push_status(mut c, "features", state, detail)
         }
         .None => push_status(mut c, "features", "unavailable", "work/features not found"),
     }
@@ -390,6 +431,8 @@ pub fn collect_local(source_dir: str, home: str) -> Collected needs { std.sys.Fs
             let loaded: u64 = 0
             let failed: u64 = 0
             let facts_all: Vec<iv.model.Candidate> = []
+            let dropped_receipt: u64 = 0
+            let dropped_empty: u64 = 0
             for i in 0..names.len() {
                 let rel = "work/knowledge/${names[i]}"
                 if !file_allowed(rel) {
@@ -397,21 +440,25 @@ pub fn collect_local(source_dir: str, home: str) -> Collected needs { std.sys.Fs
                 }
                 match read_text_opt(source_dir, rel) {
                     .Some(text) => {
-                        add_facts(mut facts_all, iv.markdown.facts(rel, text, "knowledge", 10, false))
+                        let batch = iv.markdown.facts(rel, text, "knowledge", 10, false)
+                        dropped_receipt += batch.dropped_receipt
+                        dropped_empty += batch.dropped_empty
+                        add_batch(mut facts_all, batch)
                         loaded += 1
                     }
                     .None => failed += 1,
                 }
             }
             let n = facts_all.len()
+            let dropped = dropped_receipt + dropped_empty
             add_facts(mut c.source_facts, facts_all)
-            if failed > 0 {
-                push_status(mut c, "knowledge", "partial", "${loaded} knowledge files, ${failed} unreadable, ${n} chunks")
-            } else if n == 0 {
-                push_status(mut c, "knowledge", "empty", "${loaded} knowledge files, no chunks")
+            let state = state_of(n, failed, dropped)
+            let detail = if n == 0 && failed == 0 && dropped == 0 {
+                "${loaded} knowledge files, no chunks".clone()
             } else {
-                push_status(mut c, "knowledge", "ok", "${loaded} knowledge files, ${n} chunks")
+                "${loaded} knowledge files, ${unreadable_part(failed)}${n} chunks${drop_suffix(dropped_receipt, dropped_empty)}"
             }
+            push_status(mut c, "knowledge", state, detail)
         }
         .None => push_status(mut c, "knowledge", "unavailable", "work/knowledge not found"),
     }
@@ -430,6 +477,8 @@ pub fn collect_local(source_dir: str, home: str) -> Collected needs { std.sys.Fs
         let files_loaded: u64 = 0
         let failed: u64 = 0
         let chunks: u64 = 0
+        let dropped_receipt: u64 = 0
+        let dropped_empty: u64 = 0
         for i in 0..paths.len() {
             if files_loaded >= files_cap || chunks >= chunks_cap {
                 break
@@ -442,21 +491,24 @@ pub fn collect_local(source_dir: str, home: str) -> Collected needs { std.sys.Fs
                 .Some(text) => {
                     let left = chunks_cap - chunks
                     let per_file: u64 = if left < 8 { left } else { 8 }
-                    let fs = iv.markdown.facts(rel, text, "note", per_file, false)
-                    chunks += fs.len()
+                    let batch = iv.markdown.facts(rel, text, "note", per_file, false)
+                    dropped_receipt += batch.dropped_receipt
+                    dropped_empty += batch.dropped_empty
+                    chunks += batch.facts.len()
                     files_loaded += 1
-                    add_facts(mut c.source_facts, fs)
+                    add_batch(mut c.source_facts, batch)
                 }
                 .None => failed += 1,
             }
         }
-        if failed > 0 {
-            push_status(mut c, "notes", "partial", "${files_loaded} note files, ${failed} unreadable, ${chunks} chunks")
-        } else if files_loaded == 0 {
-            push_status(mut c, "notes", "empty", "0 note files under work/")
+        let dropped = dropped_receipt + dropped_empty
+        let state = state_of(files_loaded, failed, dropped)
+        let detail = if files_loaded == 0 && failed == 0 && dropped == 0 {
+            "0 note files under work/"
         } else {
-            push_status(mut c, "notes", "ok", "${files_loaded} note files, ${chunks} chunks")
+            "${files_loaded} note files, ${unreadable_part(failed)}${chunks} chunks${drop_suffix(dropped_receipt, dropped_empty)}"
         }
+        push_status(mut c, "notes", state, detail)
     }
 
     // --- Docs (markdown outside work/) and eligible repo files ---
@@ -469,9 +521,13 @@ pub fn collect_local(source_dir: str, home: str) -> Collected needs { std.sys.Fs
     let docs_files: u64 = 0
     let docs_failed: u64 = 0
     let docs_chunks: u64 = 0
+    let docs_dropped_receipt: u64 = 0
+    let docs_dropped_empty: u64 = 0
     let repo_files: u64 = 0
     let repo_failed: u64 = 0
     let repo_facts_total: u64 = 0
+    let repo_dropped_receipt: u64 = 0
+    let repo_dropped_empty: u64 = 0
     for i in 0..root_paths.len() {
         let rel = root_paths[i].clone()
         if !file_allowed(rel) {
@@ -485,10 +541,12 @@ pub fn collect_local(source_dir: str, home: str) -> Collected needs { std.sys.Fs
                 .Some(text) => {
                     let left = docs_chunks_cap - docs_chunks
                     let per_file: u64 = if left < 6 { left } else { 6 }
-                    let fs = iv.markdown.facts(rel, text, "doc", per_file, false)
-                    docs_chunks += fs.len()
+                    let batch = iv.markdown.facts(rel, text, "doc", per_file, false)
+                    docs_dropped_receipt += batch.dropped_receipt
+                    docs_dropped_empty += batch.dropped_empty
+                    docs_chunks += batch.facts.len()
                     docs_files += 1
-                    add_facts(mut c.source_facts, fs)
+                    add_batch(mut c.source_facts, batch)
                 }
                 .None => docs_failed += 1,
             }
@@ -498,29 +556,33 @@ pub fn collect_local(source_dir: str, home: str) -> Collected needs { std.sys.Fs
             }
             match read_small(source_dir, rel) {
                 .Some(text) => {
-                    let fs = repo_file_facts(rel, text)
-                    repo_facts_total += fs.len()
+                    let batch = repo_file_facts(rel, text)
+                    repo_dropped_receipt += batch.dropped_receipt
+                    repo_dropped_empty += batch.dropped_empty
+                    repo_facts_total += batch.facts.len()
                     repo_files += 1
-                    add_facts(mut c.source_facts, fs)
+                    add_batch(mut c.source_facts, batch)
                 }
                 .None => repo_failed += 1,
             }
         }
     }
-    if docs_failed > 0 {
-        push_status(mut c, "docs", "partial", "${docs_files} doc files, ${docs_failed} unreadable, ${docs_chunks} chunks")
-    } else if docs_files == 0 {
-        push_status(mut c, "docs", "empty", "0 markdown docs outside work/")
+    let docs_dropped = docs_dropped_receipt + docs_dropped_empty
+    let docs_state = state_of(docs_files, docs_failed, docs_dropped)
+    let docs_detail = if docs_files == 0 && docs_failed == 0 && docs_dropped == 0 {
+        "0 markdown docs outside work/"
     } else {
-        push_status(mut c, "docs", "ok", "${docs_files} doc files, ${docs_chunks} chunks")
+        "${docs_files} doc files, ${unreadable_part(docs_failed)}${docs_chunks} chunks${drop_suffix(docs_dropped_receipt, docs_dropped_empty)}"
     }
-    if repo_failed > 0 {
-        push_status(mut c, "repo", "partial", "${repo_files} repo files, ${repo_failed} unreadable, ${repo_facts_total} facts")
-    } else if repo_files == 0 {
-        push_status(mut c, "repo", "empty", "0 eligible repo files")
+    push_status(mut c, "docs", docs_state, docs_detail)
+    let repo_dropped = repo_dropped_receipt + repo_dropped_empty
+    let repo_state = state_of(repo_files, repo_failed, repo_dropped)
+    let repo_detail = if repo_files == 0 && repo_failed == 0 && repo_dropped == 0 {
+        "0 eligible repo files"
     } else {
-        push_status(mut c, "repo", "ok", "${repo_files} repo files, ${repo_facts_total} facts")
+        "${repo_files} repo files, ${unreadable_part(repo_failed)}${repo_facts_total} facts${drop_suffix(repo_dropped_receipt, repo_dropped_empty)}"
     }
+    push_status(mut c, "repo", repo_state, repo_detail)
 
     c
 }
@@ -575,13 +637,15 @@ pub fn add_commits(mut c: Collected, text: str) {
     for i in 0..n {
         picked.push(cs[i].clone())
     }
-    let facts = iv.commits.facts(picked)
-    let count = facts.len()
-    add_facts(mut c.source_facts, facts)
-    if count == 0 {
+    let batch = iv.commits.facts(picked)
+    let count = batch.facts.len()
+    let dropped = batch.dropped_receipt + batch.dropped_empty
+    add_batch(mut c.source_facts, batch)
+    if count == 0 && dropped == 0 {
         push_status(mut c, "git", "empty", "0 commits parsed")
     } else {
-        push_status(mut c, "git", "ok", "${count} commits")
+        let state = if dropped > 0 { "partial" } else { "ok" }
+        push_status(mut c, "git", state, "${count} commits${drop_suffix(batch.dropped_receipt, batch.dropped_empty)}")
     }
 }
 

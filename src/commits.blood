@@ -65,15 +65,15 @@ pub fn short_sha(sha: str) -> str {
 }
 
 /// Turn parsed commits into receipt-backed facts (kind `commit`, receipt `commit:<sha>`).
-pub fn facts(cs: Vec<Commit>) -> Vec<iv.model.Candidate> {
-    let out: Vec<iv.model.Candidate> = []
+pub fn facts(cs: Vec<Commit>) -> iv.model.Batch {
+    let b = iv.model.Batch.empty()
     for i in 0..cs.len() {
         let c = cs[i].clone()
         let raw = "${short_sha(c.sha)} ${c.subject}"
         match (try iv.model.Receipt.commit(c.sha)) {
-            .Ok(r) => iv.model.push_candidate(mut out, "commit", raw, r),
-            .Err(_) => (),
+            .Ok(r) => iv.model.Batch.add(mut b, "commit", raw, r),
+            .Err(_) => b.dropped_receipt += 1,
         }
     }
-    out
+    b
 }

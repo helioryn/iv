@@ -100,16 +100,16 @@ pub fn chunks(text: str, skip_tables: bool) -> Vec<Chunk> {
 }
 
 /// Turn markdown into receipt-backed facts (one per chunk, capped at `max_chunks`).
-pub fn facts(path: str, text: str, kind: str, max_chunks: u64, skip_tables: bool) -> Vec<iv.model.Candidate> {
-    let out: Vec<iv.model.Candidate> = []
+pub fn facts(path: str, text: str, kind: str, max_chunks: u64, skip_tables: bool) -> iv.model.Batch {
+    let b = iv.model.Batch.empty()
     let cs = chunks(text, skip_tables)
     let limit = if max_chunks == 0 || max_chunks > cs.len() { cs.len() } else { max_chunks }
     for i in 0..limit {
         let c = cs[i].clone()
         match (try iv.model.Receipt.file("file", path, c.line_start, c.line_end)) {
-            .Ok(r) => iv.model.push_candidate(mut out, kind, c.text, r),
-            .Err(_) => (),
+            .Ok(r) => iv.model.Batch.add(mut b, kind, c.text, r),
+            .Err(_) => b.dropped_receipt += 1,
         }
     }
-    out
+    b
 }

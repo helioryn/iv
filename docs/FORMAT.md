@@ -68,12 +68,19 @@ images, archives, binaries, `.map`, `.lock`, …). The 128 KiB size cap applies 
 not size-capped. Receipts never contain absolute paths.
 
 Missing/unreadable inputs are recorded as `SourceStatus` entries with state `ok`, `empty`,
-`partial` or `unavailable`; they never produce invented facts. `--task` not found in the source
-yields an empty pack with a note.
+`partial` or `unavailable`; they never produce invented facts. A reader candidate that cannot be
+kept (invalid receipt or empty excerpt) is **never dropped silently**: drops are counted per
+source, reported in the source status detail as `, N dropped (invalid receipt | empty excerpt)`
+with state `partial` (and for task candidates as a pack `notes` entry). `--task` not found in the
+source yields an empty pack with a note.
 
 ## Receipts
 
-Every fact owns a receipt (`iv.model.Receipt`, validated by `Receipt.is_valid`):
+Every fact owns a receipt (`iv.model.Receipt`, validated structurally by `Receipt.is_valid`:
+source-relative path, no home paths/session ids/emails/control chars/credential prefixes,
+well-formed line range, exact `path:line` or `path:start-end` reference, or `commit:<40-hex>`;
+the sensitive-key assignment heuristic is deliberately NOT run on receipt references, so paths such
+as `work/notes/token-budget.md`, `authorization.md` or `password-policy.md` remain valid receipts):
 
 ```json
 {
@@ -208,17 +215,30 @@ All emitted text (fact excerpts, reasons, notes, status details, JSON) is scrubb
   `ddd-ddd-dddd`) become `[redacted-phone]` (dates, task ids and versions are preserved);
 - credential-like token prefixes, matched case-insensitively on a word boundary, become
   `[redacted]`: `ghp_`, `gho_`, `ghs_`, `ghu_`, `ghr_`, `github_pat_`, `xoxb-`, `AKIA`,
-  `BEGIN PRIVATE KEY`, `sk-`, `re_`, `Bearer …`;
-- sensitive key/value assignments, matched case-insensitively on the key and redacted whole
-  (quoted or unquoted keys/values, `=` or `:` forms): `password`/`passwd`, `*token*` (excluding
-  plural counters such as `tokens` / `estimated_tokens`), `*secret*`, `api_key`/`apikey`,
-  `access_key`, `private_key`, `authorization`, `auth`, `cookie`, `credential` — e.g.
-  `PASSWORD=hunter2`, `TOKEN=uppertok`, `AWS_SECRET_ACCESS_KEY=awsval`, `"api_key": "…"`.
+  `sk-`, `re_`, `Bearer …`; `re_` requires a token-like tail (≥16 chars, or ≥8 chars including a
+  digit) so identifiers like `re_export` are preserved;
+- PEM private-key blocks (`BEGIN [RSA|EC|OPENSSH|ENCRYPTED] PRIVATE KEY`) are redacted through the
+  matching `END ... PRIVATE KEY` line (header + base64 body), not just the header;
+- sensitive key/value assignments, matched case-insensitively on the key (`=` or `:` forms, quoted
+  or unquoted keys): `password`/`passwd`, `*token*` (excluding plural/counter keys such as
+  `tokens`, `estimated_tokens`, `token_count`, `*_budget`, `*_limit`, `*_usage`), `*secret*`,
+  `api_key`/`apikey`, `access_key`, `private_key`, `authorization`, `auth`, `cookie`/`set-cookie`,
+  `www-authenticate`, `credential`. Quoted values are redacted through their closing quote.
+  Header-like keys (`authorization`, `proxy-authorization`, `cookie`, `set-cookie`, `x-api-key`,
+  `www-authenticate`, `x-auth-token`) redact their unquoted value **to end of line** (so
+  `Authorization: Basic …`, `Digest …` and `Cookie: a=…; b=…` are fully covered). Other unquoted
+  values stop at whitespace/comma/semicolon/quote/`}`/`)`; short benign values (`ok`, `none`,
+  `true`, `false`, `null`, `yes`, `no`, `pending`, `not`, `really`, `unknown`, `unset`, `empty`,
+  `maybe`, `on`, `off`, `auto`, `default`, `enabled`, `disabled`, `required`, `optional`, `na`,
+  `n/a`) are not treated as credentials (so `secret: not really?` and `auth: ok` stay intact).
+  YAML block scalars (`|` / `>`) and indented key continuations redact the following more-indented
+  lines until dedent (so `PASSWORD: |` bodies are covered). Examples: `PASSWORD=hunter2`,
+  `TOKEN=uppertok`, `AWS_SECRET_ACCESS_KEY=awsval`, `"api_key": "…"`.
 
 `is_safe_output` rejects output containing any of these forms (absolute home paths, `ses_`, email
-addresses, phone-like numbers, token prefixes or sensitive assignments) and tests run it over the
-emitted Markdown and JSON. Receipts are source-relative. No network, TLS or crypto code exists in
-IV.
+addresses, phone-like numbers, token prefixes or sensitive assignments); tests run it over the
+emitted Markdown and JSON and `iv` refuses to write a pack that fails this check (exit 1). Receipts
+are source-relative. No network, TLS or crypto code exists in IV.
 
 ## Determinism
 

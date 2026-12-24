@@ -252,10 +252,32 @@ priv fn finish(task_id: str, budget: u64, source_name: str, source_display: str,
     DripResult { pack, markdown: md.clone() }
 }
 
+/// Reflect dropped task candidates in the `tasks` status (partial + count/reason), never silent.
+priv fn adjust_statuses(statuses: Vec<iv.model.SourceStatus>, dropped_receipt: u64, dropped_empty: u64) -> Vec<iv.model.SourceStatus> {
+    let out: Vec<iv.model.SourceStatus> = []
+    let dropped = dropped_receipt + dropped_empty
+    let suffix = iv.model.drop_suffix(dropped_receipt, dropped_empty)
+    for i in 0..statuses.len() {
+        let st = statuses[i].clone()
+        if dropped > 0 && st.source == "tasks" {
+            let state = if st.state == "ok" || st.state == "empty" { "partial" } else { st.state.clone() }
+            out.push(iv.model.SourceStatus.new("tasks", state, "${st.detail}${suffix}"))
+        } else {
+            out.push(st.clone())
+        }
+    }
+    out
+}
+
 /// Build the context pack and markdown for one task and token budget. Deterministic.
-pub fn build(task_id: str, budget: u64, source_name: str, source_display: str, statuses: Vec<iv.model.SourceStatus>, ranked: iv.rank.Ranked) -> DripResult {
+pub fn build(task_id: str, budget: u64, source_name: str, source_display: str, statuses_in: Vec<iv.model.SourceStatus>, ranked: iv.rank.Ranked) -> DripResult {
     let ctx = ranked.ctx.clone()
+    let statuses = adjust_statuses(statuses_in, ranked.dropped_receipt, ranked.dropped_empty)
     let base_notes: Vec<str> = []
+    let task_dropped = ranked.dropped_receipt + ranked.dropped_empty
+    if task_dropped > 0 {
+        base_notes.push("${task_dropped} task candidate(s) dropped (${iv.model.drop_reason(ranked.dropped_receipt, ranked.dropped_empty)})")
+    }
     if !ctx.found {
         base_notes.push("task ${task_id} not found in source; no facts included")
     }

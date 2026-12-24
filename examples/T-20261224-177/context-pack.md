@@ -11,7 +11,7 @@ receipt: work/tasks/T-20261224-177.md:1
 
 ### F0002 · task · score 160 · target task file; mentions T-20261224-177; keywords: iv, drip, slice, cli
 Delegation log — | When | Worker | Brief / result | | --- | --- | --- | | 2026-12-24 | IV project session | launched — conducts slice 1 (engineer + reviewer), reports PR for master merge | | 2026-12-24 | engineer ([redacted-session]) | slice 1 brief sent — worktree `~/Projects/.worktrees/iv/T-20261224-177`, branch `feat/T-20261224-177-iv-slice1`; scaffold + readers + receipts + ranking + `iv drip` CLI + tests +...
-receipt: work/tasks/T-20261224-177.md:49-58
+receipt: work/tasks/T-20261224-177.md:49-63
 
 ### F0003 · task · score 150 · target task file; mentions T-20261224-177; keywords: iv, slice, facts
 Facts / links — - Repo: `~/Projects/IV` / `helioryn/iv` (private), main `d551024` (charter commit) - Worktree: `~/Projects/.worktrees/iv/T-20261224-177`, branch `feat/T-20261224-177-iv-slice1` - Project session: `[redacted-session]` (directory `~/Projects/studio`, agent `studio`, title "IV — project session") — launched 2026-12-24; startup prompt points workspace at `~/Projects/IV` and tasks it with slice 1 - F...
@@ -35,7 +35,7 @@ receipt: work/tasks/T-20261224-177.md:42-47
 
 ### F0009 · task · score 100 · target task file; keywords: iv, blood
 Blood package evaluation (owner pre-approval 2026-12-24) — Owner: "if there are other blood extensions you need to make IV even better use them. Approved." Boundary: crypto/TLS (`tls`, `jwt`, `bls`, `kzg`, `merkle`, `secp256k1`, `std.crypto`) out; network/HTTP beyond loopback, public serving/publishing, releases, money, secrets still owner-required. Pin via `package.blood` `toolchain` + `package.lock`; keep caps/gr...
-receipt: work/tasks/T-20261224-177.md:60-72
+receipt: work/tasks/T-20261224-177.md:65-77
 
 ### F0011 · task · score 90 · target task file; keywords: iv
 Project(s): iv (`~/Projects/IV`, `helioryn/iv` — private)
@@ -56,7 +56,7 @@ receipt: work/tasks/T-20261224-177.md:6
 ## ledger
 
 ### F0008 · ledger · score 100 · mentions T-20261224-177; ledger row for task; keywords: iv, context, drip, onboarding
-T-20261224-177 | IV (the context drip): onboarding + slice 1 — Blood CLI context pack from real records | iv | engineer/reviewer | in progress — onboarding done (registry, repo `helioryn/iv`, permissions, feature map `work/features/iv.md`, decisions); project session `[redacted-session]` launched for slice 1; vision updated: IV = standalone Blood studio (best of Studio + T3 Code); context drip first | Owner go 20...
+T-20261224-177 | IV (the context drip): onboarding + slice 1 — Blood CLI context pack from real records | iv | engineer/reviewer | **slice 1 PR #1 merged** `9a823fd` (reviewer PASS WITH NOTES, 58 tests); reviewer notes (credential redaction gap, owner PII in example, toolchain pin, doc drift) fixed in **PR [#2](https://github.com/helioryn/iv/pull/2)** head `c3ff029`, re-review running → report to Studio Master fo...
 receipt: work/ledger.md:24
 
 ## decision
@@ -163,4 +163,4 @@ receipt: commit:c2a29a3bd13bb7040e8f1758d4a5ea0f8c40d68e
 
 ## omitted
 
-Omitted: 852 (budget 1, lower_score 239, duplicate 22, excluded_unnecessary 590, unknown_task 0)
+Omitted: 863 (budget 1, lower_score 245, duplicate 22, excluded_unnecessary 595, unknown_task 0)

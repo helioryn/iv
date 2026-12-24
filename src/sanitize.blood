@@ -66,9 +66,60 @@ priv fn scrub_home_paths(text: str) -> str {
     out
 }
 
-/// Redact a case-insensitive token prefix (`prefix_lower`) plus its non-delimiter tail with
-/// `[redacted]`. The prefix must start on a word boundary so `sk-` in `risk-free` or `re_` in
-/// `score_value` is not treated as a secret.
+priv fn tail_has_digit(s: str, start: u64, end: u64) -> bool {
+    for i in start..end {
+        if is_digit_byte(s.byte(i)) {
+            return true
+        }
+    }
+    false
+}
+
+/// True when `prefix_lower` at `pos` in `text` starts on a word boundary and satisfies the
+/// prefix-specific token length rule (`re_` needs a token-like tail: >=16 chars, or >=8 with a
+/// digit, so ordinary identifiers like `re_export` are not redacted).
+priv fn prefix_match_ok(text: str, low: str, pos: u64, prefix_lower: str) -> bool {
+    if pos > 0 && is_wordish(low.byte(pos - 1)) {
+        return false
+    }
+    if prefix_lower == "re_" {
+        let start = pos + prefix_lower.len()
+        let end = skip_token(text, start)
+        let tail = end - start
+        if tail >= 16 {
+            return true
+        }
+        if tail >= 8 && tail_has_digit(text, start, end) {
+            return true
+        }
+        return false
+    }
+    true
+}
+
+/// End of a PEM private-key block: through the matching `END ... PRIVATE KEY` marker line.
+priv fn pem_end(text: str, low: str, pos: u64, prefix_lower: str) -> u64 {
+    let suffix = prefix_lower[6..].clone()
+    let needle = "end ${suffix}"
+    match find_opt_from(low, needle, pos + prefix_lower.len()) {
+        .Some(at) => {
+            let i = at + needle.len()
+            while i < text.len() {
+                let c = text.byte(i)
+                if c == '-' || c == ' ' || c == '\t' {
+                    i += 1
+                } else {
+                    break
+                }
+            }
+            i
+        }
+        .None => text.len(),
+    }
+}
+
+/// Redact a case-insensitive token prefix (`prefix_lower`) plus its tail with `[redacted]`. The
+/// prefix must start on a word boundary; PEM private-key blocks run through their END line.
 priv fn redact_prefix_ci(text: str, prefix_lower: str) -> str {
     let out = ""
     let low = iv.textutil.ascii_lower(text)
@@ -77,14 +128,17 @@ priv fn redact_prefix_ci(text: str, prefix_lower: str) -> str {
     loop {
         let found = find_opt_from(low, prefix_lower, from)
         if found is .Some(pos) {
-            let left_ok = pos == 0 || !is_wordish(low.byte(pos - 1))
-            if !left_ok {
+            if !prefix_match_ok(text, low, pos, prefix_lower) {
                 from = pos + 1
                 continue
             }
             out.push(text[seg..pos])
             out.push("[redacted]")
-            let end = skip_token(text, pos + prefix_lower.len())
+            let end = if prefix_lower.starts_with("begin ") && prefix_lower.ends_with("private key") {
+                pem_end(text, low, pos, prefix_lower)
+            } else {
+                skip_token(text, pos + prefix_lower.len())
+            }
             seg = end
             from = end
             continue
@@ -364,8 +418,9 @@ pub fn contains_phone(text: str) -> bool {
 /// boundary). Each is redacted together with the token that follows it.
 priv fn redact_prefixes() -> Vec<str> {
     [
-        "ghp_", "gho_", "ghs_", "ghu_", "ghr_", "github_pat_", "xoxb-", "akia", "begin private key",
-        "sk-", "re_", "bearer ",
+        "ghp_", "gho_", "ghs_", "ghu_", "ghr_", "github_pat_", "xoxb-", "akia",
+        "begin rsa private key", "begin ec private key", "begin openssh private key",
+        "begin encrypted private key", "begin private key", "sk-", "re_", "bearer ",
     ]
 }
 
@@ -374,11 +429,17 @@ priv fn is_key_char(b: u8) -> bool {
 }
 
 /// True when a lowercase key name looks like a credential field (`password`, `*_token`,
-/// `*secret*`, `api_key`, `access_key`, `private_key`, `authorization`, `credential`, ...).
-/// Plural `*tokens` counters (`tokens`, `estimated_tokens`) are not credentials.
+/// `*secret*`, `api_key`, `access_key`, `private_key`, `authorization`, `cookie`, ...).
+/// Plural/counter keys (`tokens`, `*_count`, `*_budget`, `*_limit`, `*_usage`) are not credentials.
 priv fn sensitive_key(low: str) -> bool {
     if low.is_empty() {
         return false
+    }
+    let counters: Vec<str> = ["_count", "-count", "_budget", "-budget", "_limit", "-limit", "_usage", "-usage"]
+    for i in 0..counters.len() {
+        if low.ends_with(counters[i]) {
+            return false
+        }
     }
     if low.contains("token") && !low.contains("tokens") {
         return true
@@ -401,10 +462,88 @@ priv fn sensitive_key(low: str) -> bool {
     if low.contains("authorization") || low.contains("auth_key") || low.contains("auth-key") {
         return true
     }
-    if low == "auth" || low == "cookie" || low.contains("credential") {
+    if low == "auth" || low == "cookie" || low == "set-cookie" || low.ends_with("-cookie") || low == "www-authenticate" || low == "x-auth-token" || low.contains("credential") {
         return true
     }
     false
+}
+
+/// Header-like keys whose unquoted value is redacted to end of line (Basic/Digest, cookies, ...).
+priv fn is_header_key(low: str) -> bool {
+    low.contains("authorization") || low == "cookie" || low == "set-cookie" || low.ends_with("-cookie")
+        || low == "x-api-key" || low == "www-authenticate" || low == "x-auth-token"
+}
+
+/// Short/common values that are not credentials (used to avoid redacting prose like `auth: ok`).
+priv fn benign_value(low: str) -> bool {
+    if low.is_empty() {
+        return true
+    }
+    let words: Vec<str> = [
+        "ok", "none", "true", "false", "null", "yes", "no", "pending", "not", "really", "na",
+        "n/a", "unknown", "unset", "empty", "maybe", "on", "off", "auto", "default", "enabled",
+        "disabled", "required", "optional",
+    ]
+    for i in 0..words.len() {
+        if low == words[i] {
+            return true
+        }
+    }
+    false
+}
+
+priv fn next_line_start(s: str, at: u64) -> u64 {
+    let p = at
+    if p < s.len() && s.byte(p) == '\r' {
+        p += 1
+    }
+    if p < s.len() && s.byte(p) == '\n' {
+        p += 1
+    }
+    p
+}
+
+/// End index of a YAML block scalar (or indented continuation) that follows `from`; excludes the
+/// newline of the last consumed body line so dedented text stays on its own line.
+priv fn block_scalar_end(s: str, v: u64, key_indent: u64) -> u64 {
+    let n = s.len()
+    let pos = v
+    while pos < n && s.byte(pos) != '\n' && s.byte(pos) != '\r' {
+        pos += 1
+    }
+    if pos >= n {
+        return n
+    }
+    let line_pos = next_line_start(s, pos)
+    let body_end = v
+    let any_body = false
+    let lp = line_pos
+    while lp < n {
+        let le = lp
+        while le < n && s.byte(le) != '\n' && s.byte(le) != '\r' {
+            le += 1
+        }
+        let k = lp
+        while k < le && (s.byte(k) == ' ' || s.byte(k) == '\t') {
+            k += 1
+        }
+        let blank = k == le
+        if blank {
+            lp = next_line_start(s, le)
+            continue
+        }
+        let indent = k - lp
+        if indent <= key_indent {
+            break
+        }
+        any_body = true
+        body_end = le
+        lp = next_line_start(s, le)
+    }
+    if !any_body {
+        return v
+    }
+    body_end
 }
 
 /// If `p` points at `=` or `:` after a sensitive key (quoted or bare), return the range to redact:
@@ -464,14 +603,22 @@ priv fn assignment_end(s: str, p: u64) -> Option<(u64, u64)> {
     if !sensitive_key(key_low) {
         return .None
     }
+    let line_start = replace_start
+    while line_start > 0 && s.byte(line_start - 1) != '\n' {
+        line_start -= 1
+    }
+    let key_indent = replace_start - line_start
     let v = p + 1
     while v < n && (s.byte(v) == ' ' || s.byte(v) == '\t') {
         v += 1
     }
     if v >= n || s.byte(v) == '\n' || s.byte(v) == '\r' {
-        return .Some((replace_start, v))
+        return .Some((replace_start, block_scalar_end(s, v, key_indent)))
     }
     let first = s.byte(v)
+    if first == '|' || first == '>' {
+        return .Some((replace_start, block_scalar_end(s, v, key_indent)))
+    }
     if first == '"' || first == '\'' {
         let end = v + 1
         let closed = false
@@ -494,13 +641,21 @@ priv fn assignment_end(s: str, p: u64) -> Option<(u64, u64)> {
         }
         return .Some((replace_start, end))
     }
+    let header = is_header_key(key_low)
     let end = v
     while end < n {
         let c = s.byte(end)
-        if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == ',' || c == ';' || c == '}' || c == ')' || c == '"' || c == '\'' {
+        if c == '\n' || c == '\r' {
+            break
+        }
+        if !header && (c == ' ' || c == '\t' || c == ',' || c == ';' || c == '}' || c == ')' || c == '"' || c == '\'') {
             break
         }
         end += 1
+    }
+    let value_low = iv.textutil.ascii_lower(iv.textutil.collapse_ws(s[v..end].clone()))
+    if benign_value(value_low) {
+        return .None
     }
     .Some((replace_start, end))
 }
@@ -555,7 +710,7 @@ priv fn has_token_prefix(text: str, prefix_lower: str) -> bool {
     loop {
         let found = find_opt_from(low, prefix_lower, from)
         if found is .Some(pos) {
-            if pos == 0 || !is_wordish(low.byte(pos - 1)) {
+            if prefix_match_ok(text, low, pos, prefix_lower) {
                 return true
             }
             from = pos + 1
@@ -617,11 +772,38 @@ pub fn is_safe_output(text: str) -> bool {
     if contains_sensitive_assignment(text) {
         return false
     }
+    if contains_sensitive_prefix(text) {
+        return false
+    }
+    true
+}
+
+priv fn contains_sensitive_prefix(text: str) -> bool {
     let prefixes = redact_prefixes()
     for i in 0..prefixes.len() {
         if has_token_prefix(text, prefixes[i]) {
-            return false
+            return true
         }
+    }
+    false
+}
+
+/// Structural safety for receipt references/paths: no absolute home paths, session ids, control
+/// characters, emails or credential token prefixes. Deliberately does NOT run the assignment /
+/// sensitive-key heuristic, so legitimate paths such as `work/notes/token-budget.md`,
+/// `authorization.md` or `password-policy.md` stay valid citations.
+pub fn is_safe_reference(text: str) -> bool {
+    if text.contains("/home/") || text.contains("/Users/") || text.contains("ses_") {
+        return false
+    }
+    if text.contains("\n") || text.contains("\r") || text.contains("\t") {
+        return false
+    }
+    if contains_email(text) {
+        return false
+    }
+    if contains_sensitive_prefix(text) {
+        return false
     }
     true
 }

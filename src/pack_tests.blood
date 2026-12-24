@@ -474,3 +474,29 @@ test "hostile fixture shapes never survive in markdown or json" {
         assert md.contains("[redacted-session]")
     }
 }
+
+test "dropped task candidates surface in status and notes" {
+    let ctx = iv.rank.TaskContext {
+        id: "T-20990101-001"
+        title: "Dropped fixture task"
+        keywords: []
+        ref_ids: []
+        target_path: ""
+        found: true
+    }
+    let ranked = iv.rank.Ranked { ctx, facts: [], dropped_receipt: 1, dropped_empty: 1 }
+    let statuses: Vec<iv.model.SourceStatus> = [iv.model.SourceStatus.new("tasks", "ok", "3 task files")]
+    let res = iv.pack.build("T-20990101-001", 500, "studio", "studio", statuses, ranked)
+    assert res.pack.source.statuses.len() == 1
+    assert res.pack.source.statuses[0].state == "partial"
+    assert res.pack.source.statuses[0].detail.contains("2 dropped (invalid receipt, empty excerpt)")
+    let has_note = false
+    for i in 0..res.pack.notes.len() {
+        if res.pack.notes[i].contains("2 task candidate(s) dropped (invalid receipt, empty excerpt)") {
+            has_note = true
+        }
+    }
+    assert has_note
+    assert iv.sanitize.is_safe_output(res.markdown)
+    assert iv.sanitize.is_safe_output(std.json.encode(res.pack))
+}

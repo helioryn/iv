@@ -118,14 +118,14 @@ pub fn parse(text: str) -> Ledger {
 }
 
 /// Turn ledger rows into receipt-backed facts (kind `ledger`, receipt kind `ledger`).
-pub fn facts(ledger: Ledger, path: str) -> Vec<iv.model.Candidate> {
-    let out: Vec<iv.model.Candidate> = []
+pub fn facts(ledger: Ledger, path: str) -> iv.model.Batch {
+    let b = iv.model.Batch.empty()
     for i in 0..ledger.rows.len() {
         let row = ledger.rows[i].clone()
         match (try iv.model.Receipt.file("ledger", path, row.line, row.line)) {
-            .Ok(r) => iv.model.push_candidate(mut out, "ledger", row.text, r),
-            .Err(_) => (),
+            .Ok(r) => iv.model.Batch.add(mut b, "ledger", row.text, r),
+            .Err(_) => b.dropped_receipt += 1,
         }
     }
-    out
+    b
 }
