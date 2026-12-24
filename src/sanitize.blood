@@ -1,9 +1,22 @@
-/// Privacy boundary for everything IV emits: home paths become `~/...`, session ids and
-/// credential-like tokens are redacted, receipts are source-relative.
+/// Privacy boundary for everything IV emits: home paths become `~/...`, session ids,
+/// credential-like tokens/assignments, email addresses and phone-like numbers are redacted,
+/// receipts are source-relative.
 namespace iv.sanitize
 
-priv fn find_opt(s: str, needle: str) -> Option<u64> {
-    try { .Some(s.find(needle)?) } catch { NotFound { .. } => .None }
+priv fn find_opt_from(s: str, needle: str, from: u64) -> Option<u64> {
+    try { .Some(s.find_from(needle, from)?) } catch { NotFound { .. } => .None }
+}
+
+priv fn is_wordish(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+priv fn is_alpha_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+priv fn is_digit_byte(b: u8) -> bool {
+    b >= '0' && b <= '9'
 }
 
 priv fn is_delim(b: u8) -> bool {
@@ -25,8 +38,8 @@ priv fn scrub_home_paths(text: str) -> str {
     let out = ""
     let rest = text
     loop {
-        let home = find_opt(rest, "/home/")
-        let users = find_opt(rest, "/Users/")
+        let home = find_opt_from(rest, "/home/", 0)
+        let users = find_opt_from(rest, "/Users/", 0)
         let at: u64 = match (home, users) {
             (.Some(h), .Some(u)) => std.num.min(h, u),
             (.Some(h), .None) => h,
@@ -40,7 +53,7 @@ priv fn scrub_home_paths(text: str) -> str {
         out.push(rest[..at])
         out.push("~/")
         let after_prefix = at + prefix_len
-        let slash = find_opt(rest[after_prefix..], "/")
+        let slash = find_opt_from(rest[after_prefix..], "/", 0)
         if slash is .Some(s) {
             rest = rest[after_prefix + s + 1..]
         } else {
@@ -53,22 +66,32 @@ priv fn scrub_home_paths(text: str) -> str {
     out
 }
 
-/// Replace every occurrence of `prefix` plus its non-delimiter tail with `[redacted]`.
-priv fn redact_prefix(text: str, prefix: str) -> str {
+/// Redact a case-insensitive token prefix (`prefix_lower`) plus its non-delimiter tail with
+/// `[redacted]`. The prefix must start on a word boundary so `sk-` in `risk-free` or `re_` in
+/// `score_value` is not treated as a secret.
+priv fn redact_prefix_ci(text: str, prefix_lower: str) -> str {
     let out = ""
-    let rest = text
+    let low = iv.textutil.ascii_lower(text)
+    let seg: u64 = 0
+    let from: u64 = 0
     loop {
-        let at = find_opt(rest, prefix)
-        if at is .Some(pos) {
-            out.push(rest[..pos])
+        let found = find_opt_from(low, prefix_lower, from)
+        if found is .Some(pos) {
+            let left_ok = pos == 0 || !is_wordish(low.byte(pos - 1))
+            if !left_ok {
+                from = pos + 1
+                continue
+            }
+            out.push(text[seg..pos])
             out.push("[redacted]")
-            let end = skip_token(rest, pos + prefix.len())
-            rest = rest[end..]
-        } else {
-            break
+            let end = skip_token(text, pos + prefix_lower.len())
+            seg = end
+            from = end
+            continue
         }
+        break
     }
-    out.push(rest)
+    out.push(text[seg..])
     out
 }
 
@@ -77,7 +100,7 @@ priv fn redact_sessions(text: str) -> str {
     let out = ""
     let rest = text
     loop {
-        let at = find_opt(rest, "ses_")
+        let at = find_opt_from(rest, "ses_", 0)
         if at is .Some(pos) {
             out.push(rest[..pos])
             out.push("[redacted-session]")
@@ -99,26 +122,464 @@ priv fn redact_sessions(text: str) -> str {
     out
 }
 
-/// Credential-like prefixes that must never survive into output. Each is redacted together with
-/// the token that follows it.
+// --- email redaction ---
+
+priv fn is_email_local_char(b: u8) -> bool {
+    is_wordish(b) || b == '.' || b == '%' || b == '+' || b == '-'
+}
+
+priv fn is_email_domain_char(b: u8) -> bool {
+    is_wordish(b) || b == '.' || b == '-'
+}
+
+/// A dotted domain whose final label is a letter-only TLD (at least 2 letters): `example.com`
+/// is an email domain; `v1.2.0`, `2ba723c` and `1.2.3` are not (so `repo@tag` / `project@sha`
+/// strings are never mistaken for emails).
+priv fn is_email_domain(domain: str) -> bool {
+    if domain.is_empty() || domain.starts_with(".") || domain.ends_with(".") || domain.contains("..") {
+        return false
+    }
+    if !domain.contains(".") || domain.contains("@") {
+        return false
+    }
+    let parts = domain.split(".")
+    if parts.len() < 2 {
+        return false
+    }
+    let tld = parts[parts.len() - 1]
+    if tld.len() < 2 || !is_alpha_byte(tld.byte(0)) {
+        return false
+    }
+    for i in 0..tld.len() {
+        if !is_alpha_byte(tld.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+/// Replace email addresses (local@domain.tld) with `[redacted-email]`.
+priv fn redact_emails(text: str) -> str {
+    let out = ""
+    let seg = 0
+    let i: u64 = 0
+    while i < text.len() {
+        if text.byte(i) == '@' {
+            let left = i
+            while left > seg && is_email_local_char(text.byte(left - 1)) {
+                left -= 1
+            }
+            let right = i + 1
+            while right < text.len() && is_email_domain_char(text.byte(right)) {
+                right += 1
+            }
+            while right > i + 1 && text.byte(right - 1) == '.' {
+                right -= 1
+            }
+            let local_ok = left < i
+            let domain_ok = right > i + 1 && is_email_domain(text[i + 1..right])
+            if local_ok && domain_ok {
+                out.push(text[seg..left])
+                out.push("[redacted-email]")
+                seg = right
+                i = right
+                continue
+            }
+        }
+        i += 1
+    }
+    out.push(text[seg..])
+    out
+}
+
+pub fn contains_email(text: str) -> bool {
+    let i: u64 = 0
+    while i < text.len() {
+        if text.byte(i) == '@' {
+            let left = i
+            while left > 0 && is_email_local_char(text.byte(left - 1)) {
+                left -= 1
+            }
+            let right = i + 1
+            while right < text.len() && is_email_domain_char(text.byte(right)) {
+                right += 1
+            }
+            let trimmed = right
+            while trimmed > i + 1 && text.byte(trimmed - 1) == '.' {
+                trimmed -= 1
+            }
+            if left < i && trimmed > i + 1 && is_email_domain(text[i + 1..trimmed]) {
+                return true
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+// --- phone redaction ---
+
+priv fn digits3_at(s: str, at: u64) -> bool {
+    at + 3 <= s.len() && is_digit_byte(s.byte(at)) && is_digit_byte(s.byte(at + 1)) && is_digit_byte(s.byte(at + 2))
+}
+
+/// Match `ddd-dddd` / `ddd.dddd` / `ddd dddd` at `at`, with a non-word boundary after it.
+priv fn match_3_4(s: str, at: u64) -> Option<u64> {
+    if at + 8 > s.len() {
+        return .None
+    }
+    if !digits3_at(s, at) {
+        return .None
+    }
+    let sep = s.byte(at + 3)
+    if sep != '-' && sep != '.' && sep != ' ' {
+        return .None
+    }
+    for k in 0..4 {
+        if !is_digit_byte(s.byte(at + 4 + k)) {
+            return .None
+        }
+    }
+    let end = at + 8
+    if end < s.len() && is_wordish(s.byte(end)) {
+        return .None
+    }
+    .Some(end)
+}
+
+/// Match `ddd-ddd-dddd` / `ddd.ddd.dddd` / `ddd ddd dddd` at `at`.
+priv fn match_3_3_4(s: str, at: u64) -> Option<u64> {
+    if at + 12 > s.len() {
+        return .None
+    }
+    if !digits3_at(s, at) {
+        return .None
+    }
+    let sep1 = s.byte(at + 3)
+    if sep1 != '-' && sep1 != '.' && sep1 != ' ' {
+        return .None
+    }
+    if !digits3_at(s, at + 4) {
+        return .None
+    }
+    let sep2 = s.byte(at + 7)
+    if sep2 != '-' && sep2 != '.' && sep2 != ' ' {
+        return .None
+    }
+    for k in 0..4 {
+        if !is_digit_byte(s.byte(at + 8 + k)) {
+            return .None
+        }
+    }
+    let end = at + 12
+    if end < s.len() && is_wordish(s.byte(end)) {
+        return .None
+    }
+    .Some(end)
+}
+
+/// Match a phone-like number starting at `i`: `+<10-15 digits>` (optional separators) or
+/// `(ddd) ddd-dddd` or `ddd-ddd-dddd`. Dates and task ids do not match.
+priv fn phone_match_end(s: str, i: u64) -> Option<u64> {
+    let n = s.len()
+    let prev_ok = i == 0 || !is_wordish(s.byte(i - 1))
+    if !prev_ok {
+        return .None
+    }
+    let b = s.byte(i)
+    if b == '+' {
+        if i + 1 >= n || !is_digit_byte(s.byte(i + 1)) {
+            return .None
+        }
+        let j = i + 1
+        let digits: u64 = 0
+        let last_end: u64 = i + 1
+        while j < n {
+            let c = s.byte(j)
+            if is_digit_byte(c) {
+                digits += 1
+                j += 1
+                last_end = j
+            } else if c == '-' || c == '.' || c == ' ' || c == '(' || c == ')' {
+                j += 1
+            } else {
+                break
+            }
+        }
+        if digits >= 10 && digits <= 15 {
+            return .Some(last_end)
+        }
+        return .None
+    }
+    if b == '(' {
+        if i + 5 > n || !digits3_at(s, i + 1) || s.byte(i + 4) != ')' {
+            return .None
+        }
+        let k = i + 5
+        let k2 = if k < n && (s.byte(k) == ' ' || s.byte(k) == '-' || s.byte(k) == '.') { k + 1 } else { k }
+        return match_3_4(s, k2)
+    }
+    if is_digit_byte(b) {
+        return match_3_3_4(s, i)
+    }
+    .None
+}
+
+/// Replace phone-like numbers with `[redacted-phone]`.
+priv fn redact_phones(text: str) -> str {
+    let out = ""
+    let seg: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        match phone_match_end(text, i) {
+            .Some(end) => {
+                out.push(text[seg..i])
+                out.push("[redacted-phone]")
+                seg = end
+                i = end
+            },
+            .None => {
+                i += 1
+            },
+        }
+    }
+    out.push(text[seg..])
+    out
+}
+
+pub fn contains_phone(text: str) -> bool {
+    let i: u64 = 0
+    while i < text.len() {
+        if phone_match_end(text, i) is .Some(_) {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+// --- credential tokens and key/value assignments ---
+
+/// Token prefixes that must never survive into output (matched case-insensitively on a word
+/// boundary). Each is redacted together with the token that follows it.
 priv fn redact_prefixes() -> Vec<str> {
     [
-        "ghp_", "gho_", "ghs_", "github_pat_", "xoxb-", "AKIA", "BEGIN PRIVATE KEY",
-        "password=", "passwd=", "token=", "secret=", "api_key=", "sk-proj-", "sk-ant-",
+        "ghp_", "gho_", "ghs_", "ghu_", "ghr_", "github_pat_", "xoxb-", "akia", "begin private key",
+        "sk-", "re_", "bearer ",
     ]
 }
 
-/// Scrub a piece of source text for output: home paths, session ids, credential-like tokens.
+priv fn is_key_char(b: u8) -> bool {
+    is_wordish(b) || b == '-' || b == '.'
+}
+
+/// True when a lowercase key name looks like a credential field (`password`, `*_token`,
+/// `*secret*`, `api_key`, `access_key`, `private_key`, `authorization`, `credential`, ...).
+/// Plural `*tokens` counters (`tokens`, `estimated_tokens`) are not credentials.
+priv fn sensitive_key(low: str) -> bool {
+    if low.is_empty() {
+        return false
+    }
+    if low.contains("token") && !low.contains("tokens") {
+        return true
+    }
+    if low.contains("password") || low.contains("passwd") {
+        return true
+    }
+    if low.contains("secret") {
+        return true
+    }
+    if low.contains("api_key") || low.contains("apikey") || low.contains("api-key") {
+        return true
+    }
+    if low.contains("access_key") || low.contains("access-key") {
+        return true
+    }
+    if low.contains("private_key") || low.contains("private-key") {
+        return true
+    }
+    if low.contains("authorization") || low.contains("auth_key") || low.contains("auth-key") {
+        return true
+    }
+    if low == "auth" || low == "cookie" || low.contains("credential") {
+        return true
+    }
+    false
+}
+
+/// If `p` points at `=` or `:` after a sensitive key (quoted or bare), return the range to redact:
+/// `(start including a quoted key's opening quote, end after the value)`.
+priv fn assignment_end(s: str, p: u64) -> Option<(u64, u64)> {
+    let n = s.len()
+    if p >= n {
+        return .None
+    }
+    let b = s.byte(p)
+    if b != '=' && b != ':' {
+        return .None
+    }
+    let q = p
+    while q > 0 && (s.byte(q - 1) == ' ' || s.byte(q - 1) == '\t') {
+        q -= 1
+    }
+    if q == 0 {
+        return .None
+    }
+    let replace_start: u64 = 0
+    let key_start: u64 = 0
+    let key_end: u64 = 0
+    let last = s.byte(q - 1)
+    if last == '"' || last == '\'' {
+        let k = q - 1
+        let found = false
+        while k > 0 {
+            k -= 1
+            if s.byte(k) == last {
+                found = true
+                break
+            }
+        }
+        if !found {
+            return .None
+        }
+        replace_start = k
+        key_start = k + 1
+        key_end = q - 1
+    } else {
+        let k = q
+        while k > 0 && is_key_char(s.byte(k - 1)) {
+            k -= 1
+        }
+        if k >= q {
+            return .None
+        }
+        replace_start = k
+        key_start = k
+        key_end = q
+    }
+    if key_end <= key_start {
+        return .None
+    }
+    let key_low = iv.textutil.ascii_lower(s[key_start..key_end].clone())
+    if !sensitive_key(key_low) {
+        return .None
+    }
+    let v = p + 1
+    while v < n && (s.byte(v) == ' ' || s.byte(v) == '\t') {
+        v += 1
+    }
+    if v >= n || s.byte(v) == '\n' || s.byte(v) == '\r' {
+        return .Some((replace_start, v))
+    }
+    let first = s.byte(v)
+    if first == '"' || first == '\'' {
+        let end = v + 1
+        let closed = false
+        while end < n && !closed {
+            let c = s.byte(end)
+            if c == '\\' {
+                if end + 1 < n {
+                    end += 2
+                } else {
+                    end += 1
+                }
+            } else if c == first {
+                end += 1
+                closed = true
+            } else if c == '\n' || c == '\r' {
+                closed = true
+            } else {
+                end += 1
+            }
+        }
+        return .Some((replace_start, end))
+    }
+    let end = v
+    while end < n {
+        let c = s.byte(end)
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == ',' || c == ';' || c == '}' || c == ')' || c == '"' || c == '\'' {
+            break
+        }
+        end += 1
+    }
+    .Some((replace_start, end))
+}
+
+/// Replace every sensitive `key=value`, `key: value`, quoted-JSON-key or JSON key/value pair with
+/// `[redacted]` (case-insensitive key match; quoted and unquoted values).
+priv fn redact_assignments(text: str) -> str {
+    let out = ""
+    let seg: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == '=' || b == ':' {
+            match assignment_end(text, i) {
+                .Some(pair) => {
+                    let start: u64 = pair.0
+                    let end: u64 = pair.1
+                    if start >= seg {
+                        out.push(text[seg..start])
+                        out.push("[redacted]")
+                        seg = end
+                        i = end
+                        continue
+                    }
+                },
+                .None => (),
+            }
+        }
+        i += 1
+    }
+    out.push(text[seg..])
+    out
+}
+
+pub fn contains_sensitive_assignment(text: str) -> bool {
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == '=' || b == ':' {
+            if assignment_end(text, i) is .Some(_) {
+                return true
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn has_token_prefix(text: str, prefix_lower: str) -> bool {
+    let low = iv.textutil.ascii_lower(text)
+    let from: u64 = 0
+    loop {
+        let found = find_opt_from(low, prefix_lower, from)
+        if found is .Some(pos) {
+            if pos == 0 || !is_wordish(low.byte(pos - 1)) {
+                return true
+            }
+            from = pos + 1
+            continue
+        }
+        break
+    }
+    false
+}
+
+/// Scrub a piece of source text for output: home paths, session ids, emails, phone-like numbers,
+/// credential-like token prefixes and key/value assignments.
 pub fn scrub(text: str) -> str {
     let s = scrub_home_paths(text)
     let s = redact_sessions(s)
-    let s = redact_prefix(s, "Bearer ")
+    let s = redact_emails(s)
+    let s = redact_phones(s)
+    let s = redact_prefix_ci(s, "bearer ")
     let prefixes = redact_prefixes()
     let out = s
     for i in 0..prefixes.len() {
-        out = redact_prefix(out, prefixes[i])
+        out = redact_prefix_ci(out, prefixes[i])
     }
-    out
+    redact_assignments(out)
 }
 
 /// A source-relative receipt path: never absolute, never `~`, never escapes with `..`.
@@ -141,7 +602,8 @@ pub fn is_safe_relative(path: str) -> bool {
     true
 }
 
-/// True when scrubbed output is free of absolute home paths, session ids and credential hints.
+/// True when output is free of absolute home paths, session ids, emails, phone-like numbers,
+/// credential-like token prefixes and sensitive key/value assignments.
 pub fn is_safe_output(text: str) -> bool {
     if text.contains("/home/") || text.contains("/Users/") {
         return false
@@ -149,12 +611,15 @@ pub fn is_safe_output(text: str) -> bool {
     if text.contains("ses_") {
         return false
     }
-    if text.contains("Bearer ") {
+    if contains_email(text) || contains_phone(text) {
+        return false
+    }
+    if contains_sensitive_assignment(text) {
         return false
     }
     let prefixes = redact_prefixes()
     for i in 0..prefixes.len() {
-        if text.contains(prefixes[i]) {
+        if has_token_prefix(text, prefixes[i]) {
             return false
         }
     }

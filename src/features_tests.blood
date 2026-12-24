@@ -17,14 +17,15 @@ test "feature rows and prose become receipt-backed facts" {
         assert f.receipt.path == "work/features/alpha.md"
         assert f.receipt.line_end <= lines.len()
         if f.text.starts_with("AL-") {
-            row_ids.push(f.text[..4].clone())
+            row_ids.push(f.text[..6].clone())
             let src = lines[f.receipt.line_start - 1].trim()
             assert src.starts_with("|")
-            assert src.contains(f.text[..4])
+            assert src.contains(f.text[..6])
         }
     }
     assert row_ids.len() == 2
-    assert row_ids[0] == "AL-0" || row_ids[0] == "AL-0"
+    assert row_ids[0] == "AL-001"
+    assert row_ids[1] == "AL-002"
     let has_ctx = false
     for i in 0..facts.len() {
         if facts[i].text.contains("T-20260115-001") {

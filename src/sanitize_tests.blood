@@ -11,7 +11,7 @@ test "scrubs absolute home paths to tilde" {
 test "scrubs session ids and credential-like tokens" {
     assert iv.sanitize.scrub("session ses_d58e1a1f3ffeG9VSjpz69xIjGL launched") == "session [redacted-session] launched"
     assert iv.sanitize.scrub("key ghp_ABCdef123 here") == "key [redacted] here"
-    assert iv.sanitize.scrub("Authorization: Bearer abc.def") == "Authorization: [redacted]"
+    assert iv.sanitize.scrub("Authorization: Bearer abc.def") == "[redacted]"
     assert iv.sanitize.scrub("token=abc123 next") == "[redacted] next"
     assert iv.sanitize.scrub("password=hunter2") == "[redacted]"
     assert iv.sanitize.scrub("api_key=zzz") == "[redacted]"
@@ -24,6 +24,56 @@ test "scrubs session ids and credential-like tokens" {
     assert !iv.sanitize.is_safe_output("ghp_123")
     assert !iv.sanitize.is_safe_output("token=zzz")
     assert iv.sanitize.is_safe_output(iv.sanitize.scrub("/home/alice/ses_abc ghp_123 token=x"))
+}
+
+test "scrubs upper/mixed-case assignments and new token prefixes" {
+    assert iv.sanitize.scrub("PASSWORD=hunter2 next") == "[redacted] next"
+    assert iv.sanitize.scrub("TOKEN=uppertok") == "[redacted]"
+    assert iv.sanitize.scrub("SECRET=uppersec") == "[redacted]"
+    assert iv.sanitize.scrub("AWS_SECRET_ACCESS_KEY=awsval next") == "[redacted] next"
+    assert iv.sanitize.scrub("key ghu_zzz here") == "key [redacted] here"
+    assert iv.sanitize.scrub("sk-1234567890abcdef") == "[redacted]"
+    assert iv.sanitize.scrub("re_ResendKey123") == "[redacted]"
+    assert iv.sanitize.scrub("\"api_key\": \"abc def\", ok") == "[redacted], ok"
+    assert iv.sanitize.scrub("api_key: abc123 next") == "[redacted] next"
+    assert iv.sanitize.scrub("{\"token\": \"xyz\", \"name\": \"ok\"}") == "{[redacted], \"name\": \"ok\"}"
+    assert iv.sanitize.scrub("{\"api_key\": \"secret-value\"}") == "{[redacted]}"
+    assert iv.sanitize.scrub("password = hunter2") == "[redacted]"
+    // Word-boundary guard: these are not token prefixes.
+    assert iv.sanitize.scrub("risk-free task-pack score_value") == "risk-free task-pack score_value"
+    // Plural counters are not credentials.
+    assert iv.sanitize.scrub("\"tokens\": 84, \"estimated_tokens\": 100") == "\"tokens\": 84, \"estimated_tokens\": 100"
+    // Raw hostile forms fail the output safety predicate and scrubbed forms pass it.
+    let raws: Vec<str> = [
+        "PASSWORD=hunter2",
+        "TOKEN=uppertok",
+        "SECRET=uppersec",
+        "AWS_SECRET_ACCESS_KEY=awsval",
+        "ghu_zzz",
+        "sk-1234567890abcdef",
+        "re_ResendKey123",
+        "\"api_key\": \"secret-value\"",
+    ]
+    for i in 0..raws.len() {
+        assert !iv.sanitize.is_safe_output(raws[i])
+        assert iv.sanitize.is_safe_output(iv.sanitize.scrub(raws[i]))
+    }
+}
+
+test "scrubs emails and phone-like numbers, keeps dates and task ids" {
+    assert iv.sanitize.scrub("contact llo@example.com now") == "contact [redacted-email] now"
+    assert iv.sanitize.scrub("mail hello@helioryn.com.") == "mail [redacted-email]."
+    assert iv.sanitize.scrub("phone +19074447150.") == "phone [redacted-phone]."
+    assert iv.sanitize.scrub("call (907) 444-7150 today") == "call [redacted-phone] today"
+    assert iv.sanitize.scrub("digits 907-444-7150 end") == "digits [redacted-phone] end"
+    assert iv.sanitize.scrub("release helioryn/emmaus@v1.2.0 and backstage@2ba723c") == "release helioryn/emmaus@v1.2.0 and backstage@2ba723c"
+    assert iv.sanitize.scrub("2026-12-24 and T-20261224-177 and 192.168.1.1 and v1.2.3") == "2026-12-24 and T-20261224-177 and 192.168.1.1 and v1.2.3"
+    assert !iv.sanitize.is_safe_output("llo@helioryn.com")
+    assert !iv.sanitize.is_safe_output("hello@helioryn.com")
+    assert !iv.sanitize.is_safe_output("+19074447150")
+    assert !iv.sanitize.is_safe_output("(907) 444-7150")
+    assert iv.sanitize.is_safe_output("2026-12-24 T-20261224-177 repo@v1.2.0")
+    assert iv.sanitize.is_safe_output(iv.sanitize.scrub("llo@helioryn.com +19074447150"))
 }
 
 test "relative receipt paths" {
@@ -39,7 +89,11 @@ test "relative receipt paths" {
 
 /// Seeded property: scrubbing is idempotent and always yields safe output for hostile text.
 test "property: scrub is idempotent and safe" (seed: u64) {
-    let alphabet: Vec<str> = ["/home/u/", "/Users/v/", "ses_", "ghp_", "token=", "Bearer ", "AKIA", "sk-ant-", "abc", "/", " ", "\n", "[redacted]", "work/", ".md:4"]
+    let alphabet: Vec<str> = [
+        "/home/u/", "/Users/v/", "ses_", "ghp_", "ghu_", "token=", "Bearer ", "AKIA", "sk-ant-",
+        "re_", "PASSWORD=", "\"api_key\": \"", "llo@example.com", "+19074447150", "907-444-7150",
+        "abc", "/", " ", "\n", "[redacted]", "work/", ".md:4", "tokens: 10",
+    ]
     let state = seed + 7
     let buf = ""
     for i in 0..24 {

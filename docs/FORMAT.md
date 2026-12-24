@@ -2,6 +2,9 @@
 
 `iv drip --task <T-id> --budget <tokens> [--out DIR] [--source DIR]`
 
+The Blood toolchain is pinned in `package.blood` (`toolchain: "0.0.21"`); IV has zero Blood package
+dependencies (no `package.lock`).
+
 Reads a project's real trail **read-only**, indexes receipt-backed facts, ranks them for one task,
 and emits `context-pack.md` (the budgeted, human/agent-readable pack) plus `context-pack.json`
 (the full machine-readable record) under `--out` (default `context-pack`).
@@ -26,13 +29,15 @@ Studio records (when `work/` exists):
 - `work/ledger.md` — rows in `Active`, `Waiting on owner`, `Blocked`, `Recently completed` and
   `Parked` tables (kind `ledger`, receipt kind `ledger`).
 - `work/decisions.md` — dated `##` sections, split at bullet boundaries so each chunk covers only
-  the lines it cites (kind `decision`, receipt kind `decision`).
+  the lines it cites. Every split chunk restarts with the section heading text and is cited from
+  the heading line to the last bullet line in that chunk (kind `decision`, receipt kind
+  `decision`).
 - `work/tasks/*.md` — title, `- **Key:** value` fields and `##` sections. Full facts are emitted for
   the target task file, task files mentioning the target id, and task files cross-referenced by
   the target task; every other task file contributes only its title fact (kind `task`).
 - `work/features/*.md` — table rows (feature-map / pillar rows) plus non-table prose chunks (kind
   `feature`).
-- `work/knowledge/*.md` — markdown chunks (kind `knowledge`).
+- `work/knowledge/*.md` — markdown chunks (kind `knowledge`), capped at 10 chunks per file.
 
 Notes and docs:
 
@@ -48,15 +53,19 @@ Repo files and git:
 - Eligible text files outside `work/` (source/scripts/config/text extensions) become one fact each:
   first three non-empty lines with their exact line range (kind `repo`), capped at 80 files.
 - `git -C <source> log -n 120 --format=%H%x1f%s` becomes commit facts (kind `commit`, text
-  `<short7> <subject>`, receipt `commit:<full sha>`).
+  `<short7> <subject>`, receipt `commit:<full sha>`). Note: `git -C` uses git's normal discovery, so
+  if `--source` has no `.git` of its own but sits inside an enclosing repository, that enclosing
+  repository's history is what gets read; point `--source` at a repo root for repo-local history.
 
 Excluded from every walk: `.git`, `node_modules`, `target`, `build`, `dist`, `out`, `.next`,
 `.venv`, `venv`, `vendor`, `.cache`, `coverage`, `blood-build`, `.blood`, `.blood-db`, `.tmp`,
 `logs`, `approvals`, `tools`; at the root also `work`, `examples`, `fixtures`. Files are skipped if
 named like secrets/transcripts (`.env*`, `*secret*`, `*credential*`, `*transcript*`, `*.bak`) or
 carrying an excluded/binary extension (`.key`, `.pem`, `.log`, `.db`, `.sqlite*`, `.jsonl`,
-images, archives, binaries, `.map`, `.lock`, …), or larger than 128 KiB. Receipts never contain
-absolute paths.
+images, archives, binaries, `.map`, `.lock`, …). The 128 KiB size cap applies to the bounded
+`read_small` reader used for notes, docs and repo files; the structured Studio records (`ledger.md`,
+`decisions.md`, `tasks/*.md`, `features/*.md`, `knowledge/*.md`) are read with `read_text` and are
+not size-capped. Receipts never contain absolute paths.
 
 Missing/unreadable inputs are recorded as `SourceStatus` entries with state `ok`, `empty`,
 `partial` or `unavailable`; they never produce invented facts. `--task` not found in the source
@@ -191,11 +200,25 @@ Omitted: <N> (budget <a>, lower_score <b>, duplicate <c>, excluded_unnecessary <
 ## Redaction & privacy
 
 All emitted text (fact excerpts, reasons, notes, status details, JSON) is scrubbed:
-`/home/<user>/…` and `/Users/<user>/…` become `~/…`; `ses_<id>` becomes `[redacted-session]`;
-credential-like tokens (`ghp_`, `gho_`, `ghs_`, `github_pat_`, `xoxb-`, `AKIA`,
-`BEGIN PRIVATE KEY`, `password=`, `passwd=`, `token=`, `secret=`, `api_key=`, `sk-proj-`,
-`sk-ant-`, `Bearer …`) become `[redacted]`. Receipts are source-relative. No network, TLS or
-crypto code exists in IV.
+
+- `/home/<user>/…` and `/Users/<user>/…` become `~/…`;
+- `ses_<id>` becomes `[redacted-session]`;
+- email addresses (`local@domain.tld`, letter-only TLD) become `[redacted-email]`;
+- phone-like numbers (`+<10-15 digits>` with optional separators, `(ddd) ddd-dddd`,
+  `ddd-ddd-dddd`) become `[redacted-phone]` (dates, task ids and versions are preserved);
+- credential-like token prefixes, matched case-insensitively on a word boundary, become
+  `[redacted]`: `ghp_`, `gho_`, `ghs_`, `ghu_`, `ghr_`, `github_pat_`, `xoxb-`, `AKIA`,
+  `BEGIN PRIVATE KEY`, `sk-`, `re_`, `Bearer …`;
+- sensitive key/value assignments, matched case-insensitively on the key and redacted whole
+  (quoted or unquoted keys/values, `=` or `:` forms): `password`/`passwd`, `*token*` (excluding
+  plural counters such as `tokens` / `estimated_tokens`), `*secret*`, `api_key`/`apikey`,
+  `access_key`, `private_key`, `authorization`, `auth`, `cookie`, `credential` — e.g.
+  `PASSWORD=hunter2`, `TOKEN=uppertok`, `AWS_SECRET_ACCESS_KEY=awsval`, `"api_key": "…"`.
+
+`is_safe_output` rejects output containing any of these forms (absolute home paths, `ses_`, email
+addresses, phone-like numbers, token prefixes or sensitive assignments) and tests run it over the
+emitted Markdown and JSON. Receipts are source-relative. No network, TLS or crypto code exists in
+IV.
 
 ## Determinism
 
