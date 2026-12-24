@@ -1,0 +1,134 @@
+/// Read-only parser for Studio task files (`work/tasks/T-*.md`): title, header fields and
+/// sections, each with 1-based line numbers.
+namespace iv.tasks
+
+@derive(Eq)
+pub struct HeaderField {
+    pub key: str
+    pub value: str
+    pub line: u64
+}
+
+@derive(Eq)
+pub struct DocLine {
+    pub text: str
+    pub line: u64
+}
+
+@derive(Eq)
+pub struct Section {
+    pub heading: str
+    pub line: u64
+    pub body: Vec<DocLine>
+}
+
+@derive(Eq)
+pub struct TaskDoc {
+    pub path: str
+    pub id: str
+    pub raw: str
+    pub title: str
+    pub title_line: u64
+    pub fields: Vec<HeaderField>
+    pub sections: Vec<Section>
+}
+
+priv fn find_opt(s: str, needle: str) -> Option<u64> {
+    try { .Some(s.find(needle)?) } catch { NotFound { .. } => .None }
+}
+
+/// Parse one task file. `path` is the source-relative path (`work/tasks/<id>.md`).
+pub fn parse(path: str, text: str) -> TaskDoc {
+    let fields: Vec<HeaderField> = []
+    let sections: Vec<Section> = []
+    let title = ""
+    let title_line: u64 = 1
+    let has_title = false
+    let lines = text.lines()
+    let in_section = false
+    for i in 0..lines.len() {
+        let t = lines[i].trim()
+        if !has_title && t.starts_with("# ") {
+            title = t[2..].trim()
+            title_line = i + 1
+            has_title = true
+            continue
+        }
+        if t.starts_with("## ") {
+            sections.push(Section { heading: t[3..].trim(), line: i + 1, body: [] })
+            in_section = true
+            continue
+        }
+        if !in_section && t.starts_with("- **") {
+            let colon = find_opt(t, ":**")
+            if colon is .Some(idx) && idx > 4 {
+                let key = t[4..idx].trim()
+                let value = t[idx + 3..].trim()
+                fields.push(HeaderField { key, value, line: i + 1 })
+                continue
+            }
+        }
+        if in_section && !t.is_empty() {
+            let last = sections.len() - 1
+            sections[last].body.push(DocLine { text: t.clone(), line: i + 1 })
+        }
+    }
+    TaskDoc {
+        path: path.clone()
+        id: iv.textutil.basename_no_md(path)
+        raw: text.clone()
+        title
+        title_line
+        fields
+        sections
+    }
+}
+
+pub fn title_candidate(doc: TaskDoc) -> Vec<iv.model.Candidate> {
+    let out: Vec<iv.model.Candidate> = []
+    if !doc.title.is_empty() {
+        match (try iv.model.Receipt.file("file", doc.path, doc.title_line, doc.title_line)) {
+            .Ok(r) => iv.model.push_candidate(mut out, "task", doc.title, r),
+            .Err(_) => (),
+        }
+    }
+    out
+}
+
+/// Turn a task file into receipt-backed facts (kind `task`, receipt kind `file`): the title,
+/// each `- **Key:** value` header field, and each `##` section with its body lines.
+pub fn facts(doc: TaskDoc) -> Vec<iv.model.Candidate> {
+    let out: Vec<iv.model.Candidate> = []
+    if !doc.title.is_empty() {
+        match (try iv.model.Receipt.file("file", doc.path, doc.title_line, doc.title_line)) {
+            .Ok(r) => iv.model.push_candidate(mut out, "task", doc.title, r),
+            .Err(_) => (),
+        }
+    }
+    for i in 0..doc.fields.len() {
+        let f = doc.fields[i].clone()
+        let raw = "${f.key}: ${f.value}"
+        match (try iv.model.Receipt.file("file", doc.path, f.line, f.line)) {
+            .Ok(r) => iv.model.push_candidate(mut out, "task", raw, r),
+            .Err(_) => (),
+        }
+    }
+    for i in 0..doc.sections.len() {
+        let sec = doc.sections[i].clone()
+        let body = ""
+        let end_line = sec.line
+        for k in 0..sec.body.len() {
+            if k > 0 {
+                body.push(" ")
+            }
+            body.push(sec.body[k].text)
+            end_line = sec.body[k].line
+        }
+        let raw = if body.is_empty() { sec.heading.clone() } else { "${sec.heading} — ${body}" }
+        match (try iv.model.Receipt.file("file", doc.path, sec.line, end_line)) {
+            .Ok(r) => iv.model.push_candidate(mut out, "task", raw, r),
+            .Err(_) => (),
+        }
+    }
+    out
+}

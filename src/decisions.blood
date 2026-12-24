@@ -1,0 +1,80 @@
+/// Read-only parser for `work/decisions.md`: dated `##` sections and their body lines, with
+/// 1-based line numbers. Each section is emitted as receipt-backed chunks that keep the heading
+/// and cover only the lines they cite.
+namespace iv.decisions
+
+@derive(Eq)
+pub struct DecisionBullet {
+    pub text: str
+    pub line: u64
+}
+
+@derive(Eq)
+pub struct DecisionEntry {
+    pub heading: str
+    pub line: u64
+    pub bullets: Vec<DecisionBullet>
+}
+
+pub fn parse(text: str) -> Vec<DecisionEntry> {
+    let out: Vec<DecisionEntry> = []
+    let lines = text.lines()
+    let in_entry = false
+    for i in 0..lines.len() {
+        let t = lines[i].trim()
+        if t.starts_with("## ") {
+            out.push(DecisionEntry { heading: t[3..].trim(), line: i + 1, bullets: [] })
+            in_entry = true
+        } else if in_entry && !t.is_empty() {
+            let body = if t.starts_with("- ") && t.len() > 2 {
+                t[2..].trim().clone()
+            } else {
+                t.clone()
+            }
+            let last = out.len() - 1
+            out[last].bullets.push(DecisionBullet { text: body, line: i + 1 })
+        }
+    }
+    out
+}
+
+priv fn emit(mut out: Vec<iv.model.Candidate>, path: str, chunk: str, line_start: u64, line_end: u64) {
+    match (try iv.model.Receipt.file("decision", path, line_start, line_end)) {
+        .Ok(r) => iv.model.push_candidate(mut out, "decision", chunk, r),
+        .Err(_) => (),
+    }
+}
+
+/// Turn decision sections into receipt-backed facts (kind `decision`, receipt kind `decision`).
+/// Long sections are split at bullet boundaries so each excerpt fits its cited line range.
+pub fn facts(entries: Vec<DecisionEntry>, path: str) -> Vec<iv.model.Candidate> {
+    let out: Vec<iv.model.Candidate> = []
+    for i in 0..entries.len() {
+        let entry = entries[i].clone()
+        if entry.bullets.is_empty() {
+            emit(mut out, path, entry.heading, entry.line, entry.line)
+            continue
+        }
+        let chunk = entry.heading.clone()
+        let chunk_end = entry.line
+        let has_bullet = false
+        for k in 0..entry.bullets.len() {
+            let b = entry.bullets[k].clone()
+            if has_bullet && chunk.len() + b.text.len() > 320 {
+                emit(mut out, path, chunk, entry.line, chunk_end)
+                chunk = "${entry.heading} — ${b.text}"
+                chunk_end = b.line
+            } else if has_bullet {
+                chunk.push(" ")
+                chunk.push(b.text)
+                chunk_end = b.line
+            } else {
+                chunk = "${entry.heading} — ${b.text}"
+                chunk_end = b.line
+            }
+            has_bullet = true
+        }
+        emit(mut out, path, chunk, entry.line, chunk_end)
+    }
+    out
+}

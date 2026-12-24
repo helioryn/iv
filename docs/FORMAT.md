@@ -1,0 +1,204 @@
+# IV context pack — format & policy (slice 1)
+
+`iv drip --task <T-id> --budget <tokens> [--out DIR] [--source DIR]`
+
+Reads a project's real trail **read-only**, indexes receipt-backed facts, ranks them for one task,
+and emits `context-pack.md` (the budgeted, human/agent-readable pack) plus `context-pack.json`
+(the full machine-readable record) under `--out` (default `context-pack`).
+
+## CLI and exit codes
+
+| Flag | Default | Meaning |
+| --- | --- | --- |
+| `--task ID` | required | Task id to drip, e.g. `T-20261224-177` |
+| `--budget N` | required | Non-negative token budget for `context-pack.md` |
+| `--out DIR` | `context-pack` | Output directory for the two pack files |
+| `--source DIR` | `$HOME/Projects/studio` | Source root (read-only, `~/` expanded) |
+
+Exit codes are deterministic: **0** = pack written (including empty packs for an unknown task, an
+unavailable source or a budget too small); **1** = runtime/write failure; **2** = CLI usage error
+(missing/invalid `--task` or `--budget`). A concise summary is printed to stdout.
+
+## Ingest (read-only, bounded)
+
+Studio records (when `work/` exists):
+
+- `work/ledger.md` — rows in `Active`, `Waiting on owner`, `Blocked`, `Recently completed` and
+  `Parked` tables (kind `ledger`, receipt kind `ledger`).
+- `work/decisions.md` — dated `##` sections, split at bullet boundaries so each chunk covers only
+  the lines it cites (kind `decision`, receipt kind `decision`).
+- `work/tasks/*.md` — title, `- **Key:** value` fields and `##` sections. Full facts are emitted for
+  the target task file, task files mentioning the target id, and task files cross-referenced by
+  the target task; every other task file contributes only its title fact (kind `task`).
+- `work/features/*.md` — table rows (feature-map / pillar rows) plus non-table prose chunks (kind
+  `feature`).
+- `work/knowledge/*.md` — markdown chunks (kind `knowledge`).
+
+Notes and docs:
+
+- Other `work/**/*.md` outside `tasks/`, `features/`, `knowledge/` (and excluding `ledger.md`,
+  `decisions.md`, `ledger-archive.md`) — markdown chunks (kind `note`), capped at 80 files / 240
+  chunks / 8 chunks per file. `work/design-council` is read at its top level only (round folders
+  are generated dumps).
+- Markdown outside `work/` (`docs/`, `policy/`, `.opencode/`, root notes, …) — markdown chunks
+  (kind `doc`), capped at 80 files / 120 chunks / 6 chunks per file.
+
+Repo files and git:
+
+- Eligible text files outside `work/` (source/scripts/config/text extensions) become one fact each:
+  first three non-empty lines with their exact line range (kind `repo`), capped at 80 files.
+- `git -C <source> log -n 120 --format=%H%x1f%s` becomes commit facts (kind `commit`, text
+  `<short7> <subject>`, receipt `commit:<full sha>`).
+
+Excluded from every walk: `.git`, `node_modules`, `target`, `build`, `dist`, `out`, `.next`,
+`.venv`, `venv`, `vendor`, `.cache`, `coverage`, `blood-build`, `.blood`, `.blood-db`, `.tmp`,
+`logs`, `approvals`, `tools`; at the root also `work`, `examples`, `fixtures`. Files are skipped if
+named like secrets/transcripts (`.env*`, `*secret*`, `*credential*`, `*transcript*`, `*.bak`) or
+carrying an excluded/binary extension (`.key`, `.pem`, `.log`, `.db`, `.sqlite*`, `.jsonl`,
+images, archives, binaries, `.map`, `.lock`, …), or larger than 128 KiB. Receipts never contain
+absolute paths.
+
+Missing/unreadable inputs are recorded as `SourceStatus` entries with state `ok`, `empty`,
+`partial` or `unavailable`; they never produce invented facts. `--task` not found in the source
+yields an empty pack with a note.
+
+## Receipts
+
+Every fact owns a receipt (`iv.model.Receipt`, validated by `Receipt.is_valid`):
+
+```json
+{
+  "kind": "file",                 // "file" | "ledger" | "decision" | "commit"
+  "reference": "work/tasks/T-20261224-177.md:1",   // "path:line" or "path:start-end", or "commit:<sha>"
+  "path": "work/tasks/T-20261224-177.md",          // source-relative; "" for commits
+  "line_start": 1,                // 1-based; 0 for commits
+  "line_end": 1,                  // 0 for commits
+  "sha": ""                       // full 40-hex SHA for commits; "" otherwise
+}
+```
+
+File receipts must be source-relative (no leading `/`, `~`, `..`, backslash, scheme, or
+drive letter) with `line_start >= 1` and `line_end >= line_start`; commit receipts require a full
+lowercase 40-hex SHA. Fact text is always an excerpt/derived summary of the cited lines or SHA.
+
+## Fact kinds, ids and ranking
+
+Kinds: `task`, `ledger`, `decision`, `feature`, `knowledge`, `note`, `doc`, `repo`, `commit`.
+Fact ids are `F` + 4-digit index (`F0001`, …) in final ranked order.
+
+Signals (deterministic integers, summed; reasons joined with `"; "`):
+
+- target task file facts: **+80** (`target task file`);
+- task-id mention (word-boundary, case-insensitive): **+40** (`mentions <id>`), plus kind bonuses
+  ledger **+20**, decision **+20**, feature **+15**, commit **+25**, non-target task **+10**;
+- keyword overlap with the task title and `##` headings (≤ 4 keywords, stopwords/digits excluded):
+  **+10** each (`keywords: …`);
+- cross-reference to another task id mentioned in the target task file: **+30** (`cross-ref <id>`);
+- commit recency (git-log order): newest 10 **+8**, next 40 **+4**, older **+1**.
+
+Tiebreak order: score desc, source path asc (`git` for commits), line asc, text asc, kind asc,
+receipt reference asc. Duplicates (same lowercased whitespace-collapsed text as an earlier
+candidate) are marked `duplicate`; zero-score candidates are marked `excluded_unnecessary`.
+Omitted facts always carry a reason from: `budget`, `lower_score`, `duplicate`,
+`excluded_unnecessary`, `unknown_task` (when the task file is not found).
+
+## Token budget
+
+The budget governs **`context-pack.md`**, the pack dripped into an agent's context, and counts
+**all emitted markdown bytes** (headers, notes, grouped facts, receipts, omitted summary):
+
+```
+estimated_tokens = ceil(markdown_bytes / 4)
+```
+
+The JSON file is the complete machine-readable record (all candidates, scores, receipts and
+omission reasons) and is not counted against the markdown budget. The `Used:` number in the
+markdown header is iterated to a fixed point so it matches `estimated_tokens`.
+
+Selection is strict rank order: candidates are included as long as the rendered markdown stays
+within budget. The first fact that does not fit is omitted as `budget`; every later positive-score
+fact is omitted as `lower_score`. If no fact fits but the header does, the pack carries
+`budget_too_small: true`, a `Note: budget too small: no fact fits…` line and zero included facts.
+If even the header cannot fit, the minimal deterministic marker
+`# IV context pack — <task>` / `budget too small: <N> tokens cannot fit the pack header` is emitted
+with `budget_too_small: true` and all eligible facts omitted as `budget`. The property tests assert
+`estimated_tokens <= budget` whenever the budget is at least the minimal marker size.
+
+## `context-pack.json`
+
+```json
+{
+  "schema": 1,
+  "generator": "iv 0.1.0",
+  "toolchain": "blood 0.0.21",
+  "task": "T-20261224-177",
+  "task_title": "T-20261224-177 — …",
+  "task_found": true,
+  "budget": 4000,
+  "budget_scope": "context-pack.md",
+  "estimated_tokens": 3945,
+  "pack_bytes": 15777,
+  "budget_too_small": false,
+  "notes": [],
+  "source": {
+    "name": "studio",
+    "display": "~/Projects/studio",
+    "statuses": [{ "source": "ledger", "state": "ok", "detail": "56 ledger rows" }]
+  },
+  "stats": {
+    "candidates": 878, "included": 36, "omitted": 842,
+    "omit_budget": 1, "omit_lower_score": 230, "omit_duplicate": 22,
+    "omit_excluded_unnecessary": 589, "omit_unknown_task": 0
+  },
+  "facts": [
+    {
+      "id": "F0001", "kind": "task", "text": "…",
+      "receipt": { "kind": "file", "reference": "work/tasks/T-20261224-177.md:1", "path": "work/tasks/T-20261224-177.md", "line_start": 1, "line_end": 1, "sha": "" },
+      "score": 160, "reason": "target task file; mentions T-20261224-177; keywords: iv, context, drip, onboarding",
+      "tokens": 84, "included": true, "omitted_reason": ""
+    }
+  ],
+  "omitted": [
+    { "id": "F0099", "kind": "decision", "score": 10, "reference": "work/decisions.md:120-124", "reason": "keywords: …", "omitted_reason": "budget" }
+  ]
+}
+```
+
+`facts[]` lists every candidate in ranked order (included or not); `omitted[]` repeats the omitted
+ones compactly. `stats.omitted` equals the sum of all `omit_*` counters and
+`stats.included + stats.omitted == stats.candidates == facts.length`.
+
+## `context-pack.md`
+
+```
+# IV context pack — <task>
+Task: <title or "(task file not found)">
+Budget: <N> tokens · Used: <U> tokens (estimated ceil(bytes/4))
+Sources: <ok> ok, <empty> empty, <partial> partial, <unavailable> unavailable
+[Note: …]
+
+## <kind>            (only kinds with included facts, fixed order)
+
+### <id> · <kind> · score <score> · <reason>
+<excerpt>
+receipt: <reference>
+
+## omitted
+
+Omitted: <N> (budget <a>, lower_score <b>, duplicate <c>, excluded_unnecessary <d>, unknown_task <e>)
+```
+
+## Redaction & privacy
+
+All emitted text (fact excerpts, reasons, notes, status details, JSON) is scrubbed:
+`/home/<user>/…` and `/Users/<user>/…` become `~/…`; `ses_<id>` becomes `[redacted-session]`;
+credential-like tokens (`ghp_`, `gho_`, `ghs_`, `github_pat_`, `xoxb-`, `AKIA`,
+`BEGIN PRIVATE KEY`, `password=`, `passwd=`, `token=`, `secret=`, `api_key=`, `sk-proj-`,
+`sk-ant-`, `Bearer …`) become `[redacted]`. Receipts are source-relative. No network, TLS or
+crypto code exists in IV.
+
+## Determinism
+
+No timestamps, randomness, locale/host absolute paths or unordered iteration: directories are
+sorted, candidates are sorted by the explicit tiebreak above, all caps are fixed, and two runs on
+the same inputs produce byte-identical `context-pack.md` and `context-pack.json`.

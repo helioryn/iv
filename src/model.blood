@@ -1,0 +1,219 @@
+/// Fact, receipt and context-pack model.
+///
+/// Structural invariant: every fact owns a `Receipt` pointing at a real source-relative file
+/// line range or a full commit SHA. `Candidate.new` refuses an invalid or unsafe receipt and
+/// scrubs the excerpt; the pack builder never manufactures facts.
+namespace iv.model
+
+/// The receipt on a fact does not point at a valid, source-relative artifact reference.
+pub struct BadReference {
+    pub message: str
+}
+
+/// A citation for one fact. `file`/`ledger`/`decision` receipts are source-relative paths plus a
+/// 1-based line range (`path:line` or `path:line-line_end`); `commit` receipts carry a full SHA.
+@derive(Eq, std.Json)
+pub struct Receipt {
+    pub kind: str
+    pub reference: str
+    pub path: str
+    pub line_start: u64
+    pub line_end: u64
+    pub sha: str
+}
+
+priv fn is_hex40(s: str) -> bool {
+    if s.len() != 40 {
+        return false
+    }
+    for i in 0..s.len() {
+        if !iv.textutil.is_hex_byte(s.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn Receipt.file(kind: str, path: str, line_start: u64, line_end: u64) -> Receipt fails { BadReference } {
+    if kind != "file" && kind != "ledger" && kind != "decision" {
+        fail BadReference { message: "file receipt kind must be file, ledger or decision" }
+    }
+    if !iv.sanitize.is_safe_relative(path) {
+        fail BadReference { message: "receipt path must be source-relative" }
+    }
+    if line_start == 0 || line_end < line_start {
+        fail BadReference { message: "receipt line range is invalid" }
+    }
+    let reference = if line_end == line_start {
+        "${path}:${line_start}"
+    } else {
+        "${path}:${line_start}-${line_end}"
+    }
+    Receipt {
+        kind: kind.clone()
+        reference
+        path: path.clone()
+        line_start
+        line_end
+        sha: ""
+    }
+}
+
+pub fn Receipt.commit(sha: str) -> Receipt fails { BadReference } {
+    if !is_hex40(sha) {
+        fail BadReference { message: "commit receipt needs a full 40-hex SHA" }
+    }
+    Receipt {
+        kind: "commit"
+        reference: "commit:${sha}"
+        path: ""
+        line_start: 0
+        line_end: 0
+        sha: sha.clone()
+    }
+}
+
+/// Re-check a receipt's shape: source-relative paths, real line ranges, full commit SHAs.
+pub fn Receipt.is_valid(r: Receipt) -> bool {
+    if !iv.sanitize.is_safe_output(r.reference) {
+        return false
+    }
+    if r.kind == "commit" {
+        if !r.path.is_empty() || r.line_start != 0 || r.line_end != 0 || !is_hex40(r.sha) {
+            return false
+        }
+        return r.reference == "commit:${r.sha}"
+    }
+    if r.kind != "file" && r.kind != "ledger" && r.kind != "decision" {
+        return false
+    }
+    if !r.sha.is_empty() || !iv.sanitize.is_safe_relative(r.path) {
+        return false
+    }
+    if r.line_start == 0 || r.line_end < r.line_start {
+        return false
+    }
+    let want = if r.line_end == r.line_start {
+        "${r.path}:${r.line_start}"
+    } else {
+        "${r.path}:${r.line_start}-${r.line_end}"
+    }
+    r.reference == want
+}
+
+/// Scrub, collapse and truncate a source excerpt for fact text.
+pub fn excerpt(raw: str, max: u64) -> str {
+    let s = iv.sanitize.scrub(raw)
+    let s = iv.textutil.collapse_ws(s)
+    iv.textutil.limit(s, max)
+}
+
+/// One unscored fact candidate produced by an ingest reader.
+@derive(Eq)
+pub struct Candidate {
+    pub kind: str
+    pub text: str
+    pub receipt: Receipt
+    pub seq: u64
+}
+
+/// Build a candidate, refusing an invalid receipt or an empty excerpt.
+pub fn Candidate.new(kind: str, raw: str, receipt: Receipt) -> Candidate fails { BadReference } {
+    if !Receipt.is_valid(receipt) {
+        fail BadReference { message: "candidate receipt is not valid" }
+    }
+    let text = excerpt(raw, 420)
+    if text.is_empty() {
+        fail BadReference { message: "candidate text is empty" }
+    }
+    Candidate { kind: kind.clone(), text, receipt: receipt.clone(), seq: 0 }
+}
+
+/// Append a candidate when its receipt is valid and its text is non-empty; otherwise skip it.
+pub fn push_candidate(mut out: Vec<Candidate>, kind: str, raw: str, receipt: Receipt) {
+    match (try Candidate.new(kind, raw, receipt)) {
+        .Ok(c) => out.push(c),
+        .Err(_) => (),
+    }
+}
+
+/// Honest state of one input source: `ok`, `empty`, `partial` or `unavailable`.
+@derive(Eq, std.Json)
+pub struct SourceStatus {
+    pub source: str
+    pub state: str
+    pub detail: str
+}
+
+pub fn SourceStatus.new(source: str, state: str, detail: str) -> SourceStatus {
+    SourceStatus {
+        source: source.clone()
+        state: state.clone()
+        detail: iv.sanitize.scrub(detail)
+    }
+}
+
+/// One scored, pack-ready fact (included or omitted, with its explanation).
+@derive(Eq, std.Json)
+pub struct Fact {
+    pub id: str
+    pub kind: str
+    pub text: str
+    pub receipt: Receipt
+    pub score: u64
+    pub reason: str
+    pub tokens: u64
+    pub included: bool
+    pub omitted_reason: str
+}
+
+/// Compact omitted-fact entry in the JSON pack.
+@derive(Eq, std.Json)
+pub struct OmittedFact {
+    pub id: str
+    pub kind: str
+    pub score: u64
+    pub reference: str
+    pub reason: str
+    pub omitted_reason: str
+}
+
+@derive(Copy, Eq, std.Json)
+pub struct PackStats {
+    pub candidates: u64
+    pub included: u64
+    pub omitted: u64
+    pub omit_budget: u64
+    pub omit_lower_score: u64
+    pub omit_duplicate: u64
+    pub omit_excluded_unnecessary: u64
+    pub omit_unknown_task: u64
+}
+
+@derive(Eq, std.Json)
+pub struct SourceInfo {
+    pub name: str
+    pub display: str
+    pub statuses: Vec<SourceStatus>
+}
+
+/// The machine-readable context pack written as `context-pack.json`.
+@derive(Eq, std.Json)
+pub struct Pack {
+    pub schema: u64
+    pub generator: str
+    pub toolchain: str
+    pub task: str
+    pub task_title: str
+    pub task_found: bool
+    pub budget: u64
+    pub budget_scope: str
+    pub estimated_tokens: u64
+    pub pack_bytes: u64
+    pub budget_too_small: bool
+    pub notes: Vec<str>
+    pub source: SourceInfo
+    pub stats: PackStats
+    pub facts: Vec<Fact>
+    pub omitted: Vec<OmittedFact>
+}

@@ -1,0 +1,162 @@
+/// Privacy boundary for everything IV emits: home paths become `~/...`, session ids and
+/// credential-like tokens are redacted, receipts are source-relative.
+namespace iv.sanitize
+
+priv fn find_opt(s: str, needle: str) -> Option<u64> {
+    try { .Some(s.find(needle)?) } catch { NotFound { .. } => .None }
+}
+
+priv fn is_delim(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == '"' || b == '\'' || b == '`'
+        || b == ')' || b == ']' || b == '}' || b == ',' || b == ';' || b == '<' || b == '>' || b == '(' || b == '['
+}
+
+/// Skip a run of non-delimiter bytes starting at `at`; returns the index after the run.
+priv fn skip_token(s: str, at: u64) -> u64 {
+    let i = at
+    while i < s.len() && !is_delim(s.byte(i)) {
+        i += 1
+    }
+    i
+}
+
+/// Redact absolute home directories: `/home/<user>/...` and `/Users/<user>/...` become `~/...`.
+priv fn scrub_home_paths(text: str) -> str {
+    let out = ""
+    let rest = text
+    loop {
+        let home = find_opt(rest, "/home/")
+        let users = find_opt(rest, "/Users/")
+        let at: u64 = match (home, users) {
+            (.Some(h), .Some(u)) => std.num.min(h, u),
+            (.Some(h), .None) => h,
+            (.None, .Some(u)) => u,
+            (.None, .None) => rest.len() + 1,
+        }
+        if at > rest.len() {
+            break
+        }
+        let prefix_len: u64 = if rest[at..].starts_with("/home/") { 6 } else { 7 }
+        out.push(rest[..at])
+        out.push("~/")
+        let after_prefix = at + prefix_len
+        let slash = find_opt(rest[after_prefix..], "/")
+        if slash is .Some(s) {
+            rest = rest[after_prefix + s + 1..]
+        } else {
+            // No trailing slash: keep the rest of the text (including any characters after the
+            // prefix) instead of truncating it; only `/home/` / `/Users/` becomes `~/`.
+            rest = rest[after_prefix..]
+        }
+    }
+    out.push(rest)
+    out
+}
+
+/// Replace every occurrence of `prefix` plus its non-delimiter tail with `[redacted]`.
+priv fn redact_prefix(text: str, prefix: str) -> str {
+    let out = ""
+    let rest = text
+    loop {
+        let at = find_opt(rest, prefix)
+        if at is .Some(pos) {
+            out.push(rest[..pos])
+            out.push("[redacted]")
+            let end = skip_token(rest, pos + prefix.len())
+            rest = rest[end..]
+        } else {
+            break
+        }
+    }
+    out.push(rest)
+    out
+}
+
+/// Replace every `ses_<id>` with `[redacted-session]`.
+priv fn redact_sessions(text: str) -> str {
+    let out = ""
+    let rest = text
+    loop {
+        let at = find_opt(rest, "ses_")
+        if at is .Some(pos) {
+            out.push(rest[..pos])
+            out.push("[redacted-session]")
+            let i = pos + 4
+            while i < rest.len() {
+                let b = rest.byte(i)
+                let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+                if !ok {
+                    break
+                }
+                i += 1
+            }
+            rest = rest[i..]
+        } else {
+            break
+        }
+    }
+    out.push(rest)
+    out
+}
+
+/// Credential-like prefixes that must never survive into output. Each is redacted together with
+/// the token that follows it.
+priv fn redact_prefixes() -> Vec<str> {
+    [
+        "ghp_", "gho_", "ghs_", "github_pat_", "xoxb-", "AKIA", "BEGIN PRIVATE KEY",
+        "password=", "passwd=", "token=", "secret=", "api_key=", "sk-proj-", "sk-ant-",
+    ]
+}
+
+/// Scrub a piece of source text for output: home paths, session ids, credential-like tokens.
+pub fn scrub(text: str) -> str {
+    let s = scrub_home_paths(text)
+    let s = redact_sessions(s)
+    let s = redact_prefix(s, "Bearer ")
+    let prefixes = redact_prefixes()
+    let out = s
+    for i in 0..prefixes.len() {
+        out = redact_prefix(out, prefixes[i])
+    }
+    out
+}
+
+/// A source-relative receipt path: never absolute, never `~`, never escapes with `..`.
+pub fn is_safe_relative(path: str) -> bool {
+    if path.is_empty() {
+        return false
+    }
+    if path.starts_with("/") || path.starts_with("~") || path.starts_with("\\") {
+        return false
+    }
+    if path.contains("..") || path.contains("://") || path.contains("\\") {
+        return false
+    }
+    if path.contains("/home/") || path.contains("/Users/") {
+        return false
+    }
+    if path.len() >= 2 && path.byte(1) == ':' {
+        return false
+    }
+    true
+}
+
+/// True when scrubbed output is free of absolute home paths, session ids and credential hints.
+pub fn is_safe_output(text: str) -> bool {
+    if text.contains("/home/") || text.contains("/Users/") {
+        return false
+    }
+    if text.contains("ses_") {
+        return false
+    }
+    if text.contains("Bearer ") {
+        return false
+    }
+    let prefixes = redact_prefixes()
+    for i in 0..prefixes.len() {
+        if text.contains(prefixes[i]) {
+            return false
+        }
+    }
+    true
+}

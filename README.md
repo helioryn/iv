@@ -48,7 +48,41 @@ the best of both worlds:
 Everything IV owns is written in [Blood](https://blood-lang.org) (pre-alpha: pin the toolchain, keep
 crypto/TLS/network out until audited, tests with `blood test`). See `AGENTS.md`.
 
+## Slice 1 — context drip (current)
+
+```sh
+iv drip --task T-20261224-177 --budget 4000 --out examples/T-20261224-177
+```
+
+Reads the source root (`--source`, default `~/Projects/studio`) read-only, indexes receipt-backed
+facts (Studio records, notes/docs, repo files, `git log`), ranks them deterministically for the
+task, and writes:
+
+- `context-pack.md` — the budgeted agent-readable pack (header, budget/usage in tokens, included
+  facts grouped by kind with scores, reasons, excerpts and receipts, omitted summary).
+- `context-pack.json` — the full machine-readable record: task, budget, estimated tokens, source
+  statuses, generator/toolchain versions, every candidate fact with receipt/score/reason/
+  included/omitted_reason, and the omitted list.
+
+Token estimate is deterministic (`ceil(bytes/4)`) over **all** emitted markdown bytes, so the
+emitted pack's `estimated_tokens ≤ budget` whenever the budget can fit the minimal header; the JSON
+record is not counted against the markdown budget. Unknown tasks, missing sources and too-small
+budgets still emit a deterministic empty/minimal pack with clear notes. Exit codes: 0 pack written,
+1 runtime/write failure, 2 usage error. Full schema, ingest exclusions, receipt format, ranking
+signals and redaction rules: [`docs/FORMAT.md`](docs/FORMAT.md).
+
+Layout:
+
+- `package.blood` — Blood manifest (`caps: [.Fs, .Process, .Stdio, .Env]`, no network/TLS/crypto).
+- `src/` — `textutil`, `sanitize`, `model`, readers (`ledger`, `decisions`, `tasks`, `features`,
+  `markdown`, `commits`, `collect`), `rank`, `pack`, `args`, `main` + `*_tests.blood`.
+- `fixtures/` — synthetic Studio records + `gitlog.txt` for deterministic tests.
+- `examples/T-20261224-177/` — real demo pack built from live Studio records (redacted, committed).
+- `docs/` — `FORMAT.md`, `ROADMAP.md`.
+
+Checks: `blood test`, `blood check`, `blood lint`, `blood build`.
+
 ## Status
 
-- Project approved by the owner 2026-12-24; slice 1 in `docs/ROADMAP.md`.
+- Project approved by the owner 2026-12-24; slice 1 (context drip) implemented in `docs/ROADMAP.md`.
 - v1 is local-only CLI + files; anything serving/network/public is a later owner decision.

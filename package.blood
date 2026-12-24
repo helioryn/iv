@@ -1,0 +1,7 @@
+Package {
+    name: "iv"
+    version: "0.1.0"
+    entry: "iv.main"
+    src: "src"
+    caps: [.Fs, .Process, .Stdio, .Env]
+}

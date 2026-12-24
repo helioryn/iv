@@ -1,0 +1,54 @@
+namespace iv.tests_sanitize
+
+test "scrubs absolute home paths to tilde" {
+    assert iv.sanitize.scrub("read /home/alice/Projects/studio/work/ledger.md now") == "read ~/Projects/studio/work/ledger.md now"
+    assert iv.sanitize.scrub("/Users/bob/x and /home/carol/y") == "~/x and ~/y"
+    assert iv.sanitize.scrub("/home/onlyuser") == "~/onlyuser"
+    assert iv.sanitize.scrub("no paths here") == "no paths here"
+    assert iv.sanitize.is_safe_output(iv.sanitize.scrub("read /home/alice/Projects/studio/x"))
+}
+
+test "scrubs session ids and credential-like tokens" {
+    assert iv.sanitize.scrub("session ses_d58e1a1f3ffeG9VSjpz69xIjGL launched") == "session [redacted-session] launched"
+    assert iv.sanitize.scrub("key ghp_ABCdef123 here") == "key [redacted] here"
+    assert iv.sanitize.scrub("Authorization: Bearer abc.def") == "Authorization: [redacted]"
+    assert iv.sanitize.scrub("token=abc123 next") == "[redacted] next"
+    assert iv.sanitize.scrub("password=hunter2") == "[redacted]"
+    assert iv.sanitize.scrub("api_key=zzz") == "[redacted]"
+    assert iv.sanitize.scrub("AKIA123456") == "[redacted]"
+    assert iv.sanitize.scrub("-----BEGIN PRIVATE KEY-----") == "-----[redacted]"
+    assert iv.sanitize.is_safe_output("work/ledger.md:50 is clean")
+    assert !iv.sanitize.is_safe_output("/home/alice/x")
+    assert !iv.sanitize.is_safe_output("/Users/alice/x")
+    assert !iv.sanitize.is_safe_output("ses_abc")
+    assert !iv.sanitize.is_safe_output("ghp_123")
+    assert !iv.sanitize.is_safe_output("token=zzz")
+    assert iv.sanitize.is_safe_output(iv.sanitize.scrub("/home/alice/ses_abc ghp_123 token=x"))
+}
+
+test "relative receipt paths" {
+    assert iv.sanitize.is_safe_relative("work/tasks/T-1.md")
+    assert iv.sanitize.is_safe_relative("docs/FORMAT.md")
+    assert !iv.sanitize.is_safe_relative("")
+    assert !iv.sanitize.is_safe_relative("/home/llo/Projects/studio/work/ledger.md")
+    assert !iv.sanitize.is_safe_relative("~/Projects/studio/work/ledger.md")
+    assert !iv.sanitize.is_safe_relative("work/../secret.md")
+    assert !iv.sanitize.is_safe_relative("C:\\Users\\x")
+    assert !iv.sanitize.is_safe_relative("https://x/y")
+}
+
+/// Seeded property: scrubbing is idempotent and always yields safe output for hostile text.
+test "property: scrub is idempotent and safe" (seed: u64) {
+    let alphabet: Vec<str> = ["/home/u/", "/Users/v/", "ses_", "ghp_", "token=", "Bearer ", "AKIA", "sk-ant-", "abc", "/", " ", "\n", "[redacted]", "work/", ".md:4"]
+    let state = seed + 7
+    let buf = ""
+    for i in 0..24 {
+        let n = (state * 1103515245 + 12345 + i) % 1000003
+        let k = n % alphabet.len()
+        buf.push(alphabet[k])
+    }
+    let once = iv.sanitize.scrub(buf)
+    let twice = iv.sanitize.scrub(once)
+    assert once == twice
+    assert iv.sanitize.is_safe_output(once)
+}
