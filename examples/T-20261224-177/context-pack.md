@@ -1,6 +1,6 @@
 # IV context pack — T-20261224-177
 Task: T-20261224-177 — IV (the context drip): onboarding + slice 1 — Blood CLI context pack from real records
-Budget: 4000 tokens · Used: 3876 tokens (estimated ceil(bytes/4))
+Budget: 4000 tokens · Used: 3883 tokens (estimated ceil(bytes/4))
 Sources: 9 ok, 0 empty, 0 partial, 0 unavailable
 
 ## task
@@ -11,7 +11,7 @@ receipt: work/tasks/T-20261224-177.md:1
 
 ### F0002 · task · score 160 · target task file; mentions T-20261224-177; keywords: iv, drip, slice, cli
 Delegation log — | When | Worker | Brief / result | | --- | --- | --- | | 2026-12-24 | IV project session | launched — conducts slice 1 (engineer + reviewer), reports PR for master merge | | 2026-12-24 | engineer ([redacted-session]) | slice 1 brief sent — worktree `~/Projects/.worktrees/iv/T-20261224-177`, branch `feat/T-20261224-177-iv-slice1`; scaffold + readers + receipts + ranking + `iv drip` CLI + tests +...
-receipt: work/tasks/T-20261224-177.md:49-67
+receipt: work/tasks/T-20261224-177.md:49-71
 
 ### F0003 · task · score 150 · target task file; mentions T-20261224-177; keywords: iv, slice, facts
 Facts / links — - Repo: `~/Projects/IV` / `helioryn/iv` (private), main `d551024` (charter commit) - Worktree: `~/Projects/.worktrees/iv/T-20261224-177`, branch `feat/T-20261224-177-iv-slice1` - Project session: `[redacted-session]` (directory `~/Projects/studio`, agent `studio`, title "IV — project session") — launched 2026-12-24; startup prompt points workspace at `~/Projects/IV` and tasks it with slice 1 - F...
@@ -35,7 +35,7 @@ receipt: work/tasks/T-20261224-177.md:42-47
 
 ### F0009 · task · score 100 · target task file; keywords: iv, blood
 Blood package evaluation (owner pre-approval 2026-12-24) — Owner: "if there are other blood extensions you need to make IV even better use them. Approved." Boundary: crypto/TLS (`tls`, `jwt`, `bls`, `kzg`, `merkle`, `secp256k1`, `std.crypto`) out; network/HTTP beyond loopback, public serving/publishing, releases, money, secrets still owner-required. Pin via `package.blood` `toolchain` + `package.lock`; keep caps/gr...
-receipt: work/tasks/T-20261224-177.md:69-81
+receipt: work/tasks/T-20261224-177.md:73-85
 
 ### F0011 · task · score 90 · target task file; keywords: iv
 Project(s): iv (`~/Projects/IV`, `helioryn/iv` — private)
@@ -136,16 +136,16 @@ receipt: .opencode/agents/viz.md:98-107
 receipt: .opencode/agents/webmaster.md:1-75
 
 ### F0034 · doc · score 20 · keywords: iv, blood
-Studio house visual style — one look across the Blood projects (owner rule 2026-12-24) Owner: "make sure all the visuals use the same style across all my Blood projects." Every Blood-built surface (Backstage, IV, future Blood apps) and the Studio's own surfaces must share one design language. This file is the source of truth; per-surface docs may adapt the mode (light/dark) but not the language.
-receipt: docs/blood-visual-style.md:1-5
+Studio house visual style — one look across the Blood projects (owner rule 2026-12-24) Owner: "make sure all the visuals use the same style across all my Blood projects." Every Blood-built surface (Backstage, IV, future Blood apps) and the Studio's own surfaces must share one design language. This file is the source of truth; per-surface docs may adapt the mode (ink/dark vs paper/light) but not the language. Update...
+receipt: docs/blood-visual-style.md:1-7
 
-### F0035 · doc · score 20 · keywords: iv, context
-Where it applies - **Studio Dashboard** (`studiodashboard`): dark ink + amber spark — reference implementation of tokens. - **Backstage**: episode pages/index/feeds (paper editorial mode: newsprint + ink + amber, serif display, ticket-stub receipt chips) — same type/token family, light mode. - **IV**: cockpit + context packs (dark ink + amber spark, identity colours for agents, mono for ids/ metrics, same chips/s...
-receipt: docs/blood-visual-style.md:47-55
-
-### F0036 · doc · score 20 · keywords: onboarding, request
+### F0035 · doc · score 20 · keywords: onboarding, request
 Other known projects are deliberately **not** onboarded until the owner hands them over (`cadence`), and `helio`/`harpoon` were removed from management at the owner's request (2026-12-16). One superseded website checkout is never touched. Every new project gets full onboarding (`templates/project-onboarding.md`) and its own dedicated session — only after the owner's explicit go.
 receipt: docs/how-studio-works.md:23-26
+
+### F0036 · doc · score 20 · keywords: first, build
+1. Project setup - [ ] Canonical folder + git repo initialized; GitHub repo created (private unless the owner wants it public); default branch `main`; first commit pushed. - [ ] Project instructions file in the repo (`AGENTS.md` / `CONTROL.md` / `README.md`) — what it is, stack, how to run/test, boundaries, conventions. - [ ] `.gitignore` set (secrets, scratch, build output, large assets). - [ ] Add to `registry/pr...
+receipt: templates/project-onboarding.md:5-16
 
 ## commit
 
@@ -153,7 +153,7 @@ receipt: docs/how-studio-works.md:23-26
 ace1ced IV onboarding + vision (standalone Blood studio, best of Studio + T3); project session launched
 receipt: commit:ace1ced9a0ac54d2aa70138b74678e0af4a47046
 
-### F0027 · commit · score 28 · keywords: iv, blood; recent commit
+### F0027 · commit · score 24 · keywords: iv, blood; recent commit
 b2de725 Owner approval: use Blood packages/extensions for IV
 receipt: commit:b2de725eb268f6446e740e6d7e676748ce0e8167
 
@@ -163,4 +163,4 @@ receipt: commit:c2a29a3bd13bb7040e8f1758d4a5ea0f8c40d68e
 
 ## omitted
 
-Omitted: 870 (budget 1, lower_score 248, duplicate 22, excluded_unnecessary 599, unknown_task 0)
+Omitted: 873 (budget 1, lower_score 251, duplicate 22, excluded_unnecessary 599, unknown_task 0)

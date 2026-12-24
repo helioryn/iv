@@ -192,3 +192,33 @@ test "receipt reference lines and escaped JSON counter keys pass the output chec
     // But real credentials in escaped JSON still fail the check.
     assert !iv.sanitize.is_safe_output(r#"{\"api_key\": \"secret123\"}"#)
 }
+
+
+test "dotted credential keys remain redacted while file references stay valid" {
+    assert iv.sanitize.scrub("db.password=hunter2") == "[redacted]"
+    assert iv.sanitize.scrub("app.secret: mysecret") == "[redacted]"
+    assert iv.sanitize.scrub("jwt.token=abc123") == "[redacted]"
+    assert iv.sanitize.scrub("x.password=hunter2") == "[redacted]"
+    assert iv.sanitize.scrub("aws.secret.access_key = zzz") == "[redacted]"
+    assert iv.sanitize.scrub("spring.datasource.password=supersecret") == "[redacted]"
+    assert iv.sanitize.scrub("foo.bar.api_key=leakme") == "[redacted]"
+    assert iv.sanitize.scrub(r#"{"db.password": "dottedpw"}"#) == "{[redacted]}"
+    assert iv.sanitize.scrub(r#"{"aws.secret": "dottedsecret"}"#) == "{[redacted]}"
+    let raws: Vec<str> = [
+        "db.password=hunter2", "app.secret: mysecret", "jwt.token=abc123", "x.password=hunter2",
+        "aws.secret.access_key = zzz", "spring.datasource.password=supersecret",
+        "foo.bar.api_key=leakme", r#"{"db.password": "dottedpw"}"#, r#"{"aws.secret": "dottedsecret"}"#,
+    ]
+    for i in 0..raws.len() {
+        assert !iv.sanitize.is_safe_output(raws[i])
+        assert iv.sanitize.is_safe_output(iv.sanitize.scrub(raws[i]))
+    }
+    // Actual file references (path separator or known source extension) are still exempt.
+    assert iv.sanitize.is_safe_output("receipt: work/notes/token-budget.md:1-3")
+    assert iv.sanitize.is_safe_output("receipt: work/notes/authorization.md:1-3")
+    assert iv.sanitize.is_safe_output("receipt: work/notes/password-policy.md:1-3")
+    assert iv.sanitize.is_safe_output("receipt: config/token.json:1")
+    assert iv.sanitize.is_safe_output("receipt: docs/guide.md:1-3")
+    assert iv.sanitize.is_safe_output("receipt: token-budget.md:1-3")
+    assert iv.sanitize.is_safe_output(r#"{\"token_count\": 7}"#)
+}

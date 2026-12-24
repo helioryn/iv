@@ -43,6 +43,16 @@ priv fn run_drip_offline(source: str, home: str, task: str, budget: u64, out_dir
     iv.write_pack(res, out_dir)?
 }
 
+priv fn dotted_leak_passes_gate(res: iv.pack.DripResult, leak: str, out_dir: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad } {
+    let bad_pack = res.pack.clone()
+    bad_pack.facts[0].text = leak.clone()
+    let bad_res = iv.pack.DripResult { pack: bad_pack, markdown: res.markdown.clone() }
+    let json_text = std.json.format_pretty(std.json.encode(bad_res.pack.clone()))?
+    let safe = iv.pack.output_is_safe(bad_res, json_text)
+    let code = iv.write_pack(bad_res, out_dir)?
+    safe || code == 0
+}
+
 test "e2e: token-named receipt paths pass the gate and write a pack" {
     let files: Vec<str> = [
         "work/tasks/T-20260901-001.md",
@@ -113,6 +123,33 @@ test "e2e: JSON-escaped counter keys pass the gate unredacted" {
     }
 }
 
+test "e2e: dotted credential keys are redacted and never pass the gate unredacted" {
+    let files: Vec<str> = ["work/tasks/T-20260901-005.md", "work/notes/dotted.md"]
+    let texts = provide { std.sys.Host } { read_files("fixtures/e2e/dotted-keys", files)? }
+    provide { std.sys.MemFs } {
+        seed("/e2e-c", files, texts)?
+        let code = run_drip_offline("/e2e-c", "/home/test", "T-20260901-005", 4000, "/out-c")?
+        assert code == 0
+        assert exists("/out-c/context-pack.md")
+        assert exists("/out-c/context-pack.json")
+        let md = std.sys.Fs.read_text("/out-c/context-pack.md")?
+        let js = std.sys.Fs.read_text("/out-c/context-pack.json")?
+        let raws: Vec<str> = [
+            "dottedpw1", "dottedsec2", "dottedtok3", "dottedtok4", "dottedaws5", "dottedspring6",
+            "dottedapi7", "dottedjson8", "dottedjson9",
+        ]
+        for i in 0..raws.len() {
+            assert !md.contains(raws[i])
+            assert !js.contains(raws[i])
+        }
+        // The fact is present and the dotted credentials were redacted.
+        assert md.contains("[redacted]")
+        assert js.contains("[redacted]")
+        assert iv.sanitize.is_safe_output(md)
+        assert iv.sanitize.is_safe_output(js)
+    }
+}
+
 test "e2e: a genuine leaked secret in fact text or markdown still fails the gate and writes nothing" {
     let files: Vec<str> = ["work/tasks/T-20260901-004.md", "work/notes/plain.md"]
     let texts = provide { std.sys.Host } {
@@ -143,5 +180,14 @@ test "e2e: a genuine leaked secret in fact text or markdown still fails the gate
         assert !iv.pack.output_is_safe(bad_md, json_text)
         assert iv.write_pack(bad_md, "/out-bad2")? == 1
         assert !exists("/out-bad2/context-pack.md")
+        // Dotted credential keys also fail the gate when leaked into fact text.
+        let leaks: Vec<str> = [
+            "db.password=hunter2", "spring.datasource.password=supersecret", "jwt.secret=abc123",
+            r#"{"db.password": "dottedpw"}"#, "aws.secret.access_key = awsval",
+        ]
+        for i in 0..leaks.len() {
+            assert !dotted_leak_passes_gate(res, leaks[i], "/out-bad-dotted")?
+        }
+        assert !exists("/out-bad-dotted/context-pack.md")
     }
 }

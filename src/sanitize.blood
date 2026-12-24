@@ -467,6 +467,30 @@ priv fn is_key_char(b: u8) -> bool {
     is_wordish(b) || b == '-' || b == '.'
 }
 
+/// Known source-file extensions that mark a dotted key as a file reference (`token-budget.md`,
+/// `config.json`, ...) rather than a credential key.
+priv fn has_source_extension(low: str) -> bool {
+    let exts: Vec<str> = [
+        ".md", ".json", ".jsonc", ".txt", ".yml", ".yaml", ".toml", ".js", ".ts", ".mjs", ".cjs",
+        ".jsx", ".tsx", ".py", ".sh", ".conf", ".ini", ".xml", ".sql", ".html", ".css", ".blood",
+        ".plist", ".swift", ".kt", ".java", ".c", ".h", ".cc", ".rs", ".go", ".rb", ".m",
+    ]
+    for i in 0..exts.len() {
+        if low.ends_with(exts[i]) {
+            return true
+        }
+    }
+    false
+}
+
+/// True when a key is an actual file reference (path separator or known source extension).
+priv fn is_file_ref_key(low: str) -> bool {
+    if low.contains("/") || low.contains("\\") {
+        return true
+    }
+    has_source_extension(low)
+}
+
 /// True when a lowercase key name looks like a credential field (`password`, `*_token`,
 /// `*secret*`, `api_key`, `access_key`, `private_key`, `authorization`, `cookie`, ...).
 /// Plural/counter keys (`tokens`, `*_count`, `*_budget`, `*_limit`, `*_usage`) are not credentials.
@@ -474,9 +498,10 @@ priv fn sensitive_key(low: str) -> bool {
     if low.is_empty() {
         return false
     }
-    // Path-like tokens (`token-budget.md:1-3`, `authorization.md`, `docs/token.json`) are file
-    // references, not credential assignments.
-    if low.contains(".") || low.contains("/") || low.contains("\\") {
+    // Only actual file references are exempt: keys with a path separator, or ending in a known
+    // source extension. Ordinary dotted credential keys (`db.password`, `spring.datasource.password`,
+    // `foo.bar.api_key`, `aws.secret.access_key`) are still assignments.
+    if is_file_ref_key(low) {
         return false
     }
     let counters: Vec<str> = ["_count", "-count", "_budget", "-budget", "_limit", "-limit", "_usage", "-usage"]

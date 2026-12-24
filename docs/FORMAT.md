@@ -237,10 +237,17 @@ All emitted text (fact excerpts, reasons, notes, status details, JSON) is scrubb
   lines until dedent (so `PASSWORD: |` bodies are covered) when the scrubber sees real newlines;
   note that markdown chunks join lines with spaces before scrubbing, so in a drip pack a header-key
   or block-scalar match can extend to the end of that joined chunk (secrets are still removed, and
-  extra prose in the same chunk may be redacted with them). Keys that look like paths (containing
-  `.`, `/` or `\`), keys with a plural/counter suffix, and JSON-escaped quoted keys (e.g.
-  `\"token_count\": 7` in the serialized pack) are not treated as credential assignments, so
-  receipt references such as `token-budget.md:1-3` and counter objects stay intact. Examples:
+  extra prose in the same chunk may be redacted with them). Keys that are actual file references
+  (containing `/` or `\`, or ending in a known source extension after the last dot: `.md`,
+  `.json`, `.jsonc`, `.txt`, `.yml`, `.yaml`, `.toml`, `.js`, `.ts`, `.mjs`, `.cjs`, `.jsx`,
+  `.tsx`, `.py`, `.sh`, `.conf`, `.ini`, `.xml`, `.sql`, `.html`, `.css`, `.blood`, `.plist`,
+  `.swift`, `.kt`, `.java`, `.c`, `.h`, `.cc`, `.rs`, `.go`, `.rb`, `.m`), keys with a
+  plural/counter suffix, and JSON-escaped quoted keys (e.g. `\"token_count\": 7` in the serialized
+  pack) are not treated as credential assignments, so receipt references such as
+  `token-budget.md:1-3`, `config/token.json`, `docs/guide.md` and counter objects stay intact.
+  Ordinary dotted credential keys — `db.password`, `app.secret`, `jwt.token`, `x.password`,
+  `aws.secret.access_key`, `spring.datasource.password`, `foo.bar.api_key`, `{"db.password": …}` —
+  are still redacted and rejected by the gate. Examples:
   `PASSWORD=hunter2`, `TOKEN=uppertok`, `AWS_SECRET_ACCESS_KEY=awsval`, `"api_key": "…"`.
 
 `is_safe_output` rejects output containing any of these forms (absolute home paths, session-id

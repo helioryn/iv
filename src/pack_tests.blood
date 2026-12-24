@@ -443,7 +443,8 @@ test "hostile fixture shapes never survive in markdown or json" {
             "hunter2", "uppertok", "uppersec", "awsval", "ghu_fixture123", "re_fixture123",
             "sk-fixture123", "ghp_fixture123", "fixtureApiKey123", "fixturepass", "fixturetok",
             "fixturesec", "fixtureaws", "fixture-owner@example.invalid", "+15550100777",
-            "ses_fixtureSession123",
+            "ses_fixtureSession123", "dottedpw1", "dottedsec2", "dottedtok3", "dottedaws4",
+            "dottedspring5", "dottedjson6",
         ]
         for i in 0..raws.len() {
             assert !md.contains(raws[i])
