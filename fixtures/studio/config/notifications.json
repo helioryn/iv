@@ -1,0 +1,6 @@
+{
+  "email": "fixture-owner@example.invalid", "phone": "+15550100777", "api_key": "fixtureApiKey123",
+  "PASSWORD": "fixturepass", "TOKEN": "fixturetok", "SECRET": "fixturesec", "AWS_SECRET_ACCESS_KEY": "fixtureaws",
+  "notes": "ghu_fixture123 re_fixture123 sk-fixture123",
+  "channel": "fixture"
+}

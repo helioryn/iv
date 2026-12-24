@@ -6,7 +6,8 @@ fn fixture(rel: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Ma
 
 test "feature rows and prose become receipt-backed facts" {
     let text = provide { std.sys.Host } { fixture("work/features/alpha.md")? }
-    let facts = iv.features.facts("work/features/alpha.md", text)
+    let facts_batch = iv.features.facts("work/features/alpha.md", text)
+    let facts = facts_batch.facts
     assert facts.len() > 5
     let lines = text.lines()
     let row_ids: Vec<str> = []
@@ -17,14 +18,15 @@ test "feature rows and prose become receipt-backed facts" {
         assert f.receipt.path == "work/features/alpha.md"
         assert f.receipt.line_end <= lines.len()
         if f.text.starts_with("AL-") {
-            row_ids.push(f.text[..4].clone())
+            row_ids.push(f.text[..6].clone())
             let src = lines[f.receipt.line_start - 1].trim()
             assert src.starts_with("|")
-            assert src.contains(f.text[..4])
+            assert src.contains(f.text[..6])
         }
     }
     assert row_ids.len() == 2
-    assert row_ids[0] == "AL-0" || row_ids[0] == "AL-0"
+    assert row_ids[0] == "AL-001"
+    assert row_ids[1] == "AL-002"
     let has_ctx = false
     for i in 0..facts.len() {
         if facts[i].text.contains("T-20260115-001") {
@@ -36,7 +38,8 @@ test "feature rows and prose become receipt-backed facts" {
 
 test "feature paragraph chunks exclude table rows" {
     let text = "# Features\n\n| # | Pillar |\n| --- | --- |\n| A | Core |\n\nIntro paragraph.\n"
-    let facts = iv.features.facts("work/features/x.md", text)
+    let facts_batch = iv.features.facts("work/features/x.md", text)
+    let facts = facts_batch.facts
     // One table row plus one prose chunk (heading + paragraph).
     assert facts.len() == 2
     assert facts[0].text == "A | Core"

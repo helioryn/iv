@@ -11,7 +11,7 @@ test "scrubs absolute home paths to tilde" {
 test "scrubs session ids and credential-like tokens" {
     assert iv.sanitize.scrub("session ses_d58e1a1f3ffeG9VSjpz69xIjGL launched") == "session [redacted-session] launched"
     assert iv.sanitize.scrub("key ghp_ABCdef123 here") == "key [redacted] here"
-    assert iv.sanitize.scrub("Authorization: Bearer abc.def") == "Authorization: [redacted]"
+    assert iv.sanitize.scrub("Authorization: Bearer abc.def") == "[redacted]"
     assert iv.sanitize.scrub("token=abc123 next") == "[redacted] next"
     assert iv.sanitize.scrub("password=hunter2") == "[redacted]"
     assert iv.sanitize.scrub("api_key=zzz") == "[redacted]"
@@ -20,10 +20,60 @@ test "scrubs session ids and credential-like tokens" {
     assert iv.sanitize.is_safe_output("work/ledger.md:50 is clean")
     assert !iv.sanitize.is_safe_output("/home/alice/x")
     assert !iv.sanitize.is_safe_output("/Users/alice/x")
-    assert !iv.sanitize.is_safe_output("ses_abc")
+    assert !iv.sanitize.is_safe_output("ses_abc123")
     assert !iv.sanitize.is_safe_output("ghp_123")
     assert !iv.sanitize.is_safe_output("token=zzz")
-    assert iv.sanitize.is_safe_output(iv.sanitize.scrub("/home/alice/ses_abc ghp_123 token=x"))
+    assert iv.sanitize.is_safe_output(iv.sanitize.scrub("/home/alice/ses_abc123 ghp_123 token=x"))
+}
+
+test "scrubs upper/mixed-case assignments and new token prefixes" {
+    assert iv.sanitize.scrub("PASSWORD=hunter2 next") == "[redacted] next"
+    assert iv.sanitize.scrub("TOKEN=uppertok") == "[redacted]"
+    assert iv.sanitize.scrub("SECRET=uppersec") == "[redacted]"
+    assert iv.sanitize.scrub("AWS_SECRET_ACCESS_KEY=awsval next") == "[redacted] next"
+    assert iv.sanitize.scrub("key ghu_zzz here") == "key [redacted] here"
+    assert iv.sanitize.scrub("sk-1234567890abcdef") == "[redacted]"
+    assert iv.sanitize.scrub("re_ResendKey123") == "[redacted]"
+    assert iv.sanitize.scrub("\"api_key\": \"abc def\", ok") == "[redacted], ok"
+    assert iv.sanitize.scrub("api_key: abc123 next") == "[redacted] next"
+    assert iv.sanitize.scrub("{\"token\": \"xyz\", \"name\": \"ok\"}") == "{[redacted], \"name\": \"ok\"}"
+    assert iv.sanitize.scrub("{\"api_key\": \"secret-value\"}") == "{[redacted]}"
+    assert iv.sanitize.scrub("password = hunter2") == "[redacted]"
+    // Word-boundary guard: these are not token prefixes.
+    assert iv.sanitize.scrub("risk-free task-pack score_value") == "risk-free task-pack score_value"
+    // Plural counters are not credentials.
+    assert iv.sanitize.scrub("\"tokens\": 84, \"estimated_tokens\": 100") == "\"tokens\": 84, \"estimated_tokens\": 100"
+    // Raw hostile forms fail the output safety predicate and scrubbed forms pass it.
+    let raws: Vec<str> = [
+        "PASSWORD=hunter2",
+        "TOKEN=uppertok",
+        "SECRET=uppersec",
+        "AWS_SECRET_ACCESS_KEY=awsval",
+        "ghu_zzz",
+        "sk-1234567890abcdef",
+        "re_ResendKey123",
+        "\"api_key\": \"secret-value\"",
+    ]
+    for i in 0..raws.len() {
+        assert !iv.sanitize.is_safe_output(raws[i])
+        assert iv.sanitize.is_safe_output(iv.sanitize.scrub(raws[i]))
+    }
+}
+
+test "scrubs emails and phone-like numbers, keeps dates and task ids" {
+    assert iv.sanitize.scrub("contact llo@example.com now") == "contact [redacted-email] now"
+    assert iv.sanitize.scrub("mail hello@helioryn.com.") == "mail [redacted-email]."
+    assert iv.sanitize.scrub("phone +19074447150.") == "phone [redacted-phone]."
+    assert iv.sanitize.scrub("call (907) 444-7150 today") == "call [redacted-phone] today"
+    assert iv.sanitize.scrub("digits 907-444-7150 end") == "digits [redacted-phone] end"
+    assert iv.sanitize.scrub("release helioryn/emmaus@v1.2.0 and backstage@2ba723c") == "release helioryn/emmaus@v1.2.0 and backstage@2ba723c"
+    assert iv.sanitize.scrub("2026-12-24 and T-20261224-177 and 192.168.1.1 and v1.2.3") == "2026-12-24 and T-20261224-177 and 192.168.1.1 and v1.2.3"
+    assert !iv.sanitize.is_safe_output("llo@helioryn.com")
+    assert !iv.sanitize.is_safe_output("hello@helioryn.com")
+    assert !iv.sanitize.is_safe_output("+19074447150")
+    assert !iv.sanitize.is_safe_output("(907) 444-7150")
+    assert iv.sanitize.is_safe_output("2026-12-24 T-20261224-177 repo@v1.2.0")
+    assert iv.sanitize.is_safe_output(iv.sanitize.scrub("llo@helioryn.com +19074447150"))
 }
 
 test "relative receipt paths" {
@@ -39,7 +89,11 @@ test "relative receipt paths" {
 
 /// Seeded property: scrubbing is idempotent and always yields safe output for hostile text.
 test "property: scrub is idempotent and safe" (seed: u64) {
-    let alphabet: Vec<str> = ["/home/u/", "/Users/v/", "ses_", "ghp_", "token=", "Bearer ", "AKIA", "sk-ant-", "abc", "/", " ", "\n", "[redacted]", "work/", ".md:4"]
+    let alphabet: Vec<str> = [
+        "/home/u/", "/Users/v/", "ses_", "ghp_", "ghu_", "token=", "Bearer ", "AKIA", "sk-ant-",
+        "re_", "PASSWORD=", "\"api_key\": \"", "llo@example.com", "+19074447150", "907-444-7150",
+        "abc", "/", " ", "\n", "[redacted]", "work/", ".md:4", "tokens: 10",
+    ]
     let state = seed + 7
     let buf = ""
     for i in 0..24 {
@@ -51,4 +105,120 @@ test "property: scrub is idempotent and safe" (seed: u64) {
     let twice = iv.sanitize.scrub(once)
     assert once == twice
     assert iv.sanitize.is_safe_output(once)
+}
+
+test "redacts header values, cookies, YAML blocks and PEM bodies" {
+    assert iv.sanitize.scrub("Authorization: Basic dXNlcjpwYXNz") == "[redacted]"
+    assert iv.sanitize.scrub("Authorization: Digest username=\"x\", response=\"deadbeef\"") == "[redacted]"
+    assert iv.sanitize.scrub("Cookie: session=abc123; sid=def456\nnext line") == "[redacted]\nnext line"
+    assert iv.sanitize.scrub("set-cookie: sid=ghi789\nok") == "[redacted]\nok"
+    assert iv.sanitize.scrub("proxy-authorization: Basic abc") == "[redacted]"
+    assert iv.sanitize.scrub("x-api-key: abcdef123456") == "[redacted]"
+    let yaml = "PASSWORD: |\n  blockline1secret\n  blockline2secret\nnext: ok"
+    assert iv.sanitize.scrub(yaml) == "[redacted]\nnext: ok"
+    let folded = "PASSWORD: >\n  foldedsecret\nnext: ok"
+    assert iv.sanitize.scrub(folded) == "[redacted]\nnext: ok"
+    let pem = "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSj\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSj\n-----END PRIVATE KEY-----\nafter"
+    assert iv.sanitize.scrub(pem) == "-----[redacted]\nafter"
+    let rsa = "-----BEGIN RSA PRIVATE KEY-----\nMIIEvQIBADAN\n-----END RSA PRIVATE KEY-----"
+    assert iv.sanitize.scrub(rsa) == "-----[redacted]"
+    let raws: Vec<str> = [
+        "Authorization: Basic dXNlcjpwYXNz",
+        "Authorization: Digest username=\"x\", response=\"deadbeef\"",
+        "Cookie: session=abc123; sid=def456",
+        "set-cookie: sid=ghi789",
+        "PASSWORD: |\n  blockline1secret",
+        pem,
+        rsa,
+    ]
+    for i in 0..raws.len() {
+        assert !iv.sanitize.is_safe_output(raws[i])
+        assert iv.sanitize.is_safe_output(iv.sanitize.scrub(raws[i]))
+    }
+}
+
+test "ordinary prose and identifiers are not false positives" {
+    assert iv.sanitize.scrub("this is a secret: not really?") == "this is a secret: not really?"
+    assert iv.sanitize.scrub("token_count: 7") == "token_count: 7"
+    assert iv.sanitize.scrub("auth: ok") == "auth: ok"
+    assert iv.sanitize.scrub("auth: none") == "auth: none"
+    assert iv.sanitize.scrub("re_export the module") == "re_export the module"
+    assert iv.sanitize.scrub("re_short") == "re_short"
+    assert iv.sanitize.is_safe_output("this is a secret: not really?")
+    assert iv.sanitize.is_safe_output("token_count: 7")
+    assert iv.sanitize.is_safe_output("auth: ok")
+    assert iv.sanitize.is_safe_output("re_export")
+    // Still catches real shapes.
+    assert iv.sanitize.scrub("re_ResendKey123") == "[redacted]"
+    assert iv.sanitize.scrub("re_abcdefghijklmnop") == "[redacted]"
+    assert !iv.sanitize.is_safe_output("re_ResendKey123")
+    assert !iv.sanitize.is_safe_output("re_abcdefghijklmnop")
+}
+
+test "benign ses_ filenames are preserved while session ids redact" {
+    assert iv.sanitize.scrub("responses_notes.md") == "responses_notes.md"
+    assert iv.sanitize.scrub("work/notes/responses_notes.md:1-3") == "work/notes/responses_notes.md:1-3"
+    assert iv.sanitize.is_safe_output("responses_notes.md")
+    assert iv.sanitize.is_safe_reference("work/notes/responses_notes.md:1-3")
+    assert iv.sanitize.scrub("ses_abc") == "ses_abc"
+    assert iv.sanitize.is_safe_output("ses_abc")
+    assert iv.sanitize.scrub("session ses_d5adb6ccbffdMTYlPA8YiTmTH1 ended") == "session [redacted-session] ended"
+    assert !iv.sanitize.is_safe_output("ses_d5adb6ccbffdMTYlPA8YiTmTH1")
+    assert !iv.sanitize.is_safe_reference("work/notes/ses_d5adb6ccbffdMTYlPA8YiTmTH1.md:1")
+}
+
+test "receipt reference lines and escaped JSON counter keys pass the output check" {
+    // Receipt path:line tokens are not credential assignments.
+    assert iv.sanitize.is_safe_output("receipt: work/notes/token-budget.md:1-3")
+    assert iv.sanitize.is_safe_output("receipt: work/notes/authorization.md:1-3")
+    assert iv.sanitize.is_safe_output("receipt: work/notes/password-policy.md:1-3")
+    assert iv.sanitize.is_safe_output("receipt: docs/token-budget.md:1-3")
+    assert iv.sanitize.is_safe_output("receipt: work/knowledge/token-notes.md:1-3")
+    assert iv.sanitize.is_safe_output("receipt: config/token.json:1-3")
+    assert iv.sanitize.is_safe_reference("work/notes/token-budget.md:1-3")
+    assert iv.sanitize.scrub("receipt: work/notes/token-budget.md:1-3") == "receipt: work/notes/token-budget.md:1-3"
+    // Counter keys in JSON string-escaped form must stay exempt.
+    assert iv.sanitize.is_safe_output(r#"{\"token_count\": 7}"#)
+    assert iv.sanitize.is_safe_output(r#"{\"token_budget\": 4000}"#)
+    assert iv.sanitize.is_safe_output(r#"{\"secret_count\": 2}"#)
+    assert iv.sanitize.is_safe_output(r#"{\"token_limit\": 5}"#)
+    assert iv.sanitize.is_safe_output(r#"{\"token_usage\": 5}"#)
+    assert iv.sanitize.is_safe_output(r#"{\"max_tokens\": 4000}"#)
+    assert iv.sanitize.scrub(r#"{"token_count": 7}"#) == r#"{"token_count": 7}"#
+    assert iv.sanitize.scrub(r#"{"token_budget": 4000}"#) == r#"{"token_budget": 4000}"#
+    assert iv.sanitize.scrub(r#"{"secret_count": 2}"#) == r#"{"secret_count": 2}"#
+    assert iv.sanitize.scrub(r#"{"token_limit": 5}"#) == r#"{"token_limit": 5}"#
+    assert iv.sanitize.scrub(r#"{"token_usage": 5}"#) == r#"{"token_usage": 5}"#
+    // But real credentials in escaped JSON still fail the check.
+    assert !iv.sanitize.is_safe_output(r#"{\"api_key\": \"secret123\"}"#)
+}
+
+
+test "dotted credential keys remain redacted while file references stay valid" {
+    assert iv.sanitize.scrub("db.password=hunter2") == "[redacted]"
+    assert iv.sanitize.scrub("app.secret: mysecret") == "[redacted]"
+    assert iv.sanitize.scrub("jwt.token=abc123") == "[redacted]"
+    assert iv.sanitize.scrub("x.password=hunter2") == "[redacted]"
+    assert iv.sanitize.scrub("aws.secret.access_key = zzz") == "[redacted]"
+    assert iv.sanitize.scrub("spring.datasource.password=supersecret") == "[redacted]"
+    assert iv.sanitize.scrub("foo.bar.api_key=leakme") == "[redacted]"
+    assert iv.sanitize.scrub(r#"{"db.password": "dottedpw"}"#) == "{[redacted]}"
+    assert iv.sanitize.scrub(r#"{"aws.secret": "dottedsecret"}"#) == "{[redacted]}"
+    let raws: Vec<str> = [
+        "db.password=hunter2", "app.secret: mysecret", "jwt.token=abc123", "x.password=hunter2",
+        "aws.secret.access_key = zzz", "spring.datasource.password=supersecret",
+        "foo.bar.api_key=leakme", r#"{"db.password": "dottedpw"}"#, r#"{"aws.secret": "dottedsecret"}"#,
+    ]
+    for i in 0..raws.len() {
+        assert !iv.sanitize.is_safe_output(raws[i])
+        assert iv.sanitize.is_safe_output(iv.sanitize.scrub(raws[i]))
+    }
+    // Actual file references (path separator or known source extension) are still exempt.
+    assert iv.sanitize.is_safe_output("receipt: work/notes/token-budget.md:1-3")
+    assert iv.sanitize.is_safe_output("receipt: work/notes/authorization.md:1-3")
+    assert iv.sanitize.is_safe_output("receipt: work/notes/password-policy.md:1-3")
+    assert iv.sanitize.is_safe_output("receipt: config/token.json:1")
+    assert iv.sanitize.is_safe_output("receipt: docs/guide.md:1-3")
+    assert iv.sanitize.is_safe_output("receipt: token-budget.md:1-3")
+    assert iv.sanitize.is_safe_output(r#"{\"token_count\": 7}"#)
 }

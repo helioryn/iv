@@ -38,21 +38,21 @@ pub fn parse(text: str) -> Vec<DecisionEntry> {
     out
 }
 
-priv fn emit(mut out: Vec<iv.model.Candidate>, path: str, chunk: str, line_start: u64, line_end: u64) {
+priv fn emit(mut b: iv.model.Batch, path: str, chunk: str, line_start: u64, line_end: u64) {
     match (try iv.model.Receipt.file("decision", path, line_start, line_end)) {
-        .Ok(r) => iv.model.push_candidate(mut out, "decision", chunk, r),
-        .Err(_) => (),
+        .Ok(r) => iv.model.Batch.add(mut b, "decision", chunk, r),
+        .Err(_) => b.dropped_receipt += 1,
     }
 }
 
 /// Turn decision sections into receipt-backed facts (kind `decision`, receipt kind `decision`).
 /// Long sections are split at bullet boundaries so each excerpt fits its cited line range.
-pub fn facts(entries: Vec<DecisionEntry>, path: str) -> Vec<iv.model.Candidate> {
-    let out: Vec<iv.model.Candidate> = []
+pub fn facts(entries: Vec<DecisionEntry>, path: str) -> iv.model.Batch {
+    let batch = iv.model.Batch.empty()
     for i in 0..entries.len() {
         let entry = entries[i].clone()
         if entry.bullets.is_empty() {
-            emit(mut out, path, entry.heading, entry.line, entry.line)
+            emit(mut batch, path, entry.heading, entry.line, entry.line)
             continue
         }
         let chunk = entry.heading.clone()
@@ -61,7 +61,7 @@ pub fn facts(entries: Vec<DecisionEntry>, path: str) -> Vec<iv.model.Candidate> 
         for k in 0..entry.bullets.len() {
             let b = entry.bullets[k].clone()
             if has_bullet && chunk.len() + b.text.len() > 320 {
-                emit(mut out, path, chunk, entry.line, chunk_end)
+                emit(mut batch, path, chunk, entry.line, chunk_end)
                 chunk = "${entry.heading} — ${b.text}"
                 chunk_end = b.line
             } else if has_bullet {
@@ -74,7 +74,7 @@ pub fn facts(entries: Vec<DecisionEntry>, path: str) -> Vec<iv.model.Candidate> 
             }
             has_bullet = true
         }
-        emit(mut out, path, chunk, entry.line, chunk_end)
+        emit(mut batch, path, chunk, entry.line, chunk_end)
     }
-    out
+    batch
 }

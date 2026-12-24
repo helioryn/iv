@@ -252,10 +252,32 @@ priv fn finish(task_id: str, budget: u64, source_name: str, source_display: str,
     DripResult { pack, markdown: md.clone() }
 }
 
+/// Reflect dropped task candidates in the `tasks` status (partial + count/reason), never silent.
+priv fn adjust_statuses(statuses: Vec<iv.model.SourceStatus>, dropped_receipt: u64, dropped_empty: u64) -> Vec<iv.model.SourceStatus> {
+    let out: Vec<iv.model.SourceStatus> = []
+    let dropped = dropped_receipt + dropped_empty
+    let suffix = iv.model.drop_suffix(dropped_receipt, dropped_empty)
+    for i in 0..statuses.len() {
+        let st = statuses[i].clone()
+        if dropped > 0 && st.source == "tasks" {
+            let state = if st.state == "ok" || st.state == "empty" { "partial" } else { st.state.clone() }
+            out.push(iv.model.SourceStatus.new("tasks", state, "${st.detail}${suffix}"))
+        } else {
+            out.push(st.clone())
+        }
+    }
+    out
+}
+
 /// Build the context pack and markdown for one task and token budget. Deterministic.
-pub fn build(task_id: str, budget: u64, source_name: str, source_display: str, statuses: Vec<iv.model.SourceStatus>, ranked: iv.rank.Ranked) -> DripResult {
+pub fn build(task_id: str, budget: u64, source_name: str, source_display: str, statuses_in: Vec<iv.model.SourceStatus>, ranked: iv.rank.Ranked) -> DripResult {
     let ctx = ranked.ctx.clone()
+    let statuses = adjust_statuses(statuses_in, ranked.dropped_receipt, ranked.dropped_empty)
     let base_notes: Vec<str> = []
+    let task_dropped = ranked.dropped_receipt + ranked.dropped_empty
+    if task_dropped > 0 {
+        base_notes.push("${task_dropped} task candidate(s) dropped (${iv.model.drop_reason(ranked.dropped_receipt, ranked.dropped_empty)})")
+    }
     if !ctx.found {
         base_notes.push("task ${task_id} not found in source; no facts included")
     }
@@ -347,4 +369,50 @@ priv fn mark_all_unknown_to_budget(mut facts: Vec<iv.model.Fact>) {
             facts[i].omitted_reason = "budget"
         }
     }
+}
+
+/// True when the emitted streams and every content field pass the privacy boundary: content
+/// fields and both serialized streams are checked with `is_safe_output`, receipts structurally with
+/// `is_safe_reference` + `Receipt.is_valid` (receipt `path:line` references are not credential
+/// assignments). `iv` refuses to write a pack when this returns false.
+pub fn output_is_safe(res: DripResult, json_text: str) -> bool {
+    if !iv.sanitize.is_safe_output(res.markdown) || !iv.sanitize.is_safe_output(json_text) {
+        return false
+    }
+    if !iv.sanitize.is_safe_output(res.pack.task) || !iv.sanitize.is_safe_output(res.pack.task_title) {
+        return false
+    }
+    if !iv.sanitize.is_safe_output(res.pack.source.name) || !iv.sanitize.is_safe_output(res.pack.source.display) {
+        return false
+    }
+    for i in 0..res.pack.notes.len() {
+        if !iv.sanitize.is_safe_output(res.pack.notes[i]) {
+            return false
+        }
+    }
+    for i in 0..res.pack.source.statuses.len() {
+        let st = res.pack.source.statuses[i].clone()
+        if !iv.sanitize.is_safe_output(st.source) || !iv.sanitize.is_safe_output(st.detail) {
+            return false
+        }
+    }
+    for i in 0..res.pack.facts.len() {
+        let f = res.pack.facts[i].clone()
+        if !iv.sanitize.is_safe_output(f.kind) || !iv.sanitize.is_safe_output(f.text) || !iv.sanitize.is_safe_output(f.reason) || !iv.sanitize.is_safe_output(f.id) {
+            return false
+        }
+        if !iv.model.Receipt.is_valid(f.receipt) {
+            return false
+        }
+        if !iv.sanitize.is_safe_reference(f.receipt.reference) || !iv.sanitize.is_safe_reference(f.receipt.path) {
+            return false
+        }
+    }
+    for i in 0..res.pack.omitted.len() {
+        let o = res.pack.omitted[i].clone()
+        if !iv.sanitize.is_safe_output(o.reason) || !iv.sanitize.is_safe_reference(o.reference) {
+            return false
+        }
+    }
+    true
 }

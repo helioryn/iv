@@ -73,13 +73,16 @@ pub fn Receipt.commit(sha: str) -> Receipt fails { BadReference } {
     }
 }
 
-/// Re-check a receipt's shape: source-relative paths, real line ranges, full commit SHAs.
+/// Re-check a receipt's shape structurally: source-relative paths, no home paths/session ids/
+/// credential prefixes/emails, well-formed line ranges, full commit SHAs. Deliberately does NOT
+/// run the assignment heuristic on `path:line` references (a file named `token-budget.md` or
+/// `authorization.md` is a legitimate citation, not a credential assignment).
 pub fn Receipt.is_valid(r: Receipt) -> bool {
-    if !iv.sanitize.is_safe_output(r.reference) {
-        return false
-    }
     if r.kind == "commit" {
         if !r.path.is_empty() || r.line_start != 0 || r.line_end != 0 || !is_hex40(r.sha) {
+            return false
+        }
+        if !iv.sanitize.is_safe_reference(r.reference) {
             return false
         }
         return r.reference == "commit:${r.sha}"
@@ -88,6 +91,9 @@ pub fn Receipt.is_valid(r: Receipt) -> bool {
         return false
     }
     if !r.sha.is_empty() || !iv.sanitize.is_safe_relative(r.path) {
+        return false
+    }
+    if !iv.sanitize.is_safe_reference(r.path) || !iv.sanitize.is_safe_reference(r.reference) {
         return false
     }
     if r.line_start == 0 || r.line_end < r.line_start {
@@ -129,12 +135,40 @@ pub fn Candidate.new(kind: str, raw: str, receipt: Receipt) -> Candidate fails {
     Candidate { kind: kind.clone(), text, receipt: receipt.clone(), seq: 0 }
 }
 
-/// Append a candidate when its receipt is valid and its text is non-empty; otherwise skip it.
-pub fn push_candidate(mut out: Vec<Candidate>, kind: str, raw: str, receipt: Receipt) {
+/// A reader batch: kept candidates plus counts of dropped candidates (drops are never silent).
+@derive(Eq)
+pub struct Batch {
+    pub facts: Vec<Candidate>
+    pub dropped_receipt: u64
+    pub dropped_empty: u64
+}
+
+pub fn Batch.empty() -> Batch {
+    Batch { facts: [], dropped_receipt: 0, dropped_empty: 0 }
+}
+
+/// Append a candidate when its receipt is valid and its text is non-empty; otherwise count the
+/// drop (invalid receipt vs empty excerpt) so the source status can report it.
+pub fn Batch.add(mut b: Batch, kind: str, raw: str, receipt: Receipt) {
     match (try Candidate.new(kind, raw, receipt)) {
-        .Ok(c) => out.push(c),
-        .Err(_) => (),
+        .Ok(c) => b.facts.push(c),
+        .Err(e) => {
+            if e.message == "candidate text is empty" {
+                b.dropped_empty += 1
+            } else {
+                b.dropped_receipt += 1
+            }
+        },
     }
+}
+
+/// Merge another reader batch (its facts and its drop counts) into `b`.
+pub fn Batch.merge(mut b: Batch, other: Batch) {
+    for i in 0..other.facts.len() {
+        b.facts.push(other.facts[i].clone())
+    }
+    b.dropped_receipt += other.dropped_receipt
+    b.dropped_empty += other.dropped_empty
 }
 
 /// Honest state of one input source: `ok`, `empty`, `partial` or `unavailable`.
@@ -151,6 +185,26 @@ pub fn SourceStatus.new(source: str, state: str, detail: str) -> SourceStatus {
         state: state.clone()
         detail: iv.sanitize.scrub(detail)
     }
+}
+
+/// Human-readable drop reason for a set of dropped candidates ("" when nothing was dropped).
+pub fn drop_reason(dropped_receipt: u64, dropped_empty: u64) -> str {
+    if dropped_receipt > 0 && dropped_empty > 0 {
+        return "invalid receipt, empty excerpt"
+    }
+    if dropped_receipt > 0 {
+        return "invalid receipt"
+    }
+    "empty excerpt"
+}
+
+/// Suffix appended to a source status detail when candidates were dropped ("" when none).
+pub fn drop_suffix(dropped_receipt: u64, dropped_empty: u64) -> str {
+    let total = dropped_receipt + dropped_empty
+    if total == 0 {
+        return ""
+    }
+    ", ${total} dropped (${drop_reason(dropped_receipt, dropped_empty)})"
 }
 
 /// One scored, pack-ready fact (included or omitted, with its explanation).

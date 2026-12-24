@@ -40,7 +40,7 @@ test "commit receipts carry a full sha" {
 
 test "candidates require valid receipts and scrub text" {
     let r = iv.model.Receipt.file("file", "work/notes.md", 2, 2)?
-    let c = iv.model.Candidate.new("note", "read /home/alice/x in ses_abc with ghp_123\nnext line", r)?
+    let c = iv.model.Candidate.new("note", "read /home/alice/x in ses_abc123 with ghp_123\nnext line", r)?
     assert c.text == "read ~/x in [redacted-session] with [redacted] next line"
     assert iv.sanitize.is_safe_output(c.text)
     let bad = iv.model.Receipt { kind: "file", reference: "work/notes.md", path: "work/notes.md", line_start: 1, line_end: 1, sha: "" }
@@ -110,4 +110,41 @@ test "pack JSON round-trips" {
     let back: iv.model.Pack = std.json.decode(text)?
     assert back == pack
     assert back.facts[0].receipt == r
+}
+
+test "receipt paths named like sensitive keys stay valid citations" {
+    let paths: Vec<str> = [
+        "work/notes/token-budget.md", "work/notes/authorization.md", "work/notes/password-policy.md",
+        "work/notes/auth.md", "work/notes/cookie.md", "work/notes/plain.md",
+    ]
+    for i in 0..paths.len() {
+        let r = iv.model.Receipt.file("file", paths[i], 1, 3)?
+        assert iv.model.Receipt.is_valid(r)
+        assert !r.reference.contains("[redacted]")
+        let c = iv.model.Candidate.new("note", "a note body", r)?
+        assert c.receipt.reference == "${paths[i]}:1-3"
+    }
+    // Structural validator still rejects unsafe references.
+    let bad = iv.model.Receipt { kind: "file", reference: "work/notes/x.md:2", path: "work/notes/x.md", line_start: 1, line_end: 1, sha: "" }
+    assert !iv.model.Receipt.is_valid(bad)
+    let home = iv.model.Receipt { kind: "file", reference: "/home/a/x.md:1", path: "/home/a/x.md", line_start: 1, line_end: 1, sha: "" }
+    assert !iv.model.Receipt.is_valid(home)
+    let ses = iv.model.Receipt { kind: "file", reference: "work/notes/ses_d5adb6ccbffdMTYlPA8YiTmTH1.md:1", path: "work/notes/ses_d5adb6ccbffdMTYlPA8YiTmTH1.md", line_start: 1, line_end: 1, sha: "" }
+    assert !iv.model.Receipt.is_valid(ses)
+}
+
+test "batch records dropped candidates with reasons" {
+    let b = iv.model.Batch.empty()
+    let r = iv.model.Receipt.file("file", "work/notes/ok.md", 1, 1)?
+    iv.model.Batch.add(mut b, "note", "good excerpt", r)
+    iv.model.Batch.add(mut b, "note", "   \n\t ", r)
+    let bad = iv.model.Receipt { kind: "file", reference: "work/notes/x.md", path: "work/notes/x.md", line_start: 1, line_end: 1, sha: "" }
+    iv.model.Batch.add(mut b, "note", "text", bad)
+    assert b.facts.len() == 1
+    assert b.dropped_empty == 1
+    assert b.dropped_receipt == 1
+    assert iv.model.drop_suffix(b.dropped_receipt, b.dropped_empty) == ", 2 dropped (invalid receipt, empty excerpt)"
+    assert iv.model.drop_suffix(1, 0) == ", 1 dropped (invalid receipt)"
+    assert iv.model.drop_suffix(0, 1) == ", 1 dropped (empty excerpt)"
+    assert iv.model.drop_suffix(0, 0) == ""
 }

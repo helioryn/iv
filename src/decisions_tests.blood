@@ -26,7 +26,8 @@ test "parses decision sections and bullets with line numbers" {
 test "decision facts are receipt-backed sections and scrub home paths" {
     let text = provide { std.sys.Host } { fixture("work/decisions.md")? }
     let entries = iv.decisions.parse(text)
-    let facts = iv.decisions.facts(entries, "work/decisions.md")
+    let facts_batch = iv.decisions.facts(entries, "work/decisions.md")
+    let facts = facts_batch.facts
     assert facts.len() == 3
     for i in 0..facts.len() {
         assert facts[i].kind == "decision"
@@ -45,7 +46,8 @@ test "decision facts are receipt-backed sections and scrub home paths" {
 test "long decision sections split at bullet boundaries" {
     let text = "## 2026-01-15 — Long\n\n- ${"alpha ".repeat(30)}T-20260115-001\n- ${"beta ".repeat(30)}tail\n- ${"gamma ".repeat(30)}end\n"
     let entries = iv.decisions.parse(text)
-    let facts = iv.decisions.facts(entries, "work/decisions.md")
+    let facts_batch = iv.decisions.facts(entries, "work/decisions.md")
+    let facts = facts_batch.facts
     assert facts.len() > 1
     let lines = text.lines()
     let has_id = false

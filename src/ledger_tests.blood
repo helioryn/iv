@@ -36,7 +36,8 @@ test "parses ledger rows with line numbers" {
 test "ledger facts have valid ledger receipts" {
     let text = provide { std.sys.Host } { fixture("work/ledger.md")? }
     let ledger = iv.ledger.parse(text)
-    let facts = iv.ledger.facts(ledger, "work/ledger.md")
+    let facts_batch = iv.ledger.facts(ledger, "work/ledger.md")
+    let facts = facts_batch.facts
     assert facts.len() == 8
     for i in 0..facts.len() {
         assert facts[i].kind == "ledger"

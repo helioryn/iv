@@ -8,7 +8,8 @@ test "parses fixture git log lines with unit separators" {
     assert cs[0].subject == "feat: fixture context drip slice"
     assert cs[1].subject == "fix: fixture follow-up for T-20260115-001"
     assert cs[3].subject == "feat: related fixture beta T-20260115-002"
-    let facts = iv.commits.facts(cs)
+    let facts_batch = iv.commits.facts(cs)
+    let facts = facts_batch.facts
     assert facts.len() == 4
     assert facts[0].kind == "commit"
     assert facts[0].text == "aaaaaaa feat: fixture context drip slice"
@@ -47,7 +48,8 @@ test "property: git log lines round-trip" (seed: u64) {
         assert cs[i].sha == shas[i]
         assert cs[i].subject == "subject ${i}"
     }
-    let facts = iv.commits.facts(cs)
+    let facts_batch = iv.commits.facts(cs)
+    let facts = facts_batch.facts
     assert facts.len() == n
     for i in 0..facts.len() {
         assert iv.model.Receipt.is_valid(facts[i].receipt)

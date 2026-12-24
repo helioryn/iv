@@ -31,7 +31,8 @@ test "parses task title, fields and sections with line numbers" {
 test "task facts are receipt-backed and resolve to fixture lines" {
     let text = provide { std.sys.Host } { fixture("work/tasks/T-20260115-001.md")? }
     let doc = iv.tasks.parse("work/tasks/T-20260115-001.md", text)
-    let facts = iv.tasks.facts(doc)
+    let facts_batch = iv.tasks.facts(doc)
+    let facts = facts_batch.facts
     assert facts.len() == 9
     let lines = text.lines()
     for i in 0..facts.len() {
@@ -54,7 +55,8 @@ test "task facts are receipt-backed and resolve to fixture lines" {
     }
     assert has_scrubbed
     // Title-only helper emits exactly one fact.
-    let title_only = iv.tasks.title_candidate(doc)
+    let title_only_batch = iv.tasks.title_candidate(doc)
+    let title_only = title_only_batch.facts
     assert title_only.len() == 1
     assert title_only[0].text == facts[0].text
 }
@@ -65,7 +67,8 @@ test "task without title or fields still parses" {
     assert doc.title == ""
     assert doc.fields.len() == 0
     assert doc.sections.len() == 1
-    let facts = iv.tasks.facts(doc)
+    let facts_batch = iv.tasks.facts(doc)
+    let facts = facts_batch.facts
     assert facts.len() == 1
     assert facts[0].text == "Only section — body line"
     assert facts[0].receipt.reference == "work/tasks/T-99999999-999.md:1-2"

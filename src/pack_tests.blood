@@ -390,3 +390,114 @@ test "property: budgets keep all pack invariants" (seed: u64) {
         assert iv.sanitize.is_safe_output(encoded)
     }
 }
+
+test "hostile fixture shapes never survive in markdown or json" {
+    let base_files: Vec<str> = [
+        "work/ledger.md",
+        "work/decisions.md",
+        "work/tasks/T-20260115-001.md",
+        "work/tasks/T-20260115-002.md",
+        "work/tasks/T-20260114-099.md",
+        "work/features/alpha.md",
+        "work/knowledge/alpha-notes.md",
+        "work/notes/fixture-note.md",
+        "docs/guide.md",
+        "scripts/demo.mjs",
+    ]
+    let base_texts = provide { std.sys.Host } {
+        let v: Vec<str> = []
+        for i in 0..base_files.len() {
+            v.push(fixture(base_files[i])?)
+        }
+        v
+    }
+    let hostile_note = provide { std.sys.Host } { fixture("work/notes/hostile-note.md")? }
+    let hostile_config = provide { std.sys.Host } { fixture("config/notifications.json")? }
+    let log = provide { std.sys.Host } { std.sys.Fs.read_text("fixtures/gitlog.txt")? }
+    // The raw fixture inputs themselves must fail the output safety predicate.
+    assert !iv.sanitize.is_safe_output(hostile_note)
+    assert !iv.sanitize.is_safe_output(hostile_config)
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/studio/work/tasks")?
+        std.sys.Fs.make_dir_all("/studio/work/features")?
+        std.sys.Fs.make_dir_all("/studio/work/knowledge")?
+        std.sys.Fs.make_dir_all("/studio/work/notes")?
+        std.sys.Fs.make_dir_all("/studio/docs")?
+        std.sys.Fs.make_dir_all("/studio/scripts")?
+        std.sys.Fs.make_dir_all("/studio/config")?
+        for i in 0..base_files.len() {
+            std.sys.write_text("/studio/${base_files[i]}", base_texts[i].clone())?
+        }
+        std.sys.write_text("/studio/work/notes/hostile-note.md", hostile_note)?
+        std.sys.write_text("/studio/config/notifications.json", hostile_config)?
+        let c = iv.collect.collect_local("/studio", "/home/test")
+        c.available = true
+        iv.collect.add_commits(mut c, log)
+        let ranked = iv.rank.rank(c, "T-20260115-001")
+        let res = iv.pack.build("T-20260115-001", 9000, "studio", "studio", [], ranked)
+        let md = res.markdown.clone()
+        let encoded = std.json.encode(res.pack.clone())
+        assert iv.sanitize.is_safe_output(md)
+        assert iv.sanitize.is_safe_output(encoded)
+        let raws: Vec<str> = [
+            "hunter2", "uppertok", "uppersec", "awsval", "ghu_fixture123", "re_fixture123",
+            "sk-fixture123", "ghp_fixture123", "fixtureApiKey123", "fixturepass", "fixturetok",
+            "fixturesec", "fixtureaws", "fixture-owner@example.invalid", "+15550100777",
+            "ses_fixtureSession123", "dottedpw1", "dottedsec2", "dottedtok3", "dottedaws4",
+            "dottedspring5", "dottedjson6",
+        ]
+        for i in 0..raws.len() {
+            assert !md.contains(raws[i])
+            assert !encoded.contains(raws[i])
+        }
+        // The hostile note and config shapes were actually ingested (redacted).
+        let saw_hostile_note = false
+        let saw_config = false
+        for i in 0..res.pack.facts.len() {
+            let f = res.pack.facts[i].clone()
+            assert iv.sanitize.is_safe_output(f.text)
+            assert !f.text.contains("/home/")
+            assert !f.text.contains("ses_")
+            if f.kind == "note" && f.receipt.path == "work/notes/hostile-note.md" && f.text.contains("[redacted]") {
+                saw_hostile_note = true
+            }
+            if f.kind == "repo" && f.receipt.path == "config/notifications.json" {
+                saw_config = true
+                assert f.text.contains("[redacted]")
+            }
+        }
+        assert saw_hostile_note
+        assert saw_config
+        // Markdown included the hostile note with redacted markers.
+        assert md.contains("[redacted]")
+        assert md.contains("[redacted-email]")
+        assert md.contains("[redacted-phone]")
+        assert md.contains("[redacted-session]")
+    }
+}
+
+test "dropped task candidates surface in status and notes" {
+    let ctx = iv.rank.TaskContext {
+        id: "T-20990101-001"
+        title: "Dropped fixture task"
+        keywords: []
+        ref_ids: []
+        target_path: ""
+        found: true
+    }
+    let ranked = iv.rank.Ranked { ctx, facts: [], dropped_receipt: 1, dropped_empty: 1 }
+    let statuses: Vec<iv.model.SourceStatus> = [iv.model.SourceStatus.new("tasks", "ok", "3 task files")]
+    let res = iv.pack.build("T-20990101-001", 500, "studio", "studio", statuses, ranked)
+    assert res.pack.source.statuses.len() == 1
+    assert res.pack.source.statuses[0].state == "partial"
+    assert res.pack.source.statuses[0].detail.contains("2 dropped (invalid receipt, empty excerpt)")
+    let has_note = false
+    for i in 0..res.pack.notes.len() {
+        if res.pack.notes[i].contains("2 task candidate(s) dropped (invalid receipt, empty excerpt)") {
+            has_note = true
+        }
+    }
+    assert has_note
+    assert iv.sanitize.is_safe_output(res.markdown)
+    assert iv.sanitize.is_safe_output(std.json.encode(res.pack))
+}

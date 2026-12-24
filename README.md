@@ -66,14 +66,15 @@ task, and writes:
 
 Token estimate is deterministic (`ceil(bytes/4)`) over **all** emitted markdown bytes, so the
 emitted pack's `estimated_tokens ≤ budget` whenever the budget can fit the minimal header; the JSON
-record is not counted against the markdown budget. Unknown tasks, missing sources and too-small
+record is not counted against the markdown budget. Output is scrubbed of home paths, session ids,
+email addresses, phone-like numbers, credential tokens and sensitive key/value assignments. Unknown tasks, missing sources and too-small
 budgets still emit a deterministic empty/minimal pack with clear notes. Exit codes: 0 pack written,
 1 runtime/write failure, 2 usage error. Full schema, ingest exclusions, receipt format, ranking
 signals and redaction rules: [`docs/FORMAT.md`](docs/FORMAT.md).
 
 Layout:
 
-- `package.blood` — Blood manifest (`caps: [.Fs, .Process, .Stdio, .Env]`, no network/TLS/crypto).
+- `package.blood` — Blood manifest (`toolchain: "0.0.21"` pinned, `caps: [.Fs, .Process, .Stdio, .Env]`, zero deps, no network/TLS/crypto).
 - `src/` — `textutil`, `sanitize`, `model`, readers (`ledger`, `decisions`, `tasks`, `features`,
   `markdown`, `commits`, `collect`), `rank`, `pack`, `args`, `main` + `*_tests.blood`.
 - `fixtures/` — synthetic Studio records + `gitlog.txt` for deterministic tests.

@@ -183,3 +183,43 @@ test "display_source never leaks absolute home paths" {
     assert iv.collect.display_source("/studio", "/home/alice") == "studio"
     assert iv.collect.display_source("rel/src", "/home/alice") == "rel/src"
 }
+
+test "note files named like sensitive keys keep their facts and receipts" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/studio/work/notes")?
+        let names: Vec<str> = [
+            "token-budget.md", "authorization.md", "password-policy.md", "auth.md", "cookie.md", "plain.md",
+        ]
+        for i in 0..names.len() {
+            let content = "# Note ${names[i]}\n\nContext drip note about ${names[i]} and its budget.\n"
+            std.sys.write_text("/studio/work/notes/${names[i]}", content)?
+        }
+        let c = iv.collect.collect_local("/studio", "/home/test")
+        assert c.available
+        // notes status is a truthful ok, not partial/empty
+        let notes_status = iv.model.SourceStatus.new("missing", "unavailable", "")
+        for i in 0..c.statuses.len() {
+            if c.statuses[i].source == "notes" {
+                notes_status = c.statuses[i].clone()
+            }
+        }
+        assert notes_status.source == "notes"
+        assert notes_status.state == "ok"
+        assert notes_status.detail == "6 note files, 6 chunks"
+        // every fixture note kept its fact and exact receipt reference (no [redacted] in receipts)
+        let seen = Set.new<str>()
+        for i in 0..c.source_facts.len() {
+            let f = c.source_facts[i].clone()
+            assert f.kind == "note"
+            assert iv.model.Receipt.is_valid(f.receipt)
+            assert !f.receipt.reference.contains("[redacted]")
+            assert !f.receipt.path.contains("[redacted]")
+            assert f.receipt.reference == "${f.receipt.path}:1-3"
+            seen.insert(f.receipt.path.clone())
+        }
+        assert c.source_facts.len() == 6
+        for i in 0..names.len() {
+            assert seen.contains("work/notes/${names[i]}")
+        }
+    }
+}

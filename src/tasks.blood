@@ -84,33 +84,33 @@ pub fn parse(path: str, text: str) -> TaskDoc {
     }
 }
 
-pub fn title_candidate(doc: TaskDoc) -> Vec<iv.model.Candidate> {
-    let out: Vec<iv.model.Candidate> = []
+pub fn title_candidate(doc: TaskDoc) -> iv.model.Batch {
+    let b = iv.model.Batch.empty()
     if !doc.title.is_empty() {
         match (try iv.model.Receipt.file("file", doc.path, doc.title_line, doc.title_line)) {
-            .Ok(r) => iv.model.push_candidate(mut out, "task", doc.title, r),
-            .Err(_) => (),
+            .Ok(r) => iv.model.Batch.add(mut b, "task", doc.title, r),
+            .Err(_) => b.dropped_receipt += 1,
         }
     }
-    out
+    b
 }
 
 /// Turn a task file into receipt-backed facts (kind `task`, receipt kind `file`): the title,
 /// each `- **Key:** value` header field, and each `##` section with its body lines.
-pub fn facts(doc: TaskDoc) -> Vec<iv.model.Candidate> {
-    let out: Vec<iv.model.Candidate> = []
+pub fn facts(doc: TaskDoc) -> iv.model.Batch {
+    let batch = iv.model.Batch.empty()
     if !doc.title.is_empty() {
         match (try iv.model.Receipt.file("file", doc.path, doc.title_line, doc.title_line)) {
-            .Ok(r) => iv.model.push_candidate(mut out, "task", doc.title, r),
-            .Err(_) => (),
+            .Ok(r) => iv.model.Batch.add(mut batch, "task", doc.title, r),
+            .Err(_) => batch.dropped_receipt += 1,
         }
     }
     for i in 0..doc.fields.len() {
         let f = doc.fields[i].clone()
         let raw = "${f.key}: ${f.value}"
         match (try iv.model.Receipt.file("file", doc.path, f.line, f.line)) {
-            .Ok(r) => iv.model.push_candidate(mut out, "task", raw, r),
-            .Err(_) => (),
+            .Ok(r) => iv.model.Batch.add(mut batch, "task", raw, r),
+            .Err(_) => batch.dropped_receipt += 1,
         }
     }
     for i in 0..doc.sections.len() {
@@ -126,9 +126,9 @@ pub fn facts(doc: TaskDoc) -> Vec<iv.model.Candidate> {
         }
         let raw = if body.is_empty() { sec.heading.clone() } else { "${sec.heading} — ${body}" }
         match (try iv.model.Receipt.file("file", doc.path, sec.line, end_line)) {
-            .Ok(r) => iv.model.push_candidate(mut out, "task", raw, r),
-            .Err(_) => (),
+            .Ok(r) => iv.model.Batch.add(mut batch, "task", raw, r),
+            .Err(_) => batch.dropped_receipt += 1,
         }
     }
-    out
+    batch
 }
