@@ -1,0 +1,16 @@
+# build / local output
+target/
+build/
+*.out
+.blood/
+.blood-db/
+
+# scratch / secrets
+tmp/
+*.log
+.env
+.env.*
+*.key
+*.pem
+
+.DS_Store

@@ -1,0 +1,48 @@
+# IV — project instructions
+
+**IV (the context drip)** is a Blood-native local context service for AI agents: it keeps a curated,
+receipt-backed memory of a project and drips only the relevant facts into each agent session, within a
+token budget. Owner: Helioryn. Project owner/author: Studio Master (`studio`). Built under
+`~/Projects/studio/policy/autonomy.md` (green → worktree → PR → independent reviewer → master merges;
+amber/red → owner decision).
+
+## Main language: Blood
+
+Everything IV owns is written in **Blood** — https://blood-lang.org · https://github.com/anomalyco/blood
+
+- Read `blood guide` (offline) + the Blood skill before writing Blood. Toolchain: `~/.blood/bin/blood`
+  (0.0.21 pinned); clang 19 present.
+- Blood is early pre-alpha (no back-compat before 1.0): pin the toolchain, keep modules small and well
+  tested (`blood test`, property tests, `provide` service replacement), finish with `blood check` +
+  `blood lint` + `blood build`.
+- **Crypto/TLS unaudited: no network/TLS/publishing logic in Blood code.** v1 is local-only. Serving
+  over HTTP/MCP or any public surface is a separate owner decision.
+- Thin shell may call read-only `git` / `gh` for metadata; no JS/TS/Python business logic.
+
+## What IV v1 must do (context drip)
+
+- Ingest a project's real trail (read-only): repo files + git log/commits, notes/markdown, Studio-style
+  records (`ledger.md`, `decisions.md`, `tasks/`, `features/`, `knowledge/`).
+- Build a fact index where **every fact has a receipt** (file:line / commit SHA / ledger or decision row).
+- `iv drip` (CLI): given a task (`--task T-...`) or a prompt/question and a token budget (`--budget N`),
+  select the most relevant facts (deterministic, explainable ranking) and emit a context pack: Markdown
+  + JSON with receipts, estimated token count ≤ budget, and a list of what was included/omitted and why.
+- Never invent facts; unknown stays empty with a clear note. Deterministic output for tests.
+- Later slices: agent recipes/integration (session-start file / MCP), incremental index, modules from the
+  IV family (I/O lens, Identity vault, Intent visualizer). Roadmap in `docs/ROADMAP.md`.
+
+## Layout (target)
+
+- `package.blood` — Blood manifest.
+- `src/` — Blood sources (readers/index/rank/render/cli) + tests (`*_tests.blood`).
+- `tests/` or `fixtures/` — fixture records for deterministic tests.
+- `docs/` — ROADMAP, FORMAT.
+
+## Boundaries & hygiene
+
+- One task = one branch/worktree: `~/Projects/.worktrees/iv/<task-id>`, branch from `main`. Never commit
+  to `main`; never force-push; never merge your own PR.
+- Read-only toward other repos/Studio records. Never include secrets, credentials, raw session
+  transcripts or personal paths in context packs.
+- Scratch in `~/Projects/studio/work/.tmp/<task-id>/`; never large files in `/tmp`.
+- Report: what changed, branch + PR, checks run with results, risk tier, unverified, next step.
