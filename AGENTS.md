@@ -64,3 +64,16 @@ Master/session may decide and record them when comfortable — independent revie
 green, local-only Blood rules, no personal data/secrets. **Still owner-required:** public/publishing
 (public repo, release, launch post, web/network/MCP serving beyond loopback), money, secrets,
 destructive actions, anything outside the approved vision. Record decisions in the task file/ledger.
+
+## Blood packages/extensions (owner approved 2026-12-24)
+
+The owner approved using Blood's own packages (`blood pkg add <name>`) and Blood-ecosystem Git packages
+where they make IV better — e.g. `walk`, `git` (read local repo history/diffs), `fuzzy`, `regex`,
+`syntax`, `tree_sitter`, `md`, `toml`/`yaml`, `diff`, `kv`/`bsqlite`/`sql`, `cache`, `graph`, `trie`,
+`watch`, `verify`, `semver`, `time`, `log`, `metrics`; for UI: `ui`/`ui.app`/`ui.desktop`/`ui.web`,
+`tui`/`terminal`, `svg`, `image`, `motion`, `color`, `shader`, `gpu`, `audio`, `timeline`. Evaluate with
+`blood guide packages` / `blood map '<pkg>.*' --docs`, pin versions + `package.lock`, keep `caps`/`grants`
+tight, review early/pre-alpha packages carefully, and follow `~/Projects/studio/docs/blood-visual-style.md`
+for any UI. **Boundary:** Blood crypto/TLS (`std.crypto`, `tls`, `jwt`, `bls`, `kzg`, `merkle`,
+`secp256k1` and anything built on them) stays out (unaudited). Network/HTTP beyond loopback, public
+serving/publishing, releases, money, secrets still owner-required.
