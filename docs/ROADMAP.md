@@ -43,6 +43,16 @@ Each slice below is separately owner-gated.
     `--force`). Per-harness recipes in `docs/recipes/`, worked examples in `examples/recipes/`.
     See `docs/FORMAT.md` "Recipes (S3)".
 - **S4** — owner review; then decide on MCP/HTTP serving, incremental index, and IV family modules.
+  - S4 MCP over stdio: **built** (2026-12-25, pending review) — owner approved MCP over
+    stdio only (HTTP serving in any form remains **not** authorized). `iv serve` runs a
+    Model Context Protocol server on stdio (JSON-RPC 2.0, newline-delimited, stdout
+    protocol-only; spec 2025-03-26) exposing the existing pipeline as two tools —
+    `iv_drip` (pack returned live; a requested snapshot is returned as content, never
+    written) and `iv_pack` (the one caller-named recipe file, same gate and overwrite
+    rules) — behind the same all-or-nothing safety gate, with protocol tests. No new caps
+    or dependencies; pack schema stays 1 and CLI outputs are byte-identical. See
+    `docs/FORMAT.md` "MCP serving (S4)" and `docs/recipes/mcp.md`.
+  - Still open after S4: incremental index, IV family modules — each its own owner go.
 
 ## IV family (ideas under the umbrella — not built yet)
 

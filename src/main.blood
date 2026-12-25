@@ -14,9 +14,13 @@
 /// exact `--out` path (e.g. an `AGENTS.md` / `CLAUDE.md` a coding-agent harness reads at
 /// session start). An existing target is refused unless `--force` is passed.
 ///
-/// Exit codes: 0 = pack written (even when empty, unknown task or budget too small);
-/// 1 = runtime / write failure (including a safety-gate refusal and, for `pack`, an
-/// existing target without `--force`); 2 = CLI usage error.
+/// `iv serve [--source DIR]` (S4) runs the MCP server on stdio: newline-delimited JSON-RPC
+/// 2.0 on stdin/stdout (stdout is protocol-only), exposing the drip/pack pipeline as the
+/// `iv_drip` / `iv_pack` tools (see `iv.serve`). It serves until EOF on stdin.
+///
+/// Exit codes: 0 = pack written (even when empty, unknown task or budget too small) / serve
+/// loop ended at EOF; 1 = runtime / write failure (including a safety-gate refusal and, for
+/// `pack`, an existing target without `--force`); 2 = CLI usage error.
 namespace iv
 
 pub struct Paths {
@@ -43,6 +47,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Proc
         match cmd {
             iv.args.Command.Drip(d) => run_drip(d)?,
             iv.args.Command.Pack(p) => run_pack(p)?,
+            iv.args.Command.Serve(s) => run_serve(s)?,
         }
     } catch {
         std.sys.IoError { kind, .. } => {
@@ -296,6 +301,113 @@ pub fn run_drip(d: iv.args.DripArgs) -> u8 needs { std.sys.Env, std.sys.Stdio, s
     }
     if pack.budget_too_small {
         std.sys.Stdio.write_out("  note: budget too small — minimal pack emitted\n")?
+    }
+    0
+}
+
+/// Extract and handle every complete newline-delimited message currently buffered in
+/// `pending`, writing each response line to stdout. Returns the un-consumed remainder
+/// (a partial line, or everything when no newline has arrived yet). Byte-level buffering
+/// keeps a multi-byte character split across two reads intact: a line is decoded only once
+/// its terminating newline has arrived.
+priv fn drain_lines(move pending: std.bytes.Bytes, ctx: iv.serve.ServeCtx) -> std.bytes.Bytes needs { std.sys.Stdio, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.json.Bad } {
+    let rest = pending
+    loop {
+        let nl: u64 = {
+            let view = rest.view_of()
+            let at: u64 = view.len()
+            for i in 0..view.len() {
+                if view[i] == 10 {
+                    at = i
+                    break
+                }
+            }
+            at
+        }
+        let total = rest.len()
+        if nl >= total {
+            break
+        }
+        let line_bytes = std.bytes.Bytes.new()
+        let next = std.bytes.Bytes.new()
+        {
+            let view = rest.view_of()
+            for i in 0..nl {
+                line_bytes.push_byte(view[i])
+            }
+            for i in nl + 1..view.len() {
+                next.push_byte(view[i])
+            }
+        }
+        rest = next
+        let line_r: Result<str, str> = try {
+            Result.Ok(line_bytes.to_str()?)
+        } catch {
+            std.Malformed { .. } => Result.Err("utf8"),
+        }
+        match line_r {
+            .Ok(line) => {
+                match iv.serve.handle_line(line, ctx)? {
+                    .Some(resp) => std.sys.Stdio.write_out("${resp}\n")?,
+                    .None => {},
+                }
+            },
+            .Err(_) => {
+                // A line that is not valid UTF-8 cannot be valid JSON: answer with the
+                // JSON-RPC parse error (null id) and keep serving.
+                std.sys.Stdio.write_out("{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"Parse error\"}}\n")?
+            },
+        }
+    }
+    rest
+}
+
+/// `iv serve` (S4): run the MCP server loop on stdio. Stdin is read in chunks and split
+/// into newline-delimited JSON-RPC messages, each dispatched by `iv.serve.handle_line`;
+/// stdout carries ONLY protocol response lines (one per line) and diagnostics go to
+/// stderr. A trailing partial line at EOF is handled as one final message; EOF then exits
+/// cleanly with 0. Usage errors (no source and no HOME to default from) exit 2, mirroring
+/// the other subcommands.
+pub fn run_serve(s: iv.args.ServeArgs) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.json.Bad } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    if s.source.is_empty() && home.is_empty() {
+        std.sys.Stdio.eprintln("iv: HOME is not set; pass --source DIR")
+        return 2
+    }
+    let source = if s.source.is_empty() {
+        "${home}/Projects/studio"
+    } else {
+        iv.textutil.expand_home(s.source, home)
+    }
+    let ctx = iv.serve.ServeCtx { source: source.clone(), home }
+    std.sys.Stdio.eprintln("iv: serving the drip over MCP on stdio (protocol ${iv.serve.protocol_version()}; source ${source})")
+    let pending = std.bytes.Bytes.new()
+    loop {
+        let chunk = std.bytes.Bytes.new()
+        let n = std.sys.Stdio.read_in(mut chunk)?
+        if n == 0 {
+            break
+        }
+        pending.push_bytes(chunk.view_of())
+        pending = drain_lines(move pending, ctx)?
+    }
+    if pending.len() > 0 {
+        let line_r: Result<str, str> = try {
+            Result.Ok(pending.to_str()?)
+        } catch {
+            std.Malformed { .. } => Result.Err("utf8"),
+        }
+        match line_r {
+            .Ok(line) => {
+                match iv.serve.handle_line(line, ctx)? {
+                    .Some(resp) => std.sys.Stdio.write_out("${resp}\n")?,
+                    .None => {},
+                }
+            },
+            .Err(_) => {
+                std.sys.Stdio.write_out("{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"Parse error\"}}\n")?
+            },
+        }
     }
     0
 }

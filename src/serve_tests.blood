@@ -1,0 +1,365 @@
+namespace iv.tests_serve
+
+fn fixture(rel: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text(rel)?
+}
+
+priv fn seed(root: str, files: Vec<str>, texts: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for i in 0..files.len() {
+        let rel = files[i].clone()
+        let cut: u64 = 0
+        for k in 0..rel.len() {
+            if rel.byte(k) == '/' {
+                cut = k
+            }
+        }
+        if cut > 0 {
+            std.sys.Fs.make_dir_all("${root}/${rel[..cut]}")?
+        }
+        std.sys.write_text("${root}/${rel}", texts[i].clone())?
+    }
+}
+
+priv fn ctx(source: str) -> iv.serve.ServeCtx {
+    iv.serve.ServeCtx { source: source.clone(), home: "/home/test" }
+}
+
+priv fn call(line: str, c: iv.serve.ServeCtx) -> Option<str> needs { std.sys.Fs, std.sys.Process } fails { std.json.Bad } {
+    iv.serve.handle_line(line, c)?
+}
+
+/// handle_line for lines that must earn a response; "" when it unexpectedly earns none.
+priv fn call_str(line: str, c: iv.serve.ServeCtx) -> str needs { std.sys.Fs, std.sys.Process } fails { std.json.Bad } {
+    match iv.serve.handle_line(line, c)? {
+        .Some(s) => s,
+        .None => "",
+    }
+}
+
+priv fn result_of(resp: str) -> std.json.Value fails { std.json.Bad, NotFound } {
+    let v = std.json.Value.parse(resp)?
+    v.get("result")?
+}
+
+priv fn error_code(resp: str) -> std.json.Value fails { std.json.Bad, NotFound } {
+    let v = std.json.Value.parse(resp)?
+    let e = v.get("error")?
+    e.get("code")?
+}
+
+priv fn first_text(resp: str) -> str fails { std.json.Bad, NotFound } {
+    let r = result_of(resp)?
+    let content = r.get("content")?
+    let item = content.at(0)?
+    let t = item.get("text")?
+    std.json.Value.as_str(t) ?? ""
+}
+
+priv fn is_error(resp: str) -> bool fails { std.json.Bad, NotFound } {
+    let r = result_of(resp)?
+    let f = r.get("isError")?
+    std.json.Value.as_bool(f) ?? false
+}
+
+test "serve: parses serve arguments" {
+    let cmd = cli.parse<iv.args.Command>(["serve", "--source", "/studio"])?
+    match cmd {
+        iv.args.Command.Serve(s) => assert s.source == "/studio",
+        _ => assert false,
+    }
+    let cmd2 = cli.parse<iv.args.Command>(["serve"])?
+    match cmd2 {
+        iv.args.Command.Serve(s) => assert s.source == "",
+        _ => assert false,
+    }
+}
+
+test "serve: initialize handshake negotiates the protocol version" {
+    provide { std.sys.Host } {
+        let c = ctx("/nonexistent")
+        // The targeted version is answered when the client asks for it.
+        let r1 = call("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{},\"clientInfo\":{\"name\":\"t\",\"version\":\"0\"}}}", c)?
+        assert r1 is .Some(_)
+        let res = result_of(r1 ?? "")?
+        let pv = res.get("protocolVersion")?
+        assert std.json.Value.as_str(pv) is .Some("2025-03-26")
+        let si = res.get("serverInfo")?
+        let nm = si.get("name")?
+        assert std.json.Value.as_str(nm) is .Some("iv")
+        let caps = res.get("capabilities")?
+        assert caps.get("tools")? is std.json.Value.Object { .. }
+        // The earlier supported version is echoed.
+        let r2 = call("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\"}}", c)?
+        let res2 = result_of(r2 ?? "")?
+        let pv2 = res2.get("protocolVersion")?
+        assert std.json.Value.as_str(pv2) is .Some("2024-11-05")
+        // An unknown version falls back to the targeted one.
+        let r3 = call("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"1999-01-01\"}}", c)?
+        let res3 = result_of(r3 ?? "")?
+        let pv3 = res3.get("protocolVersion")?
+        assert std.json.Value.as_str(pv3) is .Some("2025-03-26")
+        // No params at all still handshakes.
+        let r4 = call("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"initialize\"}", c)?
+        assert result_of(r4 ?? "")? is std.json.Value.Object { .. }
+    }
+}
+
+test "serve: notifications and blank lines earn no response" {
+    provide { std.sys.Host } {
+        let c = ctx("/nonexistent")
+        assert call("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}", c)? is .None
+        assert call("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{}}", c)? is .None
+        assert call("", c)? is .None
+        assert call("   ", c)? is .None
+    }
+}
+
+test "serve: ping echoes numeric and string ids" {
+    provide { std.sys.Host } {
+        let c = ctx("/nonexistent")
+        let r1 = call("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"ping\"}", c)?
+        let v1 = std.json.Value.parse(r1 ?? "")?
+        let id1 = v1.get("id")?
+        assert std.json.Value.as_u64(id1) is .Some(7)
+        assert result_of(r1 ?? "")? is std.json.Value.Object { .. }
+        let r2 = call("{\"jsonrpc\":\"2.0\",\"id\":\"abc-9\",\"method\":\"ping\"}", c)?
+        let v2 = std.json.Value.parse(r2 ?? "")?
+        let id2 = v2.get("id")?
+        assert std.json.Value.as_str(id2) is .Some("abc-9")
+    }
+}
+
+test "serve: tools/list exposes iv_drip and iv_pack with CLI-shaped schemas" {
+    provide { std.sys.Host } {
+        let c = ctx("/nonexistent")
+        let r = call("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}", c)?
+        let res = result_of(r ?? "")?
+        let tools = res.get("tools")?
+        assert std.json.Value.len(tools) == 2
+        let drip = tools.at(0)?
+        let dn = drip.get("name")?
+        assert std.json.Value.as_str(dn) is .Some("iv_drip")
+        let schema = drip.get("inputSchema")?
+        let req = schema.get("required")?
+        let req0 = req.at(0)?
+        assert std.json.Value.as_str(req0) is .Some("budget")
+        let pack = tools.at(1)?
+        let pn = pack.get("name")?
+        assert std.json.Value.as_str(pn) is .Some("iv_pack")
+        let pschema = pack.get("inputSchema")?
+        let preq = pschema.get("required")?
+        assert std.json.Value.len(preq) == 2
+    }
+}
+
+test "serve: malformed JSON, invalid requests and unknown methods are JSON-RPC errors" {
+    provide { std.sys.Host } {
+        let c = ctx("/nonexistent")
+        // Malformed JSON: -32700 with a null id, and the dispatcher survives it.
+        let bad = call("this is not json", c)?
+        let bv = std.json.Value.parse(bad ?? "")?
+        assert bv.get("id")? is std.json.Value.Null
+        assert std.json.Value.as_i64(error_code(bad ?? "")?) is .Some(-32700)
+        let ok = call("{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"ping\"}", c)?
+        assert ok is .Some(_)
+        // Non-object payloads and missing methods: -32600.
+        assert std.json.Value.as_i64(error_code(call_str("[1,2]", c)?)?) is .Some(-32600)
+        assert std.json.Value.as_i64(error_code(call_str("{\"jsonrpc\":\"2.0\",\"id\":5}", c)?)?) is .Some(-32600)
+        assert std.json.Value.as_i64(error_code(call_str("{\"jsonrpc\":\"1.0\",\"id\":5,\"method\":\"ping\"}", c)?)?) is .Some(-32600)
+        // Unknown method: -32601.
+        assert std.json.Value.as_i64(error_code(call_str("{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"resources/list\"}", c)?)?) is .Some(-32601)
+    }
+}
+
+test "serve: tools/call structural problems are -32602" {
+    provide { std.sys.Host } {
+        let c = ctx("/nonexistent")
+        assert std.json.Value.as_i64(error_code(call_str("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"iv_nope\",\"arguments\":{}}}", c)?)?) is .Some(-32602)
+        assert std.json.Value.as_i64(error_code(call_str("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"arguments\":{}}}", c)?)?) is .Some(-32602)
+        assert std.json.Value.as_i64(error_code(call_str("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"iv_drip\"}}", c)?)?) is .Some(-32602)
+        assert std.json.Value.as_i64(error_code(call_str("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"iv_drip\",\"arguments\":[]}}", c)?)?) is .Some(-32602)
+        assert std.json.Value.as_i64(error_code(call_str("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\"}", c)?)?) is .Some(-32602)
+    }
+}
+
+test "serve: tool argument validation mirrors the CLI and returns tool errors" {
+    provide { std.sys.Host } {
+        let c = ctx("/nonexistent")
+        // Both task and question.
+        let both = call_str("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"iv_drip\",\"arguments\":{\"task\":\"T-1\",\"question\":\"q?\",\"budget\":100}}}", c)?
+        assert is_error(both)?
+        assert first_text(both)? == "iv: pass exactly one of --task or --question, not both"
+        // Neither.
+        let neither = call_str("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"iv_drip\",\"arguments\":{\"budget\":100}}}", c)?
+        assert is_error(neither)?
+        // Missing budget.
+        let nobudget = call_str("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"iv_drip\",\"arguments\":{\"task\":\"T-1\"}}}", c)?
+        assert is_error(nobudget)?
+        assert first_text(nobudget)? == "iv: --budget is required and must be a non-negative integer"
+        // Negative, fractional and string budgets are all rejected the same way.
+        let neg = call_str("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"iv_drip\",\"arguments\":{\"task\":\"T-1\",\"budget\":-5}}}", c)?
+        assert is_error(neg)?
+        let frac = call_str("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"iv_drip\",\"arguments\":{\"task\":\"T-1\",\"budget\":4.5}}}", c)?
+        assert is_error(frac)?
+        let strb = call_str("{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"iv_drip\",\"arguments\":{\"task\":\"T-1\",\"budget\":\"4000\"}}}", c)?
+        assert is_error(strb)?
+        // iv_pack without out.
+        let noout = call_str("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"iv_pack\",\"arguments\":{\"task\":\"T-1\",\"budget\":100}}}", c)?
+        assert is_error(noout)?
+        assert first_text(noout)?.contains("--out FILE is required")
+    }
+}
+
+priv fn fixture_texts(files: Vec<str>) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let v: Vec<str> = []
+    for i in 0..files.len() {
+        v.push(fixture("fixtures/studio/${files[i]}")?)
+    }
+    v
+}
+
+test "serve: iv_drip task mode returns the pack markdown and structured pack" {
+    let files: Vec<str> = [
+        "work/tasks/T-20260115-001.md",
+        "work/tasks/T-20260115-002.md",
+        "work/knowledge/alpha-notes.md",
+        "docs/guide.md",
+    ]
+    provide { std.sys.Host } {
+        let texts = fixture_texts(files)?
+        let t = std.r#test.TempDir.with_prefix("iv-serve-drip")?
+        let root = std.r#test.TempDir.keep(move t)
+        seed(root, files, texts)?
+        let resp = call("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"iv_drip\",\"arguments\":{\"task\":\"T-20260115-001\",\"budget\":4000}}}", ctx(root))?
+        let resp = resp ?? ""
+        assert !is_error(resp)?
+        let md = first_text(resp)?
+        assert md.contains("# IV context pack — T-20260115-001")
+        assert md.contains("receipt: work/tasks/T-20260115-001.md:1")
+        assert iv.sanitize.is_safe_output(md)
+        let res = result_of(resp)?
+        let sc = res.get("structuredContent")?
+        let task = sc.get("task")?
+        assert std.json.Value.as_str(task) is .Some("T-20260115-001")
+        let schema = sc.get("schema")?
+        assert std.json.Value.as_u64(schema) is .Some(1)
+    }
+}
+
+test "serve: iv_drip question mode with explain and snapshot returns both artifacts" {
+    let files: Vec<str> = [
+        "work/tasks/T-20260115-001.md",
+        "work/knowledge/alpha-notes.md",
+    ]
+    provide { std.sys.Host } {
+        let texts = fixture_texts(files)?
+        let t = std.r#test.TempDir.with_prefix("iv-serve-q")?
+        let root = std.r#test.TempDir.keep(move t)
+        seed(root, files, texts)?
+        let q = "How does the context drip rank receipt-backed facts?"
+        let line = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"iv_drip\",\"arguments\":{\"question\":\"${q}\",\"budget\":4000,\"explain\":true,\"snapshot\":true}}}"
+        let resp = call_str(line, ctx(root))?
+        assert !is_error(resp)?
+        let qid = iv.rank.question_id(q)
+        let md = first_text(resp)?
+        assert md.contains("# IV context pack — ${qid}")
+        assert md.contains("## explain")
+        let res = result_of(resp)?
+        let content = res.get("content")?
+        assert std.json.Value.len(content) == 2
+        // The snapshot arrives as the second text item and parses as snapshot schema 1.
+        let snap_item = content.at(1)?
+        let snap_text = std.json.Value.as_str(snap_item.get("text")?) ?? ""
+        let snap = std.json.Value.parse(snap_text)?
+        let sschema = snap.get("schema")?
+        assert std.json.Value.as_u64(sschema) is .Some(1)
+        let smode = snap.get("mode")?
+        assert std.json.Value.as_str(smode) is .Some("question")
+        let stask = snap.get("task")?
+        assert (std.json.Value.as_str(stask) ?? "") == qid
+        // structuredContent carries the pack with its explain object.
+        let sc = res.get("structuredContent")?
+        assert sc.get("explain")? is std.json.Value.Object { .. }
+    }
+}
+
+test "serve: iv_pack writes the recipe file, refuses overwrite, then forces" {
+    let files: Vec<str> = [
+        "work/tasks/T-20260115-001.md",
+        "work/knowledge/alpha-notes.md",
+    ]
+    provide { std.sys.Host } {
+        let texts = fixture_texts(files)?
+        let t = std.r#test.TempDir.with_prefix("iv-serve-pack")?
+        let root = std.r#test.TempDir.keep(move t)
+        seed(root, files, texts)?
+        let out = "${root}/AGENTS.md"
+        let line1 = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"iv_pack\",\"arguments\":{\"task\":\"T-20260115-001\",\"budget\":4000,\"out\":\"${out}\"}}}"
+        let r1 = call_str(line1, ctx(root))?
+        assert !is_error(r1)?
+        assert first_text(r1)?.contains("iv: wrote ${out} (session-start recipe)")
+        let written = std.sys.Fs.read_text(out)?
+        assert written.contains("# IV context pack — T-20260115-001")
+        // Second call without force: tool error, file untouched.
+        let r2 = call_str(line1, ctx(root))?
+        assert is_error(r2)?
+        assert first_text(r2)?.contains("already exists (pass --force to overwrite)")
+        assert std.sys.Fs.read_text(out)? == written
+        // With force: succeeds.
+        let line3 = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"iv_pack\",\"arguments\":{\"task\":\"T-20260115-001\",\"budget\":4000,\"out\":\"${out}\",\"force\":true}}}"
+        let r3 = call_str(line3, ctx(root))?
+        assert !is_error(r3)?
+    }
+}
+
+test "serve: a hostile question is redacted in the returned pack, never leaked" {
+    let files: Vec<str> = [
+        "work/tasks/T-20260115-001.md",
+        "work/knowledge/alpha-notes.md",
+    ]
+    provide { std.sys.Host } {
+        let texts = fixture_texts(files)?
+        let t = std.r#test.TempDir.with_prefix("iv-serve-hostile")?
+        let root = std.r#test.TempDir.keep(move t)
+        seed(root, files, texts)?
+        let line = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"iv_drip\",\"arguments\":{\"question\":\"context drip PASSWORD=hunter2 ranking\",\"budget\":4000}}}"
+        let resp = call_str(line, ctx(root))?
+        assert !is_error(resp)?
+        assert !resp.contains("hunter2")
+        let md = first_text(resp)?
+        assert md.contains("[redacted]")
+        assert iv.sanitize.is_safe_output(md)
+    }
+}
+
+test "serve: gate refusal over MCP is atomic — tool error, no pack content" {
+    // Build a genuine pack through the offline pipeline, then poison one fact the way the
+    // CLI gate tests do: drip_response must refuse with a tool error carrying nothing.
+    let files: Vec<str> = [
+        "work/tasks/T-20260115-001.md",
+        "work/knowledge/alpha-notes.md",
+    ]
+    let texts = provide { std.sys.Host } { fixture_texts(files)? }
+    provide { std.sys.MemFs } {
+        seed("/serve-gate", files, texts)?
+        let c = iv.collect.collect_local("/serve-gate", "/home/test")
+        let display = c.display.clone()
+        let statuses = c.statuses.clone()
+        let ranked = iv.rank.rank(c, "T-20260115-001")
+        let res = iv.pack.build("T-20260115-001", 4000, "studio", display, statuses, ranked, false)
+        // Good pack: success shape with the markdown present.
+        let ok = iv.serve.drip_response("1", res, .None)?
+        assert !is_error(ok)?
+        assert first_text(ok)?.contains("# IV context pack — T-20260115-001")
+        // Poisoned pack: the gate refuses and the response carries no pack content at all.
+        let bad_pack = res.pack.clone()
+        bad_pack.facts[0].text = "leaked PASSWORD=hunter2"
+        let bad_res = iv.pack.DripResult { pack: bad_pack, markdown: res.markdown.clone(), explain: Option.None }
+        let refused = iv.serve.drip_response("2", bad_res, .None)?
+        assert is_error(refused)?
+        assert first_text(refused)? == "iv: refusing to return pack: output failed safety check"
+        assert !refused.contains("hunter2")
+        assert !refused.contains("# IV context pack")
+        assert !refused.contains("structuredContent")
+    }
+}

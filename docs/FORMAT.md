@@ -1,8 +1,9 @@
-# IV context pack — format & policy (slice 1 + S2-Q question mode + S2-E explain + S2-S snapshot + S3 recipes)
+# IV context pack — format & policy (slice 1 + S2-Q question mode + S2-E explain + S2-S snapshot + S3 recipes + S4 MCP serving)
 
 `iv drip --task <T-id> --budget <tokens> [--out DIR] [--source DIR] [--explain] [--snapshot]`
 `iv drip --question <text> --budget <tokens> [--out DIR] [--source DIR] [--explain] [--snapshot]`
 `iv pack (--task <T-id> | --question <text>) --budget <tokens> --out FILE [--source DIR] [--force]`
+`iv serve [--source DIR]`
 
 The Blood toolchain is pinned in `package.blood` (`toolchain: "0.0.22"`); IV has zero Blood package
 dependencies (no `package.lock`).
@@ -183,6 +184,73 @@ do not apply) and writes the resulting pack markdown to the one file `--out` nam
   delete the old file first instead of relying on `--force`.
 - **Determinism:** no timestamps or host paths; the same inputs produce a byte-identical
   recipe file on every run.
+
+## MCP serving (S4)
+
+`iv serve [--source DIR]` runs IV as a **Model Context Protocol server on stdio**, so a
+coding-agent harness that launches IV as a subprocess can call the drip/pack pipeline live
+in its own session. This is a local subprocess speaking over its own stdin/stdout pipes —
+there is no listener, no network, no HTTP; IV's caps and zero-dependency rule are unchanged.
+
+- **Transport:** JSON-RPC 2.0, one JSON object per line (newline-delimited) on stdin/stdout.
+  **Stdout carries only protocol messages** — one response per line, with no literal
+  newlines inside a message; all diagnostics (including the startup line naming the source
+  and protocol version) go to stderr. A message split across reads is buffered until its
+  newline arrives, and a response is written as soon as its line is complete — a client
+  never has to close stdin to get an answer. A trailing partial line at EOF is handled as
+  one final message; EOF then ends the server with exit **0**. A usage error (no `--source`
+  and no `HOME` to default from) exits **2**, mirroring the other subcommands.
+- **Protocol version:** the server targets MCP **2025-03-26**. `initialize` echoes the
+  client's requested version when it is `2025-03-26` or `2024-11-05` and answers
+  `2025-03-26` otherwise. The result carries `capabilities: {"tools": {}}` (tools only — no
+  resources, prompts or logging are offered) and `serverInfo: {"name": "iv", "version":
+  "0.1.0"}`.
+- **Methods:** `initialize`, `ping` (empty-object result), `tools/list`, `tools/call`.
+  Notifications (any message without an `id`, including `notifications/initialized`) never
+  receive a response. Request ids are echoed back: string ids exactly; numeric ids as the
+  same numeric value (the JSON encoder may normalize an exponent form such as `1e3` to
+  `1000.0`).
+- **Errors:** malformed JSON earns `-32700` (parse error, `id: null`) and the server keeps
+  serving — a bad line never stops the loop; a non-object payload, a missing/non-string
+  `method`, or a `jsonrpc` string other than `"2.0"` earns `-32600` (a missing `jsonrpc`
+  field is accepted, and a non-string `jsonrpc` value is not rejected — dispatch keys on
+  `method` and `params`); an unknown method earns
+  `-32601`; a `tools/call` with a missing/unknown tool name, a missing `arguments` object,
+  or a non-object `arguments` earns `-32602`. Failures *inside* a tool (argument validation,
+  gate refusals, write refusals) are tool results with `isError: true`, per MCP convention —
+  never JSON-RPC errors.
+- **Tool `iv_drip`:** arguments mirror `iv drip` — exactly one of `task` / `question`
+  (validated, trimmed and worded exactly like the CLI), a required `budget` that must be a
+  non-negative integer JSON number (a string, fraction or negative is a validation error),
+  optional `explain` and `snapshot` booleans, and an optional per-call `source` overriding
+  the launch `--source`. On success the result's `content` holds the pack markdown as its
+  first text item — byte-identical to the `context-pack.md` the same inputs would drip —
+  and `structuredContent` holds the pack JSON object (the same data as `context-pack.json`,
+  serialized compactly, with the `explain` object included when `explain` was requested).
+  `iv_drip` writes no files.
+- **Snapshot over MCP is returned, never written.** When `snapshot: true`, the snapshot
+  JSON (the same artifact `--snapshot` would write as `snapshot.json`, behind the same
+  snapshot gate) is returned as an **additional text content item** after the pack markdown.
+  Serve has no `--out`, and IV writes files only to targets the caller explicitly named —
+  so serve never writes a snapshot file. This is the stated contract, not an accident of
+  the transport.
+- **Tool `iv_pack`:** arguments mirror `iv pack` — exactly one of `task` / `question`, a
+  required `budget`, a required `out` naming the one recipe file to write, an optional
+  `force` boolean and an optional per-call `source`. It runs the same gated writer as
+  `iv pack`: an existing target is refused unless `force` is set, and the result on success
+  is a confirmation text with the pack stats (the same summary lines the CLI prints) —
+  **not** the pack content. `out` is the only file serve ever writes, and only because the
+  call named it exactly.
+- **Safety and atomicity:** both tools build through the same pipeline as the CLI and pass
+  the same all-or-nothing gate (`iv.pack.output_is_safe`, plus the snapshot gate when a
+  snapshot is requested) **before** anything is returned or written. A gate refusal is a
+  tool error (`isError: true`, a generic message) carrying **no pack content at all** — a
+  caller never receives a partial pack, exactly as a refused CLI run writes no files.
+- **Determinism:** responses contain no timestamps or randomness; the same request line in
+  the same session state yields the same response line, apart from the echoed request id.
+
+Per-harness wiring (launch command and config snippets for Claude Code, OpenCode and
+Codex): [`docs/recipes/mcp.md`](recipes/mcp.md).
 
 ## Ingest (read-only, bounded)
 

@@ -89,3 +89,7 @@ Checks: `blood test`, `blood check`, `blood lint`, `blood build`.
 
 - Project approved by the owner 2026-12-24; slice 1 (context drip) implemented in `docs/ROADMAP.md`.
 - v1 is local-only CLI + files; anything serving/network/public is a later owner decision.
+- S4 (owner-approved 2026-12-25, stdio only): `iv serve` runs a Model Context Protocol
+  server on stdio — a harness launches IV as a subprocess and calls the drip/pack tools
+  live. Still local-only: no listener, no network; HTTP serving remains not authorized.
+  See `docs/FORMAT.md` "MCP serving (S4)" and `docs/recipes/mcp.md`.

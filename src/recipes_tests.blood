@@ -108,6 +108,7 @@ test "cli parses pack arguments" {
             assert !p.force
         },
         iv.args.Command.Drip(_) => { assert false },
+        iv.args.Command.Serve(_) => { assert false },
     }
 }
 
@@ -124,6 +125,7 @@ test "cli parses pack question mode, --force and defaults" {
             assert p.force
         },
         iv.args.Command.Drip(_) => { assert false },
+        iv.args.Command.Serve(_) => { assert false },
     }
 }
 
