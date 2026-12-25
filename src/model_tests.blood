@@ -78,7 +78,7 @@ test "pack JSON round-trips" {
     let pack = iv.model.Pack {
         schema: 1
         generator: "iv 0.1.0"
-        toolchain: "blood 0.0.21"
+        toolchain: "blood 0.0.22"
         task: "T-20261224-177"
         task_title: "IV"
         task_found: true

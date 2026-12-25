@@ -79,9 +79,11 @@ are byte-identical to the pre-S2-E format (schema 1, no `explain` key). With it:
   `is_safe_output` / `is_safe_reference` rules as every other field before writing.
 
 Note: the pack's recorded `toolchain` field (see the JSON example below) is emitted by the
-generator as `"blood 0.0.21"` and is unchanged by the 0.0.22 pin bump in this slice, so that
-default pack output stays byte-identical; changing that recorded string would be a separate,
-deliberate format change.
+generator from the single constant `iv.model.pack_toolchain` in `src/model.blood`, which
+names the pinned Blood version (`"blood 0.0.22"`, matching the `toolchain` field in
+`package.blood`). When the pin moves, those two are changed together — nothing else in
+`src/` names the version. (S2-G; before it, the generator hardcoded `"blood 0.0.21"` and
+the recorded string lagged the 0.0.22 pin bump in S2-E.)
 
 ## Ingest (read-only, bounded)
 
@@ -207,7 +209,7 @@ with `budget_too_small: true` and all eligible facts omitted as `budget`. The pr
 {
   "schema": 1,
   "generator": "iv 0.1.0",
-  "toolchain": "blood 0.0.21",
+  "toolchain": "blood 0.0.22",
   "task": "T-20261224-177",
   "task_title": "T-20261224-177 — …",
   "task_found": true,
