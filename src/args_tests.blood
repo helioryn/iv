@@ -11,6 +11,7 @@ test "parses drip arguments" {
             assert d.source == "/studio"
         },
         iv.args.Command.Pack(_) => { assert false },
+        iv.args.Command.Serve(_) => { assert false },
     }
 }
 
@@ -24,6 +25,7 @@ test "parses question-mode drip arguments" {
             assert d.budget == "900"
         },
         iv.args.Command.Pack(_) => { assert false },
+        iv.args.Command.Serve(_) => { assert false },
     }
 }
 
@@ -39,6 +41,7 @@ test "defaults apply when optional flags are omitted" {
             assert d.source == ""
         },
         iv.args.Command.Pack(_) => { assert false },
+        iv.args.Command.Serve(_) => { assert false },
     }
 }
 
