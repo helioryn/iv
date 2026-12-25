@@ -9,8 +9,14 @@
 /// `--snapshot` (opt-in, S2-S) additionally writes `snapshot.json`, the frozen source
 /// evidence the pack was built from; without it no snapshot is built or written.
 ///
+/// `iv pack (--task <T-id> | --question <text>) --budget <tokens> --out FILE` (S3) runs the
+/// same pipeline and writes the pack markdown as a single session-start recipe file at the
+/// exact `--out` path (e.g. an `AGENTS.md` / `CLAUDE.md` a coding-agent harness reads at
+/// session start). An existing target is refused unless `--force` is passed.
+///
 /// Exit codes: 0 = pack written (even when empty, unknown task or budget too small);
-/// 1 = runtime / write failure; 2 = CLI usage error.
+/// 1 = runtime / write failure (including a safety-gate refusal and, for `pack`, an
+/// existing target without `--force`); 2 = CLI usage error.
 namespace iv
 
 pub struct Paths {
@@ -22,11 +28,21 @@ pub struct Paths {
     pub budget: u64
 }
 
+pub struct PackPaths {
+    pub home: str
+    pub source: str
+    pub out_file: str
+    pub task: str
+    pub question: str
+    pub budget: u64
+}
+
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process } {
     try {
         let cmd = cli.parse<iv.args.Command>(std.os.args())?
         match cmd {
             iv.args.Command.Drip(d) => run_drip(d)?,
+            iv.args.Command.Pack(p) => run_pack(p)?,
         }
     } catch {
         std.sys.IoError { kind, .. } => {
@@ -77,6 +93,45 @@ priv fn resolve_paths(d: iv.args.DripArgs) -> Option<Paths> needs { std.sys.Env,
     Option.Some(Paths { home, source, out_dir, task, question, budget })
 }
 
+/// Resolve `iv pack` arguments with the same mode/budget validation as `resolve_paths`;
+/// `--out` names the single recipe file (required — there is no default target, so `iv pack`
+/// never writes anywhere the invocation did not name exactly).
+priv fn resolve_pack_paths(p: iv.args.PackArgs) -> Option<PackPaths> needs { std.sys.Env, std.sys.Stdio } {
+    let task = p.task.trim().clone()
+    let question = p.question.trim().clone()
+    if !task.is_empty() && !question.is_empty() {
+        std.sys.Stdio.eprintln("iv: pass exactly one of --task or --question, not both")
+        return Option.None
+    }
+    if task.is_empty() && question.is_empty() {
+        std.sys.Stdio.eprintln("iv: --task is required (e.g. --task T-20261224-177) or pass --question \"...\"")
+        return Option.None
+    }
+    let budget = match iv.args.parse_budget(p.budget.trim()) {
+        .Some(v) => v,
+        .None => {
+            std.sys.Stdio.eprintln("iv: --budget is required and must be a non-negative integer")
+            return Option.None
+        },
+    }
+    if p.out.trim().is_empty() {
+        std.sys.Stdio.eprintln("iv: --out FILE is required for pack (the one recipe file to write, e.g. --out AGENTS.md)")
+        return Option.None
+    }
+    let home = std.sys.Env.var("HOME") ?? ""
+    if p.source.is_empty() && home.is_empty() {
+        std.sys.Stdio.eprintln("iv: HOME is not set; pass --source DIR")
+        return Option.None
+    }
+    let source = if p.source.is_empty() {
+        "${home}/Projects/studio"
+    } else {
+        iv.textutil.expand_home(p.source, home)
+    }
+    let out_file = iv.textutil.expand_home(p.out, home)
+    Option.Some(PackPaths { home, source, out_file, task, question, budget })
+}
+
 /// Encode the JSON (via `iv.pack.pack_json`, which adds the `explain` object only when the
 /// pack was built with `--explain`), run the privacy gate over the rendered streams + content
 /// fields + receipts, and only then write `context-pack.md` and `context-pack.json`. Returns 0
@@ -104,6 +159,50 @@ pub fn write_snapshot(snap: iv.snapshot.Snapshot, out_dir: str) -> u8 needs { st
     }
     std.sys.Fs.make_dir_all(out_dir)?
     std.sys.write_text(std.path.join(out_dir, "snapshot.json"), snap_text)?
+    0
+}
+
+/// The parent directory of a file path ("" when the path has no directory component).
+priv fn parent_dir(path: str) -> str {
+    let cut: u64 = 0
+    let has: bool = false
+    for k in 0..path.len() {
+        if path.byte(k) == '/' {
+            cut = k
+            has = true
+        }
+    }
+    if has && cut > 0 {
+        path[..cut].clone()
+    } else {
+        ""
+    }
+}
+
+/// Write a built pack's markdown as a single session-start recipe file (S3, `iv pack`). The
+/// content is exactly the `context-pack.md` the same inputs would drip — no framing is added,
+/// so a recipe file and a drip of the same task/question and budget are byte-identical. The
+/// pack passes the same privacy gate as `write_pack` (both serialized streams + content
+/// fields + receipts) before anything is written. An existing target is refused unless
+/// `force` is set, so regenerating a harness's session-start file is always an explicit act.
+/// Missing parent directories are created. Returns 0 written, 1 refused by the safety gate,
+/// 2 refused because the target already exists (nothing written in either refusal).
+pub fn write_pack_file(res: iv.pack.DripResult, out_file: str, force: bool) -> u8 needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad } {
+    let json_text = iv.pack.pack_json(res)?
+    if !iv.pack.output_is_safe(res, json_text) {
+        return 1
+    }
+    if !force {
+        let exists: bool = try { std.sys.Fs.exists(out_file)? } catch { std.sys.IoError { .. } => false }
+        if exists {
+            return 2
+        }
+    }
+    let parent = parent_dir(out_file)
+    if !parent.is_empty() {
+        std.sys.Fs.make_dir_all(parent)?
+    }
+    std.sys.write_text(out_file, res.markdown)?
     0
 }
 
@@ -195,6 +294,60 @@ pub fn run_drip(d: iv.args.DripArgs) -> u8 needs { std.sys.Env, std.sys.Stdio, s
         },
         .None => {},
     }
+    if pack.budget_too_small {
+        std.sys.Stdio.write_out("  note: budget too small — minimal pack emitted\n")?
+    }
+    0
+}
+
+/// `iv pack`: run the drip pipeline exactly as `run_drip` (same collect, ranking and pack
+/// build, without `--explain` / `--snapshot`) and write the pack markdown as one
+/// session-start recipe file at the `--out` path via the gated `write_pack_file`. IV writes
+/// only the file the invocation names; it never looks up harness config locations itself.
+pub fn run_pack(p: iv.args.PackArgs) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.json.Bad } {
+    let paths = match resolve_pack_paths(p) {
+        .Some(v) => v,
+        .None => return 2,
+    }
+    let c = iv.collect.collect_local(paths.source, paths.home)
+    iv.collect.collect_git(mut c, paths.source)
+    let display = c.display.clone()
+    let statuses = c.statuses.clone()
+    let source_name = iv.textutil.basename(paths.source)
+    let question_mode = !paths.question.is_empty()
+    let ranked = if question_mode {
+        iv.rank.rank_question(c, paths.question)
+    } else {
+        iv.rank.rank(c, paths.task)
+    }
+    let res = if question_mode {
+        iv.pack.build_question(paths.question, paths.budget, source_name, display, statuses, ranked, false)
+    } else {
+        iv.pack.build(paths.task, paths.budget, source_name, display, statuses, ranked, false)
+    }
+    let code = write_pack_file(res, paths.out_file, p.force)?
+    if code == 1 {
+        std.sys.Stdio.eprintln("iv: refusing to write recipe: output failed safety check")
+        return 1
+    }
+    if code == 2 {
+        std.sys.Stdio.eprintln("iv: refusing to write recipe: ${paths.out_file} already exists (pass --force to overwrite)")
+        return 1
+    }
+    let pack = res.pack.clone()
+    std.sys.Stdio.write_out("iv: wrote ${paths.out_file} (session-start recipe)\n")?
+    if question_mode {
+        std.sys.Stdio.write_out("  question: ${pack.task} (question mode)\n")?
+    } else {
+        let found = if pack.task_found {
+            "found"
+        } else {
+            "not found"
+        }
+        std.sys.Stdio.write_out("  task: ${pack.task} (${found})\n")?
+    }
+    std.sys.Stdio.write_out("  facts: ${pack.stats.included} included, ${pack.stats.omitted} omitted of ${pack.stats.candidates}\n")?
+    std.sys.Stdio.write_out("  budget: ${pack.budget} tokens; estimated ${pack.estimated_tokens} tokens (${pack.pack_bytes} bytes)\n")?
     if pack.budget_too_small {
         std.sys.Stdio.write_out("  note: budget too small — minimal pack emitted\n")?
     }

@@ -154,16 +154,19 @@ test "cli parses --explain as an opt-in flag in both modes" {
     let cmd = cli.parse<iv.args.Command>(args)?
     match cmd {
         iv.args.Command.Drip(d) => assert d.explain,
+        iv.args.Command.Pack(_) => assert false,
     }
     let args2: Vec<str> = ["drip", "--question", "why this fact", "--budget", "10", "--explain"]
     let cmd2 = cli.parse<iv.args.Command>(args2)?
     match cmd2 {
         iv.args.Command.Drip(d) => assert d.explain,
+        iv.args.Command.Pack(_) => assert false,
     }
     let args3: Vec<str> = ["drip", "--task", "T-1", "--budget", "10"]
     let cmd3 = cli.parse<iv.args.Command>(args3)?
     match cmd3 {
         iv.args.Command.Drip(d) => assert !d.explain,
+        iv.args.Command.Pack(_) => assert false,
     }
 }
 

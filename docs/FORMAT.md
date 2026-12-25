@@ -1,7 +1,8 @@
-# IV context pack — format & policy (slice 1 + S2-Q question mode + S2-E explain + S2-S snapshot)
+# IV context pack — format & policy (slice 1 + S2-Q question mode + S2-E explain + S2-S snapshot + S3 recipes)
 
 `iv drip --task <T-id> --budget <tokens> [--out DIR] [--source DIR] [--explain] [--snapshot]`
 `iv drip --question <text> --budget <tokens> [--out DIR] [--source DIR] [--explain] [--snapshot]`
+`iv pack (--task <T-id> | --question <text>) --budget <tokens> --out FILE [--source DIR] [--force]`
 
 The Blood toolchain is pinned in `package.blood` (`toolchain: "0.0.22"`); IV has zero Blood package
 dependencies (no `package.lock`).
@@ -26,6 +27,19 @@ Exit codes are deterministic: **0** = pack written (including empty packs for an
 question with no matching facts, an unavailable source or a budget too small); **1** = runtime/write
 failure; **2** = CLI usage error (missing/invalid `--budget`, or not exactly one of `--task` /
 `--question`). A concise summary is printed to stdout.
+
+`iv pack` takes the same selectors and writes one recipe file (see "Recipes (S3)"):
+
+| Flag | Default | Meaning |
+| --- | --- | --- |
+| `--task ID` / `--question TEXT` | — | Exactly one, as for `iv drip` |
+| `--budget N` | required | Non-negative token budget for the pack markdown |
+| `--out FILE` | required | The single recipe file to write (e.g. `AGENTS.md`, `CLAUDE.md`); there is no default target |
+| `--source DIR` | `$HOME/Projects/studio` | Source root (read-only, `~/` expanded) |
+| `--force` | off | Overwrite the target if it already exists (without it, an existing target is refused) |
+
+For `iv pack`, exit **1** also covers a safety-gate refusal and an existing target without
+`--force` (nothing is written in either case), and exit **2** also covers a missing `--out`.
 
 ## Question mode (S2-Q)
 
@@ -134,6 +148,41 @@ exactly like a pack gate failure.
   structurally) must pass `iv.snapshot.snapshot_is_safe` before writing. Snapshots copy
   source content — treat a snapshot directory with the same care as a pack, and never
   publish one.
+
+## Recipes (S3)
+
+`iv pack` turns a drip into a **session-start recipe**: a single file that a coding-agent
+harness reads when a session starts, carrying the pack with it. It runs the same collect,
+ranking and pack build as `iv drip` (task or question mode; `--explain` and `--snapshot`
+do not apply) and writes the resulting pack markdown to the one file `--out` names:
+
+- **Content:** exactly the `context-pack.md` the same task/question, budget and source
+  would drip — byte-identical, no framing added or removed. A recipe is the pack, placed
+  where a harness reads it; the pack schema and both pack file formats are unchanged, and
+  no `context-pack.*` or `snapshot.json` is written by `iv pack`.
+- **Targets are explicit:** `--out` is required and is the only file written (missing
+  parent directories are created). IV never looks up harness config locations, global
+  settings or home-directory files itself — the session-start file is written only
+  because the invocation named that exact path. Per-harness recipes (which file each
+  harness reads, with worked examples) live in `docs/recipes/`:
+  OpenCode → `AGENTS.md` (`docs/recipes/opencode.md`), Claude Code → `CLAUDE.md`
+  (`docs/recipes/claude-code.md`), Codex → `AGENTS.md` (`docs/recipes/codex.md`).
+  Worked examples generated from the fixture records are under `examples/recipes/`.
+- **Overwrite policy:** if the target already exists, `iv pack` refuses (exit 1, nothing
+  written) unless `--force` is passed. Regenerating a harness's session-start file is
+  therefore always an explicit act, never a side effect. The target must be a file path;
+  pointing `--out` at an existing directory fails as a write error (exit 1).
+- **Safety:** the recipe passes the same write gate as a pack (`iv.pack.output_is_safe`
+  over both serialized streams, every content field and every receipt) before anything
+  is written; a refusal writes nothing. Recipes carry scrubbed pack content — treat a
+  recipe file with the same care as a pack, and review it before committing it to a repo.
+- **Ingest note:** a recipe file written inside the source tree is a project doc like any
+  other, so a later run ingests the previous recipe's chunks as `doc` facts. That is the
+  ordinary ingest rule (it applies to any markdown in the tree, including a drip's own
+  output directory); to regenerate a recipe in place without the old one in the mix,
+  delete the old file first instead of relying on `--force`.
+- **Determinism:** no timestamps or host paths; the same inputs produce a byte-identical
+  recipe file on every run.
 
 ## Ingest (read-only, bounded)
 
@@ -397,4 +446,5 @@ No timestamps, randomness, locale/host absolute paths or unordered iteration: di
 sorted, candidates are sorted by the explicit tiebreak above, all caps are fixed, and two runs on
 the same inputs produce byte-identical `context-pack.md` and `context-pack.json`. The same holds
 for `snapshot.json` when `--snapshot` is passed (its file manifest and evidence are derived only
-from the source content and the pack).
+from the source content and the pack), and for an `iv pack` recipe file, which is byte-identical
+to the `context-pack.md` of the same run.
