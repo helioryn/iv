@@ -484,6 +484,7 @@ test "dropped task candidates surface in status and notes" {
         ref_ids: []
         target_path: ""
         found: true
+        question: false
     }
     let ranked = iv.rank.Ranked { ctx, facts: [], dropped_receipt: 1, dropped_empty: 1 }
     let statuses: Vec<iv.model.SourceStatus> = [iv.model.SourceStatus.new("tasks", "ok", "3 task files")]
@@ -500,4 +501,164 @@ test "dropped task candidates surface in status and notes" {
     assert has_note
     assert iv.sanitize.is_safe_output(res.markdown)
     assert iv.sanitize.is_safe_output(std.json.encode(res.pack))
+}
+
+test "question mode builds a pack with a Q id, sanitized question and matching facts" {
+    let texts = provide { std.sys.Host } { read_fixtures()? }
+    let log = provide { std.sys.Host } { std.sys.Fs.read_text("fixtures/gitlog.txt")? }
+    provide { std.sys.MemFs } {
+        let c = seed_collected(texts, log)?
+        let q = "How does the context drip rank receipt-backed facts?"
+        let ranked = iv.rank.rank_question(c, q)
+        let res = iv.pack.build_question(q, 2000, "studio", "studio", [], ranked)
+        let pack = res.pack.clone()
+        assert pack.task == iv.rank.question_id(q)
+        assert pack.task.starts_with("Q-")
+        assert !pack.task_found
+        assert pack.task_title == "how does the context drip rank receipt-backed facts?"
+        assert pack.budget == 2000
+        assert pack.estimated_tokens == iv.rank.estimate_tokens(res.markdown.len())
+        assert pack.pack_bytes == res.markdown.len()
+        assert pack.estimated_tokens <= 2000
+        assert !pack.budget_too_small
+        assert pack.stats.included > 0
+        assert pack.stats.included + pack.stats.omitted == pack.stats.candidates
+        assert pack.stats.candidates == pack.facts.len()
+        assert pack.omitted.len() == pack.stats.omitted
+        assert res.markdown.contains("# IV context pack — ${pack.task}")
+        assert res.markdown.contains("Question: how does the context drip rank receipt-backed facts?")
+        assert res.markdown.contains("Note: question mode:")
+        assert res.markdown.contains("## omitted")
+        for i in 0..pack.facts.len() {
+            let f = pack.facts[i].clone()
+            assert iv.model.Receipt.is_valid(f.receipt)
+            assert !f.reason.contains("target task file")
+            if f.included {
+                assert f.omitted_reason == ""
+                assert res.markdown.contains("### ${f.id} ·")
+                assert f.tokens > 0
+            } else {
+                assert !f.omitted_reason.is_empty()
+                let r = f.omitted_reason
+                assert r == "budget" || r == "lower_score" || r == "duplicate" || r == "excluded_unnecessary"
+            }
+        }
+        assert iv.sanitize.is_safe_output(res.markdown)
+        let encoded = std.json.encode(pack.clone())
+        assert iv.sanitize.is_safe_output(encoded)
+        let back: iv.model.Pack = std.json.decode(encoded)?
+        assert back == pack
+        // Deterministic: a second build is byte-identical.
+        let res2 = iv.pack.build_question(q, 2000, "studio", "studio", [], ranked)
+        assert res2.markdown == res.markdown
+        assert res2.pack == res.pack
+    }
+}
+
+test "question mode with no matching facts yields an empty pack with a clear note" {
+    let texts = provide { std.sys.Host } { read_fixtures()? }
+    let log = provide { std.sys.Host } { std.sys.Fs.read_text("fixtures/gitlog.txt")? }
+    provide { std.sys.MemFs } {
+        let c = seed_collected(texts, log)?
+        let q = "zebra xylophone quixotic jamboree waltz"
+        let ranked = iv.rank.rank_question(c, q)
+        let res = iv.pack.build_question(q, 2000, "studio", "studio", [], ranked)
+        let pack = res.pack.clone()
+        assert pack.stats.candidates > 0
+        assert pack.stats.included == 0
+        assert pack.stats.omitted == pack.stats.candidates
+        assert !pack.budget_too_small
+        assert pack.estimated_tokens <= 2000
+        assert res.markdown.contains("Note: no facts matched the question")
+        for i in 0..pack.facts.len() {
+            assert !pack.facts[i].included
+            assert pack.facts[i].omitted_reason == "excluded_unnecessary" || pack.facts[i].omitted_reason == "duplicate"
+        }
+        assert iv.sanitize.is_safe_output(res.markdown)
+        assert iv.sanitize.is_safe_output(std.json.encode(pack))
+    }
+}
+
+test "hostile question text is sanitized before it is stored or rendered" {
+    let texts = provide { std.sys.Host } { read_fixtures()? }
+    let log = provide { std.sys.Host } { std.sys.Fs.read_text("fixtures/gitlog.txt")? }
+    provide { std.sys.MemFs } {
+        let c = seed_collected(texts, log)?
+        let q = "What about the context drip? PASSWORD=hunter2 /home/btaylor/secret ghp_abcdefghijklmnopqrstuvwxyz0123456789"
+        let ranked = iv.rank.rank_question(c, q)
+        let res = iv.pack.build_question(q, 2000, "studio", "studio", [], ranked)
+        let pack = res.pack.clone()
+        let encoded = std.json.encode(pack.clone())
+        assert !pack.task_title.contains("hunter2")
+        assert !res.markdown.contains("hunter2")
+        assert !encoded.contains("hunter2")
+        assert !res.markdown.contains("/home/btaylor")
+        assert !encoded.contains("/home/btaylor")
+        assert !res.markdown.contains("ghp_")
+        assert !encoded.contains("ghp_")
+        assert pack.task_title.contains("[redacted]")
+        assert iv.pack.output_is_safe(res, encoded)
+        assert iv.sanitize.is_safe_output(res.markdown)
+        assert iv.sanitize.is_safe_output(encoded)
+    }
+}
+
+/// Seeded property: question packs keep the pack invariants across generated questions/budgets.
+test "property: question packs keep all pack invariants" (seed: u64) {
+    let texts = provide { std.sys.Host } { read_fixtures()? }
+    let log = provide { std.sys.Host } { std.sys.Fs.read_text("fixtures/gitlog.txt")? }
+    provide { std.sys.MemFs } {
+        let c = seed_collected(texts, log)?
+        let words: Vec<str> = ["context", "drip", "receipt", "budget", "release", "fixture", "zebra", "ledger"]
+        let w1 = words[(seed % 8)]
+        let w2 = words[((seed / 8) % 8)]
+        let w3 = words[((seed / 64) % 8)]
+        let q = "what ${w1} ${w2} ${w3}?"
+        let ranked = iv.rank.rank_question(c, q)
+        let budget = 5 + (seed * 149) % 1500
+        let res = iv.pack.build_question(q, budget, "studio", "studio", [], ranked)
+        let pack = res.pack.clone()
+        assert pack.task == iv.rank.question_id(q)
+        assert !pack.task_found
+        let md_tokens = iv.rank.estimate_tokens(res.markdown.len())
+        assert pack.estimated_tokens == md_tokens
+        assert pack.pack_bytes == res.markdown.len()
+        let included: u64 = 0
+        let omitted: u64 = 0
+        for i in 0..pack.facts.len() {
+            let f = pack.facts[i].clone()
+            assert iv.model.Receipt.is_valid(f.receipt)
+            assert iv.sanitize.is_safe_output(f.text)
+            if f.included {
+                assert f.omitted_reason == ""
+                included += 1
+                assert res.markdown.contains("### ${f.id} ·")
+                assert f.tokens > 0
+            } else {
+                assert !f.omitted_reason.is_empty()
+                omitted += 1
+            }
+        }
+        assert included == pack.stats.included
+        assert omitted == pack.stats.omitted
+        assert included + omitted == pack.facts.len()
+        assert included + omitted == pack.stats.candidates
+        assert pack.omitted.len() == omitted
+        for i in 0..pack.omitted.len() {
+            let r = pack.omitted[i].omitted_reason
+            assert r == "budget" || r == "lower_score" || r == "duplicate" || r == "excluded_unnecessary"
+        }
+        let mt = marker_tokens(pack.task, budget)
+        if budget >= mt {
+            assert md_tokens <= budget
+        }
+        if md_tokens > budget {
+            assert pack.budget_too_small
+            assert included == 0
+            assert res.markdown.contains("budget too small")
+        }
+        assert iv.sanitize.is_safe_output(res.markdown)
+        let encoded = std.json.encode(pack)
+        assert iv.sanitize.is_safe_output(encoded)
+    }
 }

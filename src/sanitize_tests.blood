@@ -87,12 +87,74 @@ test "relative receipt paths" {
     assert !iv.sanitize.is_safe_relative("https://x/y")
 }
 
+test "scrubs windows home paths and the gate rejects them unscrubbed" {
+    assert iv.sanitize.scrub("where is C:\\Users\\btaylor\\secrets\\api-key.txt used in the drip") == "where is ~/secrets\\api-key.txt used in the drip"
+    assert iv.sanitize.scrub("D:\\Users\\alice\\docs\\x.md") == "~/docs\\x.md"
+    assert iv.sanitize.scrub("C:/Users/bob/work/y") == "~/work/y"
+    assert iv.sanitize.scrub("c:\\users\\carol\\z") == "~/z"
+    assert iv.sanitize.scrub("C:\\Users\\dave") == "~/dave"
+    // The JSON-escaped (doubled backslash) form is scrubbed and gated the same way.
+    assert iv.sanitize.scrub("C:\\\\Users\\\\btaylor\\\\x") == "~/x"
+    assert !iv.sanitize.is_safe_output("C:\\Users\\btaylor\\secrets\\api-key.txt")
+    assert !iv.sanitize.is_safe_output("D:/Users/alice/x")
+    assert !iv.sanitize.is_safe_output("C:\\\\Users\\\\btaylor\\\\x")
+    assert iv.sanitize.is_safe_output(iv.sanitize.scrub("C:\\Users\\btaylor\\secrets\\api-key.txt"))
+    // Not drive paths: preserved.
+    assert iv.sanitize.scrub("ratios 1:2 and C:Users\\x stay") == "ratios 1:2 and C:Users\\x stay"
+    assert iv.sanitize.is_safe_output("ratios 1:2 and C:Users\\x stay")
+}
+
+test "scrubs UNC windows home paths and the gate rejects them unscrubbed" {
+    // The reviewer's repro: \\<server>\Users\<user>\... loses server and user, keeps the rest.
+    assert iv.sanitize.scrub("where is \\\\server\\Users\\btaylor\\share in the drip") == "where is ~/share in the drip"
+    assert iv.sanitize.scrub("//nas/Users/alice/docs/x") == "~/docs/x"
+    assert iv.sanitize.scrub("\\\\nas/Users\\bob\\y") == "~/y"
+    assert iv.sanitize.scrub("\\\\server\\Users\\dave") == "~/dave"
+    assert iv.sanitize.scrub("\\\\srv\\users\\Erin\\f.md") == "~/f.md"
+    // Fact text goes through the same scrubber, so the same shape is covered there.
+    assert iv.sanitize.scrub("note \\\\srv\\Users\\eve\\f.md end") == "note ~/f.md end"
+    // The JSON-escaped (doubled backslash) form is scrubbed and gated the same way.
+    assert iv.sanitize.scrub("\\\\\\\\server\\\\Users\\\\btaylor\\\\share") == "~/share"
+    assert !iv.sanitize.is_safe_output("\\\\server\\Users\\btaylor\\share")
+    assert !iv.sanitize.is_safe_output("//nas/Users/alice/docs/x")
+    assert !iv.sanitize.is_safe_output("\\\\\\\\server\\\\Users\\\\btaylor\\\\share")
+    assert iv.sanitize.is_safe_output(iv.sanitize.scrub("\\\\server\\Users\\btaylor\\share"))
+    // No personal component, no scrubbing: ordinary UNC shares and URLs are preserved.
+    assert iv.sanitize.scrub("\\\\server\\public\\docs") == "\\\\server\\public\\docs"
+    assert iv.sanitize.is_safe_output("\\\\server\\public\\docs")
+    assert iv.sanitize.scrub("see https://example.com/guide now") == "see https://example.com/guide now"
+    assert iv.sanitize.scrub("//cdn.example.com/lib.js") == "//cdn.example.com/lib.js"
+    assert iv.sanitize.is_safe_output("https://example.com/guide")
+}
+
+test "scrubs bare JWTs and the gate rejects them unscrubbed" {
+    let jwt = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkpvaG4gRG9lIiwiaWF0IjoxNTE2MjM5MDIyfQ.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
+    assert iv.sanitize.scrub("auth ${jwt} here") == "auth [redacted] here"
+    assert !iv.sanitize.is_safe_output(jwt)
+    assert !iv.sanitize.is_safe_output("auth ${jwt} here")
+    assert iv.sanitize.is_safe_output(iv.sanitize.scrub("auth ${jwt} here"))
+    // Not JWTs: a lone header segment or two segments are ordinary text.
+    assert iv.sanitize.scrub("eyJ is not a token") == "eyJ is not a token"
+    assert iv.sanitize.scrub("eyJhbGciOiJIUzI1NiJ9") == "eyJhbGciOiJIUzI1NiJ9"
+    assert iv.sanitize.scrub("eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0") == "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0"
+    assert iv.sanitize.is_safe_output("eyJhbGciOiJIUzI1NiJ9")
+}
+
+test "strips control bytes, keeps whitespace and printable unicode" {
+    assert iv.sanitize.scrub("drip \u{1b}[31mALERT\u{1b}[0m done") == "drip [31mALERT[0m done"
+    assert iv.sanitize.scrub("a\u{07}b\u{00}c\u{7f}d") == "abcd"
+    assert iv.sanitize.scrub("a\u{b}b\u{c}c") == "abc"
+    assert iv.sanitize.scrub("keep\ttabs\nand\r\nnewlines") == "keep\ttabs\nand\r\nnewlines"
+    assert iv.sanitize.scrub("café — naïve ☃") == "café — naïve ☃"
+}
+
 /// Seeded property: scrubbing is idempotent and always yields safe output for hostile text.
 test "property: scrub is idempotent and safe" (seed: u64) {
     let alphabet: Vec<str> = [
         "/home/u/", "/Users/v/", "ses_", "ghp_", "ghu_", "token=", "Bearer ", "AKIA", "sk-ant-",
         "re_", "PASSWORD=", "\"api_key\": \"", "llo@example.com", "+19074447150", "907-444-7150",
         "abc", "/", " ", "\n", "[redacted]", "work/", ".md:4", "tokens: 10",
+        "C:\\Users\\u\\", "eyJ", "\u{1b}", "\\\\server\\Users\\u\\", "//h/Users/u/",
     ]
     let state = seed + 7
     let buf = ""

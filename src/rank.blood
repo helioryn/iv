@@ -13,6 +13,7 @@ pub struct TaskContext {
     pub ref_ids: Vec<str>
     pub target_path: str
     pub found: bool
+    pub question: bool
 }
 
 pub struct Ranked {
@@ -54,6 +55,7 @@ pub fn context(c: iv.collect.Collected, task_id: str) -> TaskContext {
                 ref_ids: refs
                 target_path: doc.path.clone()
                 found: true
+                question: false
             }
         }
         .None => TaskContext {
@@ -63,7 +65,57 @@ pub fn context(c: iv.collect.Collected, task_id: str) -> TaskContext {
             ref_ids: []
             target_path: ""
             found: false
+            question: false
         },
+    }
+}
+
+/// Normalize a question for identity and display: scrubbed (same redaction as fact text),
+/// whitespace-collapsed and ASCII-lowercased. The stored question is always this sanitized form.
+pub fn normalize_question(question: str) -> str {
+    let s = iv.sanitize.scrub(question)
+    let s = iv.textutil.collapse_ws(s)
+    iv.textutil.ascii_lower(s.trim())
+}
+
+priv fn hex16(n: u64) -> str {
+    let digits = "0123456789abcdef"
+    let out = ""
+    for i in 0..16 {
+        let shift = 60 - 4 * i
+        let d = (n >> shift) & 15
+        out.push(digits[d..d + 1])
+    }
+    out
+}
+
+/// Stable synthetic pack id for a question: `Q-` + 16 lowercase hex digits of the FNV-1a 64-bit
+/// digest (a plain non-crypto checksum from `std.hash`) of the normalized question. Same question
+/// text (modulo case/whitespace and scrubbing) always yields the same id.
+pub fn question_id(question: str) -> str {
+    let norm = normalize_question(question)
+    let h = std.hash.Fnv64.new()
+    let bytes: Vec<u8> = []
+    for i in 0..norm.len() {
+        bytes.push(norm.byte(i))
+    }
+    std.hash.Fnv64.update(mut h, bytes[..])
+    "Q-${hex16(std.hash.Fnv64.finish(h))}"
+}
+
+/// Query context for question mode: the sanitized question is the title, its keywords drive
+/// ranking, and there is no target task file (`found` stays false, no ref ids), so the
+/// task-file-only signals (+80 target file, mentions, cross-refs) never fire.
+pub fn question_context(question: str) -> TaskContext {
+    let shown = normalize_question(question)
+    TaskContext {
+        id: question_id(question)
+        title: shown.clone()
+        keywords: iv.textutil.keywords(shown, 14)
+        ref_ids: []
+        target_path: ""
+        found: false
+        question: true
     }
 }
 
@@ -185,8 +237,10 @@ priv fn score_one(ctx: TaskContext, cand: iv.model.Candidate, commit_pos: u64) -
         has_reason = true
     }
 
-    // Explicit recency tiebreak for commits (position 0 = newest from git log).
-    if cand.kind == "commit" {
+    // Explicit recency tiebreak for commits (position 0 = newest from git log). In question
+    // mode recency only breaks ties among keyword-matching commits: a commit with no keyword
+    // overlap scores 0, so a question matching nothing yields an empty pack.
+    if cand.kind == "commit" && (!ctx.question || score > 0) {
         if commit_pos < 10 {
             score += 8
             if has_reason {
@@ -246,7 +300,15 @@ priv fn cmp_facts(a: iv.model.Fact, b: iv.model.Fact) -> Ordering {
 
 /// Score, sort, number and classify every candidate. Pure and deterministic.
 pub fn rank(c: iv.collect.Collected, task_id: str) -> Ranked {
-    let ctx = context(c, task_id)
+    rank_with(c, context(c, task_id))
+}
+
+/// Question-mode ranking: same pipeline as `rank`, driven by the question's query context.
+pub fn rank_question(c: iv.collect.Collected, question: str) -> Ranked {
+    rank_with(c, question_context(question))
+}
+
+priv fn rank_with(c: iv.collect.Collected, ctx: TaskContext) -> Ranked {
     let asm = assemble(c, ctx)
     let cands = asm.candidates
     let scored: Vec<iv.model.Fact> = []
@@ -298,7 +360,7 @@ pub fn rank(c: iv.collect.Collected, task_id: str) -> Ranked {
             omitted_reason: omitted
         })
     }
-    Ranked { ctx, facts: out, dropped_receipt: asm.dropped_receipt, dropped_empty: asm.dropped_empty }
+    Ranked { ctx: ctx.clone(), facts: out, dropped_receipt: asm.dropped_receipt, dropped_empty: asm.dropped_empty }
 }
 
 /// Tokens for one markdown fact block (shared by the pack renderer and the per-fact `tokens`).

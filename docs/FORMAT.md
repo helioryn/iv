@@ -1,6 +1,7 @@
-# IV context pack — format & policy (slice 1)
+# IV context pack — format & policy (slice 1 + S2-Q question mode)
 
 `iv drip --task <T-id> --budget <tokens> [--out DIR] [--source DIR]`
+`iv drip --question <text> --budget <tokens> [--out DIR] [--source DIR]`
 
 The Blood toolchain is pinned in `package.blood` (`toolchain: "0.0.21"`); IV has zero Blood package
 dependencies (no `package.lock`).
@@ -13,14 +14,43 @@ and emits `context-pack.md` (the budgeted, human/agent-readable pack) plus `cont
 
 | Flag | Default | Meaning |
 | --- | --- | --- |
-| `--task ID` | required | Task id to drip, e.g. `T-20261224-177` |
+| `--task ID` | — | Task id to drip, e.g. `T-20261224-177` (task mode; exactly one of `--task` / `--question` is required) |
+| `--question TEXT` | — | Question to drip an answer pack for (question mode; exactly one of `--task` / `--question` is required) |
 | `--budget N` | required | Non-negative token budget for `context-pack.md` |
 | `--out DIR` | `context-pack` | Output directory for the two pack files |
 | `--source DIR` | `$HOME/Projects/studio` | Source root (read-only, `~/` expanded) |
 
-Exit codes are deterministic: **0** = pack written (including empty packs for an unknown task, an
-unavailable source or a budget too small); **1** = runtime/write failure; **2** = CLI usage error
-(missing/invalid `--task` or `--budget`). A concise summary is printed to stdout.
+Exit codes are deterministic: **0** = pack written (including empty packs for an unknown task, a
+question with no matching facts, an unavailable source or a budget too small); **1** = runtime/write
+failure; **2** = CLI usage error (missing/invalid `--budget`, or not exactly one of `--task` /
+`--question`). A concise summary is printed to stdout.
+
+## Question mode (S2-Q)
+
+`iv drip --question "..."` emits the same pack pair as task mode, ranked against the question
+instead of a task file:
+
+- **Pack identity:** the JSON `task` field carries a stable synthetic id, `Q-` + 16 lowercase hex
+  digits of the FNV-1a 64-bit digest (`std.hash` — a plain non-crypto checksum) of the normalized
+  question. Normalization is: scrub (the redaction rules below), collapse whitespace, trim,
+  ASCII-lowercase. The same question text (modulo case/whitespace and scrubbing) always yields
+  the same id. `task_title` holds the sanitized question text (excerpted to 200 chars) and
+  `task_found` is `false` — no task file is targeted.
+- **Sanitization:** the question is user text and passes through the same scrubber and
+  `output_is_safe` write gate as fact text before it is stored or rendered; a question containing
+  a credential-like string or a home path is stored/rendered only in its redacted form.
+- **Ranking differences:** keywords are extracted from the question with the same extractor used
+  for task titles/headings (stopwords dropped, ≤ 4 matched keywords at +10 each). The task-file
+  signals do not apply: no +80 target-file bonus, no task-id mention bonuses, no cross-references.
+  Commit recency (+8/+4/+1) applies only to commits that already matched a keyword, so recency
+  alone never includes a fact. Tiebreak order, duplicate marking and zero-score exclusion
+  (`excluded_unnecessary`) are unchanged; `unknown_task` never occurs in question mode.
+- **Empty packs:** a question matching no facts yields a pack with zero included facts and the
+  note `no facts matched the question` (exit 0). Every question pack carries the note
+  `question mode: facts ranked by keyword overlap with the question; no task file targeted`.
+- **Markdown header:** `# IV context pack — Q-…` followed by a `Question: <sanitized question>`
+  line instead of the `Task:` line; the rest of the layout (budget line, sources line, grouped
+  facts, omitted summary) is identical.
 
 ## Ingest (read-only, bounded)
 
@@ -182,7 +212,9 @@ with `budget_too_small: true` and all eligible facts omitted as `budget`. The pr
 
 `facts[]` lists every candidate in ranked order (included or not); `omitted[]` repeats the omitted
 ones compactly. `stats.omitted` equals the sum of all `omit_*` counters and
-`stats.included + stats.omitted == stats.candidates == facts.length`.
+`stats.included + stats.omitted == stats.candidates == facts.length`. In question mode the same
+schema is emitted with `task` set to the `Q-…` id, `task_title` set to the sanitized question and
+`task_found: false` (see "Question mode (S2-Q)" above).
 
 ## `context-pack.md`
 
@@ -208,10 +240,23 @@ Omitted: <N> (budget <a>, lower_score <b>, duplicate <c>, excluded_unnecessary <
 
 All emitted text (fact excerpts, reasons, notes, status details, JSON) is scrubbed:
 
-- `/home/<user>/…` and `/Users/<user>/…` become `~/…`;
+- `/home/<user>/…` and `/Users/<user>/…` become `~/…`; Windows home paths
+  (`<drive>:\Users\<user>\…` — either separator style, any drive letter, `Users` in any case,
+  including the JSON-escaped doubled-backslash form) become `~/…` the same way; UNC home
+  paths (`\\<server>\Users\<user>\…` or the `//<server>/Users/<user>/…` form, either
+  separator style after the prefix, `Users` in any case, including the JSON-escaped
+  doubled-backslash form) become `~/…` too — the server component is dropped together with
+  the user name. UNC shares without a `Users\<user>` component (e.g.
+  `\\<server>\public\docs`) carry no personal component and are preserved, as are URLs;
+- C0 control bytes other than tab/newline/carriage return (and DEL) are stripped, so terminal
+  escape sequences and other invisible payloads never reach emitted markdown or JSON;
+  printable and non-ASCII bytes are preserved;
 - session ids (`ses_` on a word boundary with an id-like `[A-Za-z0-9_]` tail of at least 6 chars,
   e.g. `ses_d5adb6ccbffdMTYlPA8YiTmTH1`) become `[redacted-session]`; benign names such as
   `responses_notes.md` are preserved;
+- bare JWTs (three base64url segments joined by `.`, the first starting with `eyJ`, each
+  segment at least 4 chars) become `[redacted]`; ordinary dotted strings (versions, file
+  names, a lone header segment) are preserved;
 - email addresses (`local@domain.tld`, letter-only TLD) become `[redacted-email]`;
 - phone-like numbers (`+<10-15 digits>` with optional separators, `(ddd) ddd-dddd`,
   `ddd-ddd-dddd`) become `[redacted-phone]` (dates, task ids and versions are preserved);
@@ -250,7 +295,9 @@ All emitted text (fact excerpts, reasons, notes, status details, JSON) is scrubb
   are still redacted and rejected by the gate. Examples:
   `PASSWORD=hunter2`, `TOKEN=uppertok`, `AWS_SECRET_ACCESS_KEY=awsval`, `"api_key": "…"`.
 
-`is_safe_output` rejects output containing any of these forms (absolute home paths, session-id
+`is_safe_output` rejects output containing any of these forms (absolute home paths — POSIX
+or Windows, drive-letter or UNC, including the JSON-escaped doubled-backslash form —
+session-id shapes, JWT
 shapes, email addresses, phone-like numbers, token prefixes or sensitive assignments). The write
 gate (`iv.pack.output_is_safe`, used by `iv` before writing) checks both serialized streams
 (`context-pack.md` and the JSON text) **and** every content field (fact text/reason/kind/id, notes,

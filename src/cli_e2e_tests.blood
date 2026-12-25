@@ -53,6 +53,148 @@ priv fn dotted_leak_passes_gate(res: iv.pack.DripResult, leak: str, out_dir: str
     safe || code == 0
 }
 
+/// Same pipeline + render + gate + write as `main.run_drip` in question mode (MemFs-safe).
+priv fn run_drip_question_offline(source: str, home: str, question: str, budget: u64, out_dir: str) -> u8 needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad } {
+    let c = iv.collect.collect_local(source, home)
+    let display = c.display.clone()
+    let statuses = c.statuses.clone()
+    let source_name = iv.textutil.basename(source)
+    let ranked = iv.rank.rank_question(c, question)
+    let res = iv.pack.build_question(question, budget, source_name, display, statuses, ranked)
+    iv.write_pack(res, out_dir)?
+}
+
+test "e2e: question mode writes a pack carrying the Q id and sanitized question" {
+    let files: Vec<str> = [
+        "work/tasks/T-20260115-001.md",
+        "work/tasks/T-20260115-002.md",
+        "work/tasks/T-20260114-099.md",
+        "work/knowledge/alpha-notes.md",
+        "docs/guide.md",
+    ]
+    let texts = provide { std.sys.Host } {
+        let v: Vec<str> = []
+        for i in 0..files.len() {
+            v.push(fixture("fixtures/studio/${files[i]}")?)
+        }
+        v
+    }
+    provide { std.sys.MemFs } {
+        seed("/e2e-q", files, texts)?
+        let q = "How does the context drip rank receipt-backed facts?"
+        let code = run_drip_question_offline("/e2e-q", "/home/test", q, 4000, "/out-q")?
+        assert code == 0
+        assert exists("/out-q/context-pack.md")
+        assert exists("/out-q/context-pack.json")
+        let md = std.sys.Fs.read_text("/out-q/context-pack.md")?
+        let js = std.sys.Fs.read_text("/out-q/context-pack.json")?
+        let qid = iv.rank.question_id(q)
+        assert md.contains("# IV context pack — ${qid}")
+        assert md.contains("Question: how does the context drip rank receipt-backed facts?")
+        assert js.contains("\"task\": \"${qid}\"")
+        assert js.contains("\"task_found\": false")
+        assert js.contains("how does the context drip rank receipt-backed facts?")
+        assert iv.sanitize.is_safe_output(md)
+        assert iv.sanitize.is_safe_output(js)
+    }
+}
+
+test "e2e: hostile question is sanitized in the written pack and never leaks" {
+    let files: Vec<str> = [
+        "work/tasks/T-20260115-001.md",
+        "work/knowledge/alpha-notes.md",
+    ]
+    let texts = provide { std.sys.Host } {
+        let v: Vec<str> = []
+        for i in 0..files.len() {
+            v.push(fixture("fixtures/studio/${files[i]}")?)
+        }
+        v
+    }
+    provide { std.sys.MemFs } {
+        seed("/e2e-qh", files, texts)?
+        let q = "context drip PASSWORD=hunter2 /Users/btaylor/secret"
+        let code = run_drip_question_offline("/e2e-qh", "/home/test", q, 4000, "/out-qh")?
+        assert code == 0
+        let md = std.sys.Fs.read_text("/out-qh/context-pack.md")?
+        let js = std.sys.Fs.read_text("/out-qh/context-pack.json")?
+        assert !md.contains("hunter2")
+        assert !js.contains("hunter2")
+        assert !md.contains("/Users/btaylor")
+        assert !js.contains("/Users/btaylor")
+        assert md.contains("[redacted]")
+        assert iv.sanitize.is_safe_output(md)
+        assert iv.sanitize.is_safe_output(js)
+    }
+}
+
+test "e2e: windows path, escape bytes and JWT in a question never leak into written files" {
+    let files: Vec<str> = [
+        "work/tasks/T-20260115-001.md",
+        "work/knowledge/alpha-notes.md",
+    ]
+    let texts = provide { std.sys.Host } {
+        let v: Vec<str> = []
+        for i in 0..files.len() {
+            v.push(fixture("fixtures/studio/${files[i]}")?)
+        }
+        v
+    }
+    provide { std.sys.MemFs } {
+        seed("/e2e-qw", files, texts)?
+        // D1: a Windows home path in the question is scrubbed to ~/... in both written files.
+        let q1 = "where is C:\\Users\\btaylor\\secrets\\api-key.txt used in the drip"
+        let code1 = run_drip_question_offline("/e2e-qw", "/home/test", q1, 4000, "/out-qw1")?
+        assert code1 == 0
+        let md1 = std.sys.Fs.read_text("/out-qw1/context-pack.md")?
+        let js1 = std.sys.Fs.read_text("/out-qw1/context-pack.json")?
+        assert !md1.contains("btaylor")
+        assert !js1.contains("btaylor")
+        assert !md1.contains("C:\\Users")
+        assert !js1.contains("Users\\\\btaylor")
+        assert md1.contains("~/secrets\\api-key.txt")
+        assert iv.sanitize.is_safe_output(md1)
+        assert iv.sanitize.is_safe_output(js1)
+        // D2: ANSI escape bytes in the question never reach the written markdown or JSON.
+        let q2 = "context drip \u{1b}[31mALERT\u{1b}[0m ranking"
+        let code2 = run_drip_question_offline("/e2e-qw", "/home/test", q2, 4000, "/out-qw2")?
+        assert code2 == 0
+        let md2 = std.sys.Fs.read_text("/out-qw2/context-pack.md")?
+        let js2 = std.sys.Fs.read_text("/out-qw2/context-pack.json")?
+        assert !md2.contains("\u{1b}")
+        assert !js2.contains("\u{1b}")
+        assert !js2.contains("\\u001b")
+        assert md2.contains("[31malert[0m")
+        // D3: a bare JWT in the question is redacted in both written files.
+        let jwt = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkpvaG4gRG9lIiwiaWF0IjoxNTE2MjM5MDIyfQ.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
+        let q3 = "context drip ranking ${jwt}"
+        let code3 = run_drip_question_offline("/e2e-qw", "/home/test", q3, 4000, "/out-qw3")?
+        assert code3 == 0
+        let md3 = std.sys.Fs.read_text("/out-qw3/context-pack.md")?
+        let js3 = std.sys.Fs.read_text("/out-qw3/context-pack.json")?
+        assert !iv.textutil.ascii_lower(md3).contains("eyjhbgci")
+        assert !iv.textutil.ascii_lower(js3).contains("eyjhbgci")
+        assert !md3.contains("SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV")
+        assert !js3.contains("SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV")
+        assert md3.contains("[redacted]")
+        assert iv.sanitize.is_safe_output(md3)
+        assert iv.sanitize.is_safe_output(js3)
+        // N1: a UNC home path in the question is scrubbed to ~/... in both written files.
+        let q4 = "where is \\\\server\\Users\\btaylor\\share in the drip"
+        let code4 = run_drip_question_offline("/e2e-qw", "/home/test", q4, 4000, "/out-qw4")?
+        assert code4 == 0
+        let md4 = std.sys.Fs.read_text("/out-qw4/context-pack.md")?
+        let js4 = std.sys.Fs.read_text("/out-qw4/context-pack.json")?
+        assert !md4.contains("btaylor")
+        assert !js4.contains("btaylor")
+        assert !md4.contains("server")
+        assert !js4.contains("server")
+        assert md4.contains("~/share")
+        assert iv.sanitize.is_safe_output(md4)
+        assert iv.sanitize.is_safe_output(js4)
+    }
+}
+
 test "e2e: token-named receipt paths pass the gate and write a pack" {
     let files: Vec<str> = [
         "work/tasks/T-20260901-001.md",
@@ -189,5 +331,15 @@ test "e2e: a genuine leaked secret in fact text or markdown still fails the gate
             assert !dotted_leak_passes_gate(res, leaks[i], "/out-bad-dotted")?
         }
         assert !exists("/out-bad-dotted/context-pack.md")
+        // A Windows home path or a bare JWT leaked into fact text (scrubber bypassed) also
+        // fails the gate and writes nothing.
+        let shape_leaks: Vec<str> = [
+            "see C:\\Users\\btaylor\\secrets\\api-key.txt for details",
+            "token eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkpvaG4gRG9lIiwiaWF0IjoxNTE2MjM5MDIyfQ.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c end",
+        ]
+        for i in 0..shape_leaks.len() {
+            assert !dotted_leak_passes_gate(res, shape_leaks[i], "/out-bad-shapes")?
+        }
+        assert !exists("/out-bad-shapes/context-pack.md")
     }
 }

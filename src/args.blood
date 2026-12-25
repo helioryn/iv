@@ -1,10 +1,13 @@
-/// CLI argument definitions: `iv drip --task <T-id> --budget <tokens> [--out DIR] [--source DIR]`.
+/// CLI argument definitions: `iv drip (--task <T-id> | --question <text>) --budget <tokens>
+/// [--out DIR] [--source DIR]`. Exactly one of `--task` / `--question` selects the drip mode.
 namespace iv.args
 
 @derive(cli.Command)
 pub struct DripArgs {
     @cli.Command(long: "task", help: "Task id to drip (e.g. T-20261224-177)", default: "")
     task: str,
+    @cli.Command(long: "question", help: "Question to drip an answer pack for (question mode)", default: "")
+    question: str,
     @cli.Command(long: "budget", help: "Token budget for context-pack.md (non-negative integer)", default: "")
     budget: str,
     @cli.Command(long: "out", help: "Output directory (default: context-pack)", default: "context-pack")
@@ -16,7 +19,7 @@ pub struct DripArgs {
 @derive(cli.Command)
 @cli.Command(name: "iv", about: "IV — the context drip: receipt-backed context packs within a token budget", version: "0.1.0")
 pub enum Command {
-    @cli.Command(help: "Emit context-pack.md and context-pack.json for one task within a token budget")
+    @cli.Command(help: "Emit context-pack.md and context-pack.json for one task or question within a token budget")
     Drip(DripArgs),
 }
 

@@ -202,3 +202,57 @@ test "token estimate heuristic is ceil(bytes/4)" {
     assert iv.rank.estimate_tokens(5) == 2
     assert iv.rank.estimate_tokens(16) == 4
 }
+
+test "question id is stable, normalized and Q-prefixed" {
+    let a = iv.rank.question_id("How does the context drip rank facts?")
+    assert a.starts_with("Q-")
+    assert a.len() == 18
+    // Case and whitespace differences normalize away.
+    assert iv.rank.question_id("  HOW   does the context drip rank facts? ") == a
+    // A different question gets a different id.
+    assert iv.rank.question_id("What is the release chain?") != a
+    // The id itself is always output-safe.
+    assert iv.sanitize.is_safe_output(a)
+}
+
+test "question context carries sanitized question and keywords, no target task" {
+    let ctx = iv.rank.question_context("How does the CONTEXT drip rank receipt-backed facts?")
+    assert !ctx.found
+    assert ctx.target_path == ""
+    assert ctx.ref_ids.len() == 0
+    assert ctx.title == "how does the context drip rank receipt-backed facts?"
+    assert ctx.id == iv.rank.question_id("How does the CONTEXT drip rank receipt-backed facts?")
+    assert ctx.keywords.contains("context")
+    assert ctx.keywords.contains("drip")
+    assert !ctx.keywords.contains("how")
+}
+
+test "question ranking uses keyword overlap only, never task-file signals" {
+    let texts = provide { std.sys.Host } { read_fixtures()? }
+    let log = provide { std.sys.Host } { std.sys.Fs.read_text("fixtures/gitlog.txt")? }
+    provide { std.sys.MemFs } {
+        seed(texts)?
+        let c = iv.collect.collect_local("/studio", "/home/test")
+        c.available = true
+        iv.collect.add_commits(mut c, log)
+        let ranked = iv.rank.rank_question(c, "How does the context drip rank receipt-backed facts?")
+        assert !ranked.ctx.found
+        assert ranked.facts.len() > 0
+        let positive: u64 = 0
+        for i in 0..ranked.facts.len() {
+            let f = ranked.facts[i].clone()
+            assert !f.reason.contains("target task file")
+            assert !f.reason.contains("mentions T-")
+            assert !f.reason.contains("cross-ref")
+            if f.score > 0 {
+                positive += 1
+                assert f.reason.contains("keywords:") || f.reason.contains("commit")
+            }
+        }
+        assert positive > 0
+        // Deterministic: a second run is identical.
+        let again = iv.rank.rank_question(c, "How does the context drip rank receipt-backed facts?")
+        assert again.ctx == ranked.ctx
+        assert again.facts == ranked.facts
+    }
+}
