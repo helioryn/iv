@@ -1,7 +1,7 @@
-# IV context pack — format & policy (slice 1 + S2-Q question mode + S2-E explain)
+# IV context pack — format & policy (slice 1 + S2-Q question mode + S2-E explain + S2-S snapshot)
 
-`iv drip --task <T-id> --budget <tokens> [--out DIR] [--source DIR] [--explain]`
-`iv drip --question <text> --budget <tokens> [--out DIR] [--source DIR] [--explain]`
+`iv drip --task <T-id> --budget <tokens> [--out DIR] [--source DIR] [--explain] [--snapshot]`
+`iv drip --question <text> --budget <tokens> [--out DIR] [--source DIR] [--explain] [--snapshot]`
 
 The Blood toolchain is pinned in `package.blood` (`toolchain: "0.0.22"`); IV has zero Blood package
 dependencies (no `package.lock`).
@@ -20,6 +20,7 @@ and emits `context-pack.md` (the budgeted, human/agent-readable pack) plus `cont
 | `--out DIR` | `context-pack` | Output directory for the two pack files |
 | `--source DIR` | `$HOME/Projects/studio` | Source root (read-only, `~/` expanded) |
 | `--explain` | off | Opt-in (S2-E): add the `## explain` section to the markdown and the `explain` object to the JSON (see "Explain mode (S2-E)") |
+| `--snapshot` | off | Opt-in (S2-S): also write `snapshot.json`, the frozen source evidence the pack was built from (see "Snapshot (S2-S)") |
 
 Exit codes are deterministic: **0** = pack written (including empty packs for an unknown task, a
 question with no matching facts, an unavailable source or a budget too small); **1** = runtime/write
@@ -84,6 +85,55 @@ names the pinned Blood version (`"blood 0.0.22"`, matching the `toolchain` field
 `package.blood`). When the pin moves, those two are changed together — nothing else in
 `src/` names the version. (S2-G; before it, the generator hardcoded `"blood 0.0.21"` and
 the recorded string lagged the 0.0.22 pin bump in S2-E.)
+
+## Snapshot (S2-S)
+
+`--snapshot` is opt-in and works in both task and question mode. Without it, no snapshot is
+built, no `snapshot.json` is written, and both pack files are byte-identical to the
+pre-S2-S format. With it, a third file, `snapshot.json`, is written next to the pack pair:
+the frozen **source evidence** the pack was built from, so a pack stays verifiable and
+replayable after the source moves on. The snapshot is built and gated **before** anything
+is written — if it fails its safety gate, `iv` refuses the whole drip (exit 1, no files),
+exactly like a pack gate failure.
+
+- **Budget:** the snapshot is a side artifact — it is not dripped into an agent's context,
+  so it is **not** counted against the token budget (the same treatment the JSON pack
+  record gets; the budget governs `context-pack.md` only). Its size is bounded by the
+  evidence caps below, and the run summary reports how many facts and source files it froze.
+- **Format:** `snapshot.json` is its own artifact with its own `schema` (currently **1**),
+  independent of the pack schema (which stays 1; `pack_schema` records it). Fields:
+  `schema`, `generator`, `toolchain` (mirroring the pack), `pack_schema`, `mode`
+  (`"task"` / `"question"`), `task` (the pack id — the task id, or the `Q-…` id in
+  question mode), `task_title` (the pack's title; the sanitized question in question mode),
+  `budget`, `source` and `stats` (mirroring the pack), then `files`, `commits` and `facts`.
+  There are deliberately **no timestamps**: like the pack, the snapshot is deterministic —
+  two runs on the same inputs produce byte-identical files.
+- **`facts[]`:** one entry per pack candidate, in the pack's order, mirroring the pack
+  fact's `id`, `kind`, `receipt`, `score`, `reason`, `excerpt` (the fact text), `included`
+  and `omitted_reason` — plus the frozen evidence: for file/ledger/decision receipts, the
+  cited source lines as they existed at snapshot time, each line scrubbed, trimmed and
+  capped at **240 chars**, at most **8 lines** per fact; `evidence_note` is `""` when the
+  full cited range was captured, `"truncated to 8 of N cited lines"` when the cap cut it,
+  or `"source lines unavailable at snapshot time"` when the file could not be read
+  (missing, over the 1 MiB read cap, or invalid UTF-8) — never a silent gap. For commit
+  receipts the evidence is the `commits[]` entry (`evidence_note` says so).
+- **`commits[]`:** one entry per distinct commit SHA cited by any candidate, in
+  first-citation order: `sha`, `subject` (from the commit fact's text) and `included`
+  (whether the first fact citing it was included).
+- **`files[]`:** one entry per distinct cited source file, in first-citation order:
+  `path` (source-relative, as in the receipt), `available` (whether the content was
+  actually read), `bytes` (the file's size on disk when it could be stat'ed, else 0),
+  `lines` (line count of the content as read, 0 when unavailable) and `fnv64` (16
+  lowercase hex digits of the FNV-1a 64-bit checksum of the content as read — a plain
+  non-crypto checksum from `std.hash`, the same one used for `Q-…` question ids; empty
+  when unavailable). A changed source file therefore shows up as a changed `fnv64`/`bytes`
+  when snapshots of two runs are compared.
+- **Privacy:** snapshot content inherits the pack's redaction boundary. Evidence lines are
+  scrubbed with the same scrubber as fact text before capture; the whole snapshot (the
+  serialized JSON stream and every content field, with receipts and cited paths validated
+  structurally) must pass `iv.snapshot.snapshot_is_safe` before writing. Snapshots copy
+  source content — treat a snapshot directory with the same care as a pack, and never
+  publish one.
 
 ## Ingest (read-only, bounded)
 
@@ -345,4 +395,6 @@ in IV.
 
 No timestamps, randomness, locale/host absolute paths or unordered iteration: directories are
 sorted, candidates are sorted by the explicit tiebreak above, all caps are fixed, and two runs on
-the same inputs produce byte-identical `context-pack.md` and `context-pack.json`.
+the same inputs produce byte-identical `context-pack.md` and `context-pack.json`. The same holds
+for `snapshot.json` when `--snapshot` is passed (its file manifest and evidence are derived only
+from the source content and the pack).
