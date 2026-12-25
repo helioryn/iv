@@ -76,7 +76,7 @@ signals and redaction rules: [`docs/FORMAT.md`](docs/FORMAT.md).
 
 Layout:
 
-- `package.blood` — Blood manifest (`toolchain: "0.0.21"` pinned, `caps: [.Fs, .Process, .Stdio, .Env]`, zero deps, no network/TLS/crypto).
+- `package.blood` — Blood manifest (`toolchain: "0.0.22"` pinned, `caps: [.Fs, .Process, .Stdio, .Env]`, zero deps, no network/TLS/crypto).
 - `src/` — `textutil`, `sanitize`, `model`, readers (`ledger`, `decisions`, `tasks`, `features`,
   `markdown`, `commits`, `collect`), `rank`, `pack`, `args`, `main` + `*_tests.blood`.
 - `fixtures/` — synthetic Studio records + `gitlog.txt` for deterministic tests.

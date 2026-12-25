@@ -6,11 +6,151 @@
 /// does not fit is omitted as `budget`, later positive-score facts as `lower_score`. The JSON pack
 /// is the full machine-readable record (all candidates + omissions) and is not counted against the
 /// markdown budget.
+///
+/// `--explain` (opt-in, S2-E) adds a `## explain` section to the markdown — the deterministic
+/// selection rule plus a capped list of omitted candidates with scores/reasons — and one
+/// additive `explain` object to the JSON (see `pack_json`). The explain section is emitted
+/// markdown, so it counts against the same budget and selection accounts for it. Without
+/// `--explain`, both outputs are byte-identical to the pre-S2-E format (schema 1).
 namespace iv.pack
 
 pub struct DripResult {
     pub pack: iv.model.Pack
     pub markdown: str
+    /// The opt-in explanation (S2-E): `.Some` only when the pack was built with `--explain`.
+    /// Kept off `Pack` so the pack's own JSON encoding is unchanged when the flag is absent.
+    pub explain: Option<iv.model.ExplainInfo>
+}
+
+/// Maximum number of omitted candidates shown in the explain section (and in the JSON
+/// `explain.omitted_shown`). The full candidate list stays in `facts[]` / `omitted[]`.
+pub fn explain_cap() -> u64 {
+    8
+}
+
+/// Deterministic selection rule described in the explain section. Templates only — the text is
+/// fixed per mode and mirrors the ranking signals documented in `docs/FORMAT.md`; nothing is
+/// generated from fact content.
+pub fn explain_logic(question: bool) -> str {
+    let ranked = if question {
+        "ranked by keyword overlap with the question (+10 per matched keyword, at most 4; commit recency +8/+4/+1 applies only to keyword-matched commits)"
+    } else {
+        "ranked by task signals (target task file +80, task-id mentions +40 plus kind bonuses, keyword overlap +10 per matched keyword at most 4, cross-references +30, commit recency +8/+4/+1)"
+    };
+    "${ranked}; included in strict rank order while the rendered markdown stays within budget; the first fact that does not fit is omitted as budget, later positive-score facts as lower_score; zero-score facts are excluded_unnecessary; repeated text is duplicate"
+}
+
+/// Build the explain info from final fact states. Priority goes to omitted candidates with a
+/// budget/score reason (`budget`, `lower_score`, `unknown_task`) in ranked order, then the
+/// remaining omitted candidates in ranked order, capped at `explain_cap()`.
+pub fn explain_for(facts: Vec<iv.model.Fact>, question: bool) -> iv.model.ExplainInfo {
+    let cap = explain_cap()
+    let omitted_total: u64 = 0
+    for i in 0..facts.len() {
+        if !facts[i].included {
+            omitted_total += 1
+        }
+    }
+    let chosen = Set.new<str>()
+    let out: Vec<iv.model.ExplainEntry> = []
+    for i in 0..facts.len() {
+        if out.len() >= cap {
+            break
+        }
+        let f = facts[i].clone()
+        if f.included {
+            continue
+        }
+        let priority = f.omitted_reason == "budget" || f.omitted_reason == "lower_score" || f.omitted_reason == "unknown_task"
+        if priority {
+            chosen.insert(f.id.clone())
+            out.push(explain_entry(f))
+        }
+    }
+    for i in 0..facts.len() {
+        if out.len() >= cap {
+            break
+        }
+        let f = facts[i].clone()
+        if f.included || chosen.contains(f.id.clone()) {
+            continue
+        }
+        chosen.insert(f.id.clone())
+        out.push(explain_entry(f))
+    }
+    iv.model.ExplainInfo {
+        logic: explain_logic(question)
+        omitted_cap: cap
+        omitted_total
+        omitted_shown: out
+    }
+}
+
+priv fn explain_entry(f: iv.model.Fact) -> iv.model.ExplainEntry {
+    iv.model.ExplainEntry {
+        id: f.id.clone()
+        kind: f.kind.clone()
+        score: f.score
+        omitted_reason: f.omitted_reason.clone()
+        reason: iv.textutil.limit(f.reason, 70)
+        reference: f.receipt.reference.clone()
+    }
+}
+
+/// Render the `## explain` markdown section for the given final fact states (same content as
+/// the JSON `explain` object). Called by the composers only when `--explain` is on, so the
+/// section is sized into the budget selection like every other emitted byte.
+priv fn explain_section(facts: Vec<iv.model.Fact>, question: bool) -> str {
+    let ex = explain_for(facts, question)
+    let stats = stats_for(facts)
+    let md = ""
+    md.push("## explain\n\n")
+    md.push("Included: ${stats.included} (each fact block above carries id, kind, score and reason)\n")
+    md.push("Logic: ${ex.logic}\n")
+    md.push("Omitted candidates shown: ${ex.omitted_shown.len()} of ${ex.omitted_total} (cap ${ex.omitted_cap}; full candidate list with scores and reasons in context-pack.json)\n")
+    for i in 0..ex.omitted_shown.len() {
+        let e = ex.omitted_shown[i].clone()
+        let r = if e.reason.is_empty() {
+            "(no signal)"
+        } else {
+            e.reason.clone()
+        }
+        md.push("- ${e.id} · ${e.kind} · score ${e.score} · ${e.omitted_reason} · ${r} · ${e.reference}\n")
+    }
+    md.push("\n")
+    md
+}
+
+/// Serialize a drip result as the `context-pack.json` text (pretty JSON + trailing newline).
+/// Without `--explain` this is exactly the pack's own encoding. With `--explain`, one additive
+/// top-level `explain` object is appended after the pack's fields (schema stays 1); the same
+/// info is rendered as the markdown `## explain` section.
+pub fn pack_json(res: DripResult) -> str fails { std.json.Bad } {
+    let pretty = std.json.format_pretty(std.json.encode(res.pack.clone()))?
+    match res.explain {
+        .None => "${pretty}\n",
+        .Some(ex) => {
+            let ex_pretty = std.json.format_pretty(std.json.encode(ex))?
+            let body = pretty[..pretty.len() - 2]
+            "${body},\n  \"explain\": ${indent_json(ex_pretty)}\n}\n"
+        },
+    }
+}
+
+/// Indent every line of a pretty-printed JSON value after the first by two spaces, so it can
+/// be nested as an object field value. Slices only at newline boundaries (UTF-8 safe).
+priv fn indent_json(s: str) -> str {
+    let out = ""
+    let seg: u64 = 0
+    for i in 0..s.len() {
+        if s.byte(i) == '\n' {
+            out.push(s[seg..i + 1])
+            out.push("  ")
+            seg = i + 1
+        }
+    }
+    out.push(s[seg..])
+    out
 }
 
 priv fn kind_order(kind: str) -> u64 {
@@ -104,7 +244,7 @@ priv fn source_counts(statuses: Vec<iv.model.SourceStatus>) -> (u64, u64, u64, u
     (ok, empty, partial, unavailable)
 }
 
-priv fn compose(task_id: str, title: str, budget: u64, used: u64, facts: Vec<iv.model.Fact>, statuses: Vec<iv.model.SourceStatus>, notes: Vec<str>) -> str {
+priv fn compose(task_id: str, title: str, budget: u64, used: u64, facts: Vec<iv.model.Fact>, statuses: Vec<iv.model.SourceStatus>, notes: Vec<str>, explain: bool) -> str {
     let md = ""
     md.push("# IV context pack — ${task_id}\n")
     let shown_title = if title.is_empty() {
@@ -142,6 +282,9 @@ priv fn compose(task_id: str, title: str, budget: u64, used: u64, facts: Vec<iv.
         }
     }
 
+    if explain {
+        md.push(explain_section(facts, false))
+    }
     let stats = stats_for(facts)
     md.push("## omitted\n\n")
     md.push("Omitted: ${stats.omitted} (budget ${stats.omit_budget}, lower_score ${stats.omit_lower_score}, duplicate ${stats.omit_duplicate}, excluded_unnecessary ${stats.omit_excluded_unnecessary}, unknown_task ${stats.omit_unknown_task})\n")
@@ -149,14 +292,14 @@ priv fn compose(task_id: str, title: str, budget: u64, used: u64, facts: Vec<iv.
 }
 
 /// Render the full markdown pack, iterating the `Used:` number to a fixed point.
-priv fn render_full(task_id: str, title: str, budget: u64, facts: Vec<iv.model.Fact>, statuses: Vec<iv.model.SourceStatus>, notes: Vec<str>) -> str {
-    let t = compose(task_id, title, budget, 0, facts, statuses, notes)
+priv fn render_full(task_id: str, title: str, budget: u64, facts: Vec<iv.model.Fact>, statuses: Vec<iv.model.SourceStatus>, notes: Vec<str>, explain: bool) -> str {
+    let t = compose(task_id, title, budget, 0, facts, statuses, notes, explain)
     loop (i: u64 = 0, text: str = t, used: u64 = 0) {
         let est = iv.rank.estimate_tokens(text.len())
         if est == used || i >= 8 {
             break text
         }
-        let next = compose(task_id, title, budget, est, facts, statuses, notes)
+        let next = compose(task_id, title, budget, est, facts, statuses, notes, explain)
         continue(i + 1, next, est)
     }
 }
@@ -221,12 +364,17 @@ priv fn omitted_list(facts: Vec<iv.model.Fact>) -> Vec<iv.model.OmittedFact> {
     out
 }
 
-priv fn finish(task_id: str, budget: u64, source_name: str, source_display: str, statuses: Vec<iv.model.SourceStatus>, ctx: iv.rank.TaskContext, facts: Vec<iv.model.Fact>, notes: Vec<str>, md: str, budget_too_small: bool) -> DripResult {
+priv fn finish(task_id: str, budget: u64, source_name: str, source_display: str, statuses: Vec<iv.model.SourceStatus>, ctx: iv.rank.TaskContext, facts: Vec<iv.model.Fact>, notes: Vec<str>, md: str, budget_too_small: bool, explain: bool) -> DripResult {
     let facts_done = facts.clone()
     compute_tokens(mut facts_done)
     let est = iv.rank.estimate_tokens(md.len())
     let omitted = omitted_list(facts_done)
     let stats = stats_for(facts_done)
+    let explain_info: Option<iv.model.ExplainInfo> = if explain {
+        .Some(explain_for(facts_done, ctx.question))
+    } else {
+        .None
+    }
     let pack = iv.model.Pack {
         schema: 1
         generator: "iv 0.1.0"
@@ -249,7 +397,7 @@ priv fn finish(task_id: str, budget: u64, source_name: str, source_display: str,
         facts: facts_done
         omitted
     }
-    DripResult { pack, markdown: md.clone() }
+    DripResult { pack, markdown: md.clone(), explain: explain_info }
 }
 
 /// Reflect dropped task candidates in the `tasks` status (partial + count/reason), never silent.
@@ -270,7 +418,10 @@ priv fn adjust_statuses(statuses: Vec<iv.model.SourceStatus>, dropped_receipt: u
 }
 
 /// Build the context pack and markdown for one task and token budget. Deterministic.
-pub fn build(task_id: str, budget: u64, source_name: str, source_display: str, statuses_in: Vec<iv.model.SourceStatus>, ranked: iv.rank.Ranked) -> DripResult {
+/// `explain` is the opt-in S2-E flag: it adds the `## explain` markdown section and the JSON
+/// `explain` object, and selection accounts for the section's size; `false` renders exactly
+/// the pre-S2-E pack.
+pub fn build(task_id: str, budget: u64, source_name: str, source_display: str, statuses_in: Vec<iv.model.SourceStatus>, ranked: iv.rank.Ranked, explain: bool) -> DripResult {
     let ctx = ranked.ctx.clone()
     let statuses = adjust_statuses(statuses_in, ranked.dropped_receipt, ranked.dropped_empty)
     let base_notes: Vec<str> = []
@@ -298,16 +449,16 @@ pub fn build(task_id: str, budget: u64, source_name: str, source_display: str, s
                 facts[i].included = false
             }
         }
-        let md = render_full(task_id, ctx.title, budget, facts, statuses, base_notes)
+        let md = render_full(task_id, ctx.title, budget, facts, statuses, base_notes, explain)
         if iv.rank.estimate_tokens(md.len()) <= budget {
-            return finish(task_id, budget, source_name, source_display, statuses, ctx, facts, base_notes, md, false)
+            return finish(task_id, budget, source_name, source_display, statuses, ctx, facts, base_notes, md, false, explain)
         }
         // Budget cannot fit even the header: mark everything budget and emit the minimal marker.
         mark_all_unknown_to_budget(mut facts)
         let notes = base_notes
         notes.push("budget too small: minimal pack emitted")
         let marker = minimal_marker(task_id, budget)
-        return finish(task_id, budget, source_name, source_display, statuses, ctx, facts, notes, marker, true)
+        return finish(task_id, budget, source_name, source_display, statuses, ctx, facts, notes, marker, true, explain)
     }
 
     let facts = ranked.facts.clone()
@@ -322,7 +473,7 @@ pub fn build(task_id: str, budget: u64, source_name: str, source_display: str, s
     while included_count < eligible.len() {
         let trial = facts.clone()
         apply_states(mut trial, eligible, included_count + 1, false, 0)
-        let md_try = render_full(task_id, ctx.title, budget, trial, statuses, base_notes)
+        let md_try = render_full(task_id, ctx.title, budget, trial, statuses, base_notes, explain)
         if iv.rank.estimate_tokens(md_try.len()) <= budget {
             included_count += 1
         } else {
@@ -340,7 +491,7 @@ pub fn build(task_id: str, budget: u64, source_name: str, source_display: str, s
     if budget_too_small {
         notes.push("budget too small: no fact fits within ${budget} tokens")
     }
-    let md = render_full(task_id, ctx.title, budget, final_facts, statuses, notes)
+    let md = render_full(task_id, ctx.title, budget, final_facts, statuses, notes, explain)
 
     // Safety: if the rendered pack is over budget, drop included facts one at a time.
     while iv.rank.estimate_tokens(md.len()) > budget && included_count > 0 {
@@ -348,11 +499,11 @@ pub fn build(task_id: str, budget: u64, source_name: str, source_display: str, s
         let shot = facts.clone()
         apply_states(mut shot, eligible, included_count, true, included_count)
         final_facts = shot
-        md = render_full(task_id, ctx.title, budget, final_facts, statuses, notes)
+        md = render_full(task_id, ctx.title, budget, final_facts, statuses, notes, explain)
     }
 
     if iv.rank.estimate_tokens(md.len()) <= budget {
-        return finish(task_id, budget, source_name, source_display, statuses, ctx, final_facts, notes, md, budget_too_small)
+        return finish(task_id, budget, source_name, source_display, statuses, ctx, final_facts, notes, md, budget_too_small, explain)
     }
 
     // Budget cannot fit the header: emit the minimal deterministic marker.
@@ -360,10 +511,10 @@ pub fn build(task_id: str, budget: u64, source_name: str, source_display: str, s
     mark_all_eligible_budget(mut marker_facts, eligible)
     notes.push("budget too small: minimal pack emitted")
     let marker = minimal_marker(task_id, budget)
-    finish(task_id, budget, source_name, source_display, statuses, ctx, marker_facts, notes, marker, true)
+    finish(task_id, budget, source_name, source_display, statuses, ctx, marker_facts, notes, marker, true, explain)
 }
 
-priv fn compose_question(qid: str, question: str, budget: u64, used: u64, facts: Vec<iv.model.Fact>, statuses: Vec<iv.model.SourceStatus>, notes: Vec<str>) -> str {
+priv fn compose_question(qid: str, question: str, budget: u64, used: u64, facts: Vec<iv.model.Fact>, statuses: Vec<iv.model.SourceStatus>, notes: Vec<str>, explain: bool) -> str {
     let md = ""
     md.push("# IV context pack — ${qid}\n")
     md.push("Question: ${question}\n")
@@ -396,6 +547,9 @@ priv fn compose_question(qid: str, question: str, budget: u64, used: u64, facts:
         }
     }
 
+    if explain {
+        md.push(explain_section(facts, true))
+    }
     let stats = stats_for(facts)
     md.push("## omitted\n\n")
     md.push("Omitted: ${stats.omitted} (budget ${stats.omit_budget}, lower_score ${stats.omit_lower_score}, duplicate ${stats.omit_duplicate}, excluded_unnecessary ${stats.omit_excluded_unnecessary}, unknown_task ${stats.omit_unknown_task})\n")
@@ -403,14 +557,14 @@ priv fn compose_question(qid: str, question: str, budget: u64, used: u64, facts:
 }
 
 /// Render the full question-mode markdown pack, iterating the `Used:` number to a fixed point.
-priv fn render_question_full(qid: str, question: str, budget: u64, facts: Vec<iv.model.Fact>, statuses: Vec<iv.model.SourceStatus>, notes: Vec<str>) -> str {
-    let t = compose_question(qid, question, budget, 0, facts, statuses, notes)
+priv fn render_question_full(qid: str, question: str, budget: u64, facts: Vec<iv.model.Fact>, statuses: Vec<iv.model.SourceStatus>, notes: Vec<str>, explain: bool) -> str {
+    let t = compose_question(qid, question, budget, 0, facts, statuses, notes, explain)
     loop (i: u64 = 0, text: str = t, used: u64 = 0) {
         let est = iv.rank.estimate_tokens(text.len())
         if est == used || i >= 8 {
             break text
         }
-        let next = compose_question(qid, question, budget, est, facts, statuses, notes)
+        let next = compose_question(qid, question, budget, est, facts, statuses, notes, explain)
         continue(i + 1, next, est)
     }
 }
@@ -425,7 +579,8 @@ priv fn minimal_marker_question(qid: str, budget: u64) -> str {
 /// order within the markdown budget, first misfit `budget`, later positives `lower_score`;
 /// zero-score candidates keep `excluded_unnecessary` and duplicates keep `duplicate`.
 /// Deterministic.
-pub fn build_question(question: str, budget: u64, source_name: str, source_display: str, statuses_in: Vec<iv.model.SourceStatus>, ranked: iv.rank.Ranked) -> DripResult {
+/// Build a question pack; `explain` is the opt-in S2-E flag, mirroring `build`.
+pub fn build_question(question: str, budget: u64, source_name: str, source_display: str, statuses_in: Vec<iv.model.SourceStatus>, ranked: iv.rank.Ranked, explain: bool) -> DripResult {
     let ctx = ranked.ctx.clone()
     let qid = ctx.id.clone()
     let shown = iv.model.excerpt(ctx.title, 200)
@@ -460,7 +615,7 @@ pub fn build_question(question: str, budget: u64, source_name: str, source_displ
     while included_count < eligible.len() {
         let trial = facts.clone()
         apply_states(mut trial, eligible, included_count + 1, false, 0)
-        let md_try = render_question_full(qid, shown, budget, trial, statuses, base_notes)
+        let md_try = render_question_full(qid, shown, budget, trial, statuses, base_notes, explain)
         if iv.rank.estimate_tokens(md_try.len()) <= budget {
             included_count += 1
         } else {
@@ -477,25 +632,25 @@ pub fn build_question(question: str, budget: u64, source_name: str, source_displ
     if budget_too_small {
         notes.push("budget too small: no fact fits within ${budget} tokens")
     }
-    let md = render_question_full(qid, shown, budget, final_facts, statuses, notes)
+    let md = render_question_full(qid, shown, budget, final_facts, statuses, notes, explain)
 
     while iv.rank.estimate_tokens(md.len()) > budget && included_count > 0 {
         included_count -= 1
         let shot = facts.clone()
         apply_states(mut shot, eligible, included_count, true, included_count)
         final_facts = shot
-        md = render_question_full(qid, shown, budget, final_facts, statuses, notes)
+        md = render_question_full(qid, shown, budget, final_facts, statuses, notes, explain)
     }
 
     if iv.rank.estimate_tokens(md.len()) <= budget {
-        return finish(qid, budget, source_name, source_display, statuses, ctx, final_facts, notes, md, budget_too_small)
+        return finish(qid, budget, source_name, source_display, statuses, ctx, final_facts, notes, md, budget_too_small, explain)
     }
 
     let marker_facts = facts
     mark_all_eligible_budget(mut marker_facts, eligible)
     notes.push("budget too small: minimal pack emitted")
     let marker = minimal_marker_question(qid, budget)
-    finish(qid, budget, source_name, source_display, statuses, ctx, marker_facts, notes, marker, true)
+    finish(qid, budget, source_name, source_display, statuses, ctx, marker_facts, notes, marker, true, explain)
 }
 
 priv fn mark_all_unknown_to_budget(mut facts: Vec<iv.model.Fact>) {
@@ -548,6 +703,25 @@ pub fn output_is_safe(res: DripResult, json_text: str) -> bool {
         if !iv.sanitize.is_safe_output(o.reason) || !iv.sanitize.is_safe_reference(o.reference) {
             return false
         }
+    }
+    // The opt-in explain payload (S2-E) passes the same gate: its logic text and every shown
+    // entry's content fields are checked with `is_safe_output`, references structurally.
+    match res.explain {
+        .Some(ex) => {
+            if !iv.sanitize.is_safe_output(ex.logic) {
+                return false
+            }
+            for i in 0..ex.omitted_shown.len() {
+                let e = ex.omitted_shown[i].clone()
+                if !iv.sanitize.is_safe_output(e.id) || !iv.sanitize.is_safe_output(e.kind) || !iv.sanitize.is_safe_output(e.reason) || !iv.sanitize.is_safe_output(e.omitted_reason) {
+                    return false
+                }
+                if !iv.sanitize.is_safe_reference(e.reference) {
+                    return false
+                }
+            }
+        },
+        .None => {},
     }
     true
 }

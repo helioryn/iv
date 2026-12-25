@@ -25,7 +25,12 @@ Each slice below is separately owner-gated.
   - **S2-Q question mode: built** (2026-12-24, pending review) — `--question` with exactly-one-of
     `--task`/`--question` validation, keyword ranking against the sanitized question, stable `Q-…`
     pack ids, e2e + property tests. See `docs/FORMAT.md` "Question mode (S2-Q)".
-  - S2-E explain/why output and S2-S source snapshot: not started (separate slices).
+  - **S2-E explain/why output: built** (2026-12-25, pending review) — opt-in `--explain` flag:
+    `## explain` markdown section (selection logic + capped omitted-fact detail, counted
+    against the same budget) and one additive JSON `explain` object; schema stays 1 and
+    default output is byte-identical. This slice also bumps the Blood pin 0.0.21 → 0.0.22.
+    See `docs/FORMAT.md` "Explain mode (S2-E)".
+  - S2-S source snapshot: not started (separate slice).
 - **S3** — agent recipes: session-start context file for OpenCode/Claude Code/Codex (local), optional
   `iv pack --out FILE`; docs + examples.
 - **S4** — owner review; then decide on MCP/HTTP serving, incremental index, and IV family modules.

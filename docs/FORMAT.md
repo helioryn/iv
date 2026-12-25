@@ -1,9 +1,9 @@
-# IV context pack — format & policy (slice 1 + S2-Q question mode)
+# IV context pack — format & policy (slice 1 + S2-Q question mode + S2-E explain)
 
-`iv drip --task <T-id> --budget <tokens> [--out DIR] [--source DIR]`
-`iv drip --question <text> --budget <tokens> [--out DIR] [--source DIR]`
+`iv drip --task <T-id> --budget <tokens> [--out DIR] [--source DIR] [--explain]`
+`iv drip --question <text> --budget <tokens> [--out DIR] [--source DIR] [--explain]`
 
-The Blood toolchain is pinned in `package.blood` (`toolchain: "0.0.21"`); IV has zero Blood package
+The Blood toolchain is pinned in `package.blood` (`toolchain: "0.0.22"`); IV has zero Blood package
 dependencies (no `package.lock`).
 
 Reads a project's real trail **read-only**, indexes receipt-backed facts, ranks them for one task,
@@ -19,6 +19,7 @@ and emits `context-pack.md` (the budgeted, human/agent-readable pack) plus `cont
 | `--budget N` | required | Non-negative token budget for `context-pack.md` |
 | `--out DIR` | `context-pack` | Output directory for the two pack files |
 | `--source DIR` | `$HOME/Projects/studio` | Source root (read-only, `~/` expanded) |
+| `--explain` | off | Opt-in (S2-E): add the `## explain` section to the markdown and the `explain` object to the JSON (see "Explain mode (S2-E)") |
 
 Exit codes are deterministic: **0** = pack written (including empty packs for an unknown task, a
 question with no matching facts, an unavailable source or a budget too small); **1** = runtime/write
@@ -51,6 +52,36 @@ instead of a task file:
 - **Markdown header:** `# IV context pack — Q-…` followed by a `Question: <sanitized question>`
   line instead of the `Task:` line; the rest of the layout (budget line, sources line, grouped
   facts, omitted summary) is identical.
+
+## Explain mode (S2-E)
+
+`--explain` is opt-in and works in both task and question mode. Without it, both pack files
+are byte-identical to the pre-S2-E format (schema 1, no `explain` key). With it:
+
+- **Markdown:** a `## explain` section is emitted after the grouped facts and before
+  `## omitted`. It states the deterministic selection rule for the mode (`Logic:` — a fixed
+  template mirroring the ranking signals above, never generated from fact content), the
+  included count, and up to **8** omitted candidates with id, kind, score, omitted reason,
+  the fact's ranking reason (truncated to 70 chars) and receipt reference. Shown candidates
+  are chosen with priority to `budget` / `lower_score` / `unknown_task` omissions in ranked
+  order, then the remaining omitted candidates in ranked order. The section is emitted
+  markdown, so it **counts against the same token budget** and selection accounts for its
+  size (fewer facts fit). The minimal budget-too-small marker carries no sections; the JSON
+  `explain` object is still emitted for marker packs.
+- **JSON:** one additive top-level `explain` object is appended after the pack's own fields:
+  `{ "logic": "…", "omitted_cap": 8, "omitted_total": N, "omitted_shown": [ { "id", "kind",
+  "score", "omitted_reason", "reason", "reference" } ] }`. The schema stays **1** and the
+  field is absent (not null) when `--explain` is not passed; schema-1 readers tolerate the
+  extra key. `omitted_total` always equals `stats.omitted`, and every shown entry mirrors
+  the matching `facts[]` / `omitted[]` entry.
+- **Privacy:** explain content derives only from already-scrubbed fact fields, and the write
+  gate checks the explain payload (logic, entry fields, references) with the same
+  `is_safe_output` / `is_safe_reference` rules as every other field before writing.
+
+Note: the pack's recorded `toolchain` field (see the JSON example below) is emitted by the
+generator as `"blood 0.0.21"` and is unchanged by the 0.0.22 pin bump in this slice, so that
+default pack output stays byte-identical; changing that recorded string would be a separate,
+deliberate format change.
 
 ## Ingest (read-only, bounded)
 

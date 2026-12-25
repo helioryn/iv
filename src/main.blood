@@ -5,7 +5,8 @@
 /// budget, and writes `context-pack.md` + `context-pack.json` under the output directory.
 /// `iv drip --question <text> --budget <tokens>` does the same in question mode: the question
 /// is the query context and the pack carries a stable `Q-…` id. Exactly one of `--task` /
-/// `--question` must be given.
+/// `--question` must be given. `--explain` (opt-in) adds the explain section/object (S2-E);
+/// without it the output is unchanged.
 ///
 /// Exit codes: 0 = pack written (even when empty, unknown task or budget too small);
 /// 1 = runtime / write failure; 2 = CLI usage error.
@@ -75,12 +76,12 @@ priv fn resolve_paths(d: iv.args.DripArgs) -> Option<Paths> needs { std.sys.Env,
     Option.Some(Paths { home, source, out_dir, task, question, budget })
 }
 
-/// Encode the JSON, run the privacy gate over the rendered streams + content fields + receipts,
-/// and only then write `context-pack.md` and `context-pack.json`. Returns 0 written, 1 refused
-/// (nothing written).
+/// Encode the JSON (via `iv.pack.pack_json`, which adds the `explain` object only when the
+/// pack was built with `--explain`), run the privacy gate over the rendered streams + content
+/// fields + receipts, and only then write `context-pack.md` and `context-pack.json`. Returns 0
+/// written, 1 refused (nothing written).
 pub fn write_pack(res: iv.pack.DripResult, out_dir: str) -> u8 needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad } {
-    let json = std.json.format_pretty(std.json.encode(res.pack.clone()))?
-    let json_text = "${json}\n"
+    let json_text = iv.pack.pack_json(res)?
     if !iv.pack.output_is_safe(res, json_text) {
         return 1
     }
@@ -109,9 +110,9 @@ pub fn run_drip(d: iv.args.DripArgs) -> u8 needs { std.sys.Env, std.sys.Stdio, s
         iv.rank.rank(c, paths.task)
     }
     let res = if question_mode {
-        iv.pack.build_question(paths.question, paths.budget, source_name, display, statuses, ranked)
+        iv.pack.build_question(paths.question, paths.budget, source_name, display, statuses, ranked, d.explain)
     } else {
-        iv.pack.build(paths.task, paths.budget, source_name, display, statuses, ranked)
+        iv.pack.build(paths.task, paths.budget, source_name, display, statuses, ranked, d.explain)
     }
     let code = write_pack(res, paths.out_dir)?
     if code != 0 {
