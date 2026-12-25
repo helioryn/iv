@@ -39,14 +39,14 @@ priv fn run_drip_offline(source: str, home: str, task: str, budget: u64, out_dir
     let statuses = c.statuses.clone()
     let source_name = iv.textutil.basename(source)
     let ranked = iv.rank.rank(c, task)
-    let res = iv.pack.build(task, budget, source_name, display, statuses, ranked)
+    let res = iv.pack.build(task, budget, source_name, display, statuses, ranked, false)
     iv.write_pack(res, out_dir)?
 }
 
 priv fn dotted_leak_passes_gate(res: iv.pack.DripResult, leak: str, out_dir: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad } {
     let bad_pack = res.pack.clone()
     bad_pack.facts[0].text = leak.clone()
-    let bad_res = iv.pack.DripResult { pack: bad_pack, markdown: res.markdown.clone() }
+    let bad_res = iv.pack.DripResult { pack: bad_pack, markdown: res.markdown.clone(), explain: Option.None }
     let json_text = std.json.format_pretty(std.json.encode(bad_res.pack.clone()))?
     let safe = iv.pack.output_is_safe(bad_res, json_text)
     let code = iv.write_pack(bad_res, out_dir)?
@@ -60,7 +60,7 @@ priv fn run_drip_question_offline(source: str, home: str, question: str, budget:
     let statuses = c.statuses.clone()
     let source_name = iv.textutil.basename(source)
     let ranked = iv.rank.rank_question(c, question)
-    let res = iv.pack.build_question(question, budget, source_name, display, statuses, ranked)
+    let res = iv.pack.build_question(question, budget, source_name, display, statuses, ranked, false)
     iv.write_pack(res, out_dir)?
 }
 
@@ -305,20 +305,20 @@ test "e2e: a genuine leaked secret in fact text or markdown still fails the gate
         seed("/neg", files, texts)?
         let c = iv.collect.collect_local("/neg", "/home/test")
         let ranked = iv.rank.rank(c, "T-20260901-004")
-        let res = iv.pack.build("T-20260901-004", 2000, "neg", "neg", [], ranked)
+        let res = iv.pack.build("T-20260901-004", 2000, "neg", "neg", [], ranked, false)
         let json_text = std.json.format_pretty(std.json.encode(res.pack.clone()))?
         // Clean pack passes.
         assert iv.pack.output_is_safe(res, json_text)
         // Leaked secret in a fact text fails both the gate predicate and write_pack.
         let bad_pack = res.pack.clone()
         bad_pack.facts[0].text = "PASSWORD=hunter2"
-        let bad_res = iv.pack.DripResult { pack: bad_pack, markdown: res.markdown.clone() }
+        let bad_res = iv.pack.DripResult { pack: bad_pack, markdown: res.markdown.clone(), explain: Option.None }
         let bad_json = std.json.format_pretty(std.json.encode(bad_res.pack.clone()))?
         assert !iv.pack.output_is_safe(bad_res, bad_json)
         assert iv.write_pack(bad_res, "/out-bad")? == 1
         assert !exists("/out-bad/context-pack.md")
         // Leaked secret in the rendered markdown fails too.
-        let bad_md = iv.pack.DripResult { pack: res.pack.clone(), markdown: "${res.markdown}\nPASSWORD=hunter2\n" }
+        let bad_md = iv.pack.DripResult { pack: res.pack.clone(), markdown: "${res.markdown}\nPASSWORD=hunter2\n", explain: Option.None }
         assert !iv.pack.output_is_safe(bad_md, json_text)
         assert iv.write_pack(bad_md, "/out-bad2")? == 1
         assert !exists("/out-bad2/context-pack.md")

@@ -232,6 +232,33 @@ pub struct OmittedFact {
     pub omitted_reason: str
 }
 
+/// One omitted candidate shown in the opt-in explain section (also in JSON under `explain`
+/// when `--explain` is passed). Mirrors the matching `Fact`'s score/reason, with the reason
+/// truncated for the compact rendering.
+@derive(Eq, std.Json)
+pub struct ExplainEntry {
+    pub id: str
+    pub kind: str
+    pub score: u64
+    pub omitted_reason: str
+    pub reason: str
+    pub reference: str
+}
+
+/// The opt-in explanation attached to a pack when `--explain` is passed: the deterministic
+/// selection rule plus the capped omitted candidates rendered in the markdown `## explain`
+/// section. Carried on `iv.pack.DripResult`, not on `Pack`, so packs built without `--explain`
+/// serialize exactly as before (schema 1, no `explain` key); with `--explain` it is emitted as
+/// one additive top-level `explain` object in `context-pack.json`. The full candidate list
+/// always lives in `facts[]` / `omitted[]`.
+@derive(Eq, std.Json)
+pub struct ExplainInfo {
+    pub logic: str
+    pub omitted_cap: u64
+    pub omitted_total: u64
+    pub omitted_shown: Vec<ExplainEntry>
+}
+
 @derive(Copy, Eq, std.Json)
 pub struct PackStats {
     pub candidates: u64

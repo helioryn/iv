@@ -63,7 +63,7 @@ test "drips a fixture pack deterministically with receipts and explanations" {
     provide { std.sys.MemFs } {
         let c = seed_collected(texts, log)?
         let ranked = iv.rank.rank(c, "T-20260115-001")
-        let res = iv.pack.build("T-20260115-001", 900, "studio", "studio", [], ranked)
+        let res = iv.pack.build("T-20260115-001", 900, "studio", "studio", [], ranked, false)
         let pack = res.pack.clone()
         assert pack.task == "T-20260115-001"
         assert pack.task_found
@@ -99,7 +99,7 @@ test "drips a fixture pack deterministically with receipts and explanations" {
             let r = pack.omitted[i].omitted_reason
             assert r == "budget" || r == "lower_score" || r == "duplicate" || r == "excluded_unnecessary" || r == "unknown_task"
         }
-        let res2 = iv.pack.build("T-20260115-001", 900, "studio", "studio", [], ranked)
+        let res2 = iv.pack.build("T-20260115-001", 900, "studio", "studio", [], ranked, false)
         assert res2.markdown == res.markdown
         assert res2.pack == res.pack
         let encoded = std.json.encode(pack.clone())
@@ -117,7 +117,7 @@ test "small budgets stay within budget or emit the minimal marker" {
         let budgets: Vec<u64> = [0, 1, 5, 12, 20, 30, 40, 60, 100, 160, 240]
         for b in 0..budgets.len() {
             let budget = budgets[b]
-            let res = iv.pack.build("T-20260115-001", budget, "studio", "studio", [], ranked)
+            let res = iv.pack.build("T-20260115-001", budget, "studio", "studio", [], ranked, false)
             let pack = res.pack.clone()
             assert pack.estimated_tokens == iv.rank.estimate_tokens(res.markdown.len())
             assert pack.stats.included + pack.stats.omitted == pack.stats.candidates
@@ -150,7 +150,7 @@ test "header-only budget too small still emits a clear note" {
         let ranked = iv.rank.rank(c, "T-20260115-001")
         let found = false
         for budget in 40..260 {
-            let res = iv.pack.build("T-20260115-001", budget, "studio", "studio", [], ranked)
+            let res = iv.pack.build("T-20260115-001", budget, "studio", "studio", [], ranked, false)
             let pack = res.pack.clone()
             if pack.budget_too_small && pack.stats.included == 0 && res.markdown.contains("no fact fits") {
                 found = true
@@ -171,7 +171,7 @@ test "unknown task emits an empty pack with a clear note" {
     provide { std.sys.MemFs } {
         let c = seed_collected(texts, log)?
         let ranked = iv.rank.rank(c, "T-20990101-001")
-        let res = iv.pack.build("T-20990101-001", 400, "studio", "studio", [], ranked)
+        let res = iv.pack.build("T-20990101-001", 400, "studio", "studio", [], ranked, false)
         let pack = res.pack.clone()
         assert !pack.task_found
         assert pack.stats.included == 0
@@ -190,7 +190,7 @@ test "unknown task emits an empty pack with a clear note" {
         }
         assert pack.estimated_tokens <= 400
         let unknown_ranked = iv.rank.rank(iv.collect.empty("/studio", "studio"), "T-20990101-001")
-        let res2 = iv.pack.build("T-20990101-001", 200, "studio", "studio", [], unknown_ranked)
+        let res2 = iv.pack.build("T-20990101-001", 200, "studio", "studio", [], unknown_ranked, false)
         assert res2.pack.stats.candidates == 0
         assert res2.pack.stats.included == 0
         assert res2.pack.estimated_tokens <= 200
@@ -202,7 +202,7 @@ test "missing source emits an empty pack with an honest note" {
         let c = iv.collect.collect_local("/nope", "/home/test")
         let ranked = iv.rank.rank(c, "T-20260115-001")
         let statuses = ranked_statuses()
-        let res = iv.pack.build("T-20260115-001", 300, "studio", "studio", statuses, ranked)
+        let res = iv.pack.build("T-20260115-001", 300, "studio", "studio", statuses, ranked, false)
         let pack = res.pack.clone()
         assert pack.stats.candidates == 0
         assert pack.stats.included == 0
@@ -237,7 +237,7 @@ test "markdown and JSON share the same included fact ids" {
     provide { std.sys.MemFs } {
         let c = seed_collected(texts, log)?
         let ranked = iv.rank.rank(c, "T-20260115-001")
-        let res = iv.pack.build("T-20260115-001", 700, "studio", "studio", [], ranked)
+        let res = iv.pack.build("T-20260115-001", 700, "studio", "studio", [], ranked, false)
         let pack = res.pack.clone()
         let included_ids: Vec<str> = []
         for i in 0..pack.facts.len() {
@@ -302,7 +302,7 @@ test "packs redact home paths, session ids and credential-like tokens" {
         c.available = true
         iv.collect.add_commits(mut c, log)
         let ranked = iv.rank.rank(c, "T-20260115-001")
-        let res = iv.pack.build("T-20260115-001", 3000, "studio", "studio", [], ranked)
+        let res = iv.pack.build("T-20260115-001", 3000, "studio", "studio", [], ranked, false)
         assert iv.sanitize.is_safe_output(res.markdown)
         for i in 0..res.pack.facts.len() {
             assert iv.sanitize.is_safe_output(res.pack.facts[i].text)
@@ -342,7 +342,7 @@ test "property: budgets keep all pack invariants" (seed: u64) {
         let c = seed_collected(texts, log)?
         let ranked = iv.rank.rank(c, "T-20260115-001")
         let budget = 5 + (seed * 173) % 1200
-        let res = iv.pack.build("T-20260115-001", budget, "studio", "studio", [], ranked)
+        let res = iv.pack.build("T-20260115-001", budget, "studio", "studio", [], ranked, false)
         let pack = res.pack.clone()
         let md_tokens = iv.rank.estimate_tokens(res.markdown.len())
         assert pack.estimated_tokens == md_tokens
@@ -434,7 +434,7 @@ test "hostile fixture shapes never survive in markdown or json" {
         c.available = true
         iv.collect.add_commits(mut c, log)
         let ranked = iv.rank.rank(c, "T-20260115-001")
-        let res = iv.pack.build("T-20260115-001", 9000, "studio", "studio", [], ranked)
+        let res = iv.pack.build("T-20260115-001", 9000, "studio", "studio", [], ranked, false)
         let md = res.markdown.clone()
         let encoded = std.json.encode(res.pack.clone())
         assert iv.sanitize.is_safe_output(md)
@@ -488,7 +488,7 @@ test "dropped task candidates surface in status and notes" {
     }
     let ranked = iv.rank.Ranked { ctx, facts: [], dropped_receipt: 1, dropped_empty: 1 }
     let statuses: Vec<iv.model.SourceStatus> = [iv.model.SourceStatus.new("tasks", "ok", "3 task files")]
-    let res = iv.pack.build("T-20990101-001", 500, "studio", "studio", statuses, ranked)
+    let res = iv.pack.build("T-20990101-001", 500, "studio", "studio", statuses, ranked, false)
     assert res.pack.source.statuses.len() == 1
     assert res.pack.source.statuses[0].state == "partial"
     assert res.pack.source.statuses[0].detail.contains("2 dropped (invalid receipt, empty excerpt)")
@@ -510,7 +510,7 @@ test "question mode builds a pack with a Q id, sanitized question and matching f
         let c = seed_collected(texts, log)?
         let q = "How does the context drip rank receipt-backed facts?"
         let ranked = iv.rank.rank_question(c, q)
-        let res = iv.pack.build_question(q, 2000, "studio", "studio", [], ranked)
+        let res = iv.pack.build_question(q, 2000, "studio", "studio", [], ranked, false)
         let pack = res.pack.clone()
         assert pack.task == iv.rank.question_id(q)
         assert pack.task.starts_with("Q-")
@@ -549,7 +549,7 @@ test "question mode builds a pack with a Q id, sanitized question and matching f
         let back: iv.model.Pack = std.json.decode(encoded)?
         assert back == pack
         // Deterministic: a second build is byte-identical.
-        let res2 = iv.pack.build_question(q, 2000, "studio", "studio", [], ranked)
+        let res2 = iv.pack.build_question(q, 2000, "studio", "studio", [], ranked, false)
         assert res2.markdown == res.markdown
         assert res2.pack == res.pack
     }
@@ -562,7 +562,7 @@ test "question mode with no matching facts yields an empty pack with a clear not
         let c = seed_collected(texts, log)?
         let q = "zebra xylophone quixotic jamboree waltz"
         let ranked = iv.rank.rank_question(c, q)
-        let res = iv.pack.build_question(q, 2000, "studio", "studio", [], ranked)
+        let res = iv.pack.build_question(q, 2000, "studio", "studio", [], ranked, false)
         let pack = res.pack.clone()
         assert pack.stats.candidates > 0
         assert pack.stats.included == 0
@@ -586,7 +586,7 @@ test "hostile question text is sanitized before it is stored or rendered" {
         let c = seed_collected(texts, log)?
         let q = "What about the context drip? PASSWORD=hunter2 /home/btaylor/secret ghp_abcdefghijklmnopqrstuvwxyz0123456789"
         let ranked = iv.rank.rank_question(c, q)
-        let res = iv.pack.build_question(q, 2000, "studio", "studio", [], ranked)
+        let res = iv.pack.build_question(q, 2000, "studio", "studio", [], ranked, false)
         let pack = res.pack.clone()
         let encoded = std.json.encode(pack.clone())
         assert !pack.task_title.contains("hunter2")
@@ -616,7 +616,7 @@ test "property: question packs keep all pack invariants" (seed: u64) {
         let q = "what ${w1} ${w2} ${w3}?"
         let ranked = iv.rank.rank_question(c, q)
         let budget = 5 + (seed * 149) % 1500
-        let res = iv.pack.build_question(q, budget, "studio", "studio", [], ranked)
+        let res = iv.pack.build_question(q, budget, "studio", "studio", [], ranked, false)
         let pack = res.pack.clone()
         assert pack.task == iv.rank.question_id(q)
         assert !pack.task_found

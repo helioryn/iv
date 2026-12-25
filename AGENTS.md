@@ -11,7 +11,7 @@ amber/red → owner decision).
 Everything IV owns is written in **Blood** — https://blood-lang.org · https://github.com/anomalyco/blood
 
 - Read `blood guide` (offline) + the Blood skill before writing Blood. Toolchain: `~/.blood/bin/blood`
-  (0.0.21 pinned); clang 19 present.
+  (0.0.22 pinned); clang 19 present.
 - Blood is early pre-alpha (no back-compat before 1.0): pin the toolchain, keep modules small and well
   tested (`blood test`, property tests, `provide` service replacement), finish with `blood check` +
   `blood lint` + `blood build`.
