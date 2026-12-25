@@ -22,6 +22,10 @@ Each slice below is separately owner-gated.
   model + deterministic rank + `iv drip --task <id> --budget <n>` → Markdown/JSON context pack + tests.
 - **S2** — prompt/question mode (`iv drip --question "..."`), explain/why output (included/omitted +
   scores), snapshot of source facts per pack; fixture-based property tests.
+  - **S2-Q question mode: built** (2026-12-24, pending review) — `--question` with exactly-one-of
+    `--task`/`--question` validation, keyword ranking against the sanitized question, stable `Q-…`
+    pack ids, e2e + property tests. See `docs/FORMAT.md` "Question mode (S2-Q)".
+  - S2-E explain/why output and S2-S source snapshot: not started (separate slices).
 - **S3** — agent recipes: session-start context file for OpenCode/Claude Code/Codex (local), optional
   `iv pack --out FILE`; docs + examples.
 - **S4** — owner review; then decide on MCP/HTTP serving, incremental index, and IV family modules.

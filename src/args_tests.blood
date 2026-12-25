@@ -13,12 +13,25 @@ test "parses drip arguments" {
     }
 }
 
+test "parses question-mode drip arguments" {
+    let args: Vec<str> = ["drip", "--question", "How does the drip rank facts?", "--budget", "900"]
+    let cmd = cli.parse<iv.args.Command>(args)?
+    match cmd {
+        iv.args.Command.Drip(d) => {
+            assert d.task == ""
+            assert d.question == "How does the drip rank facts?"
+            assert d.budget == "900"
+        },
+    }
+}
+
 test "defaults apply when optional flags are omitted" {
     let args: Vec<str> = ["drip", "--task", "T-1", "--budget", "10"]
     let cmd = cli.parse<iv.args.Command>(args)?
     match cmd {
         iv.args.Command.Drip(d) => {
             assert d.task == "T-1"
+            assert d.question == ""
             assert d.budget == "10"
             assert d.out == "context-pack"
             assert d.source == ""

@@ -3,6 +3,9 @@
 /// `iv drip --task <T-id> --budget <tokens> [--out DIR] [--source DIR]` reads the source root
 /// read-only, ranks receipt-backed facts for the task, selects as many as fit the markdown token
 /// budget, and writes `context-pack.md` + `context-pack.json` under the output directory.
+/// `iv drip --question <text> --budget <tokens>` does the same in question mode: the question
+/// is the query context and the pack carries a stable `Q-…` id. Exactly one of `--task` /
+/// `--question` must be given.
 ///
 /// Exit codes: 0 = pack written (even when empty, unknown task or budget too small);
 /// 1 = runtime / write failure; 2 = CLI usage error.
@@ -13,6 +16,7 @@ pub struct Paths {
     pub source: str
     pub out_dir: str
     pub task: str
+    pub question: str
     pub budget: u64
 }
 
@@ -37,8 +41,13 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Proc
 
 priv fn resolve_paths(d: iv.args.DripArgs) -> Option<Paths> needs { std.sys.Env, std.sys.Stdio } {
     let task = d.task.trim().clone()
-    if task.is_empty() {
-        std.sys.Stdio.eprintln("iv: --task is required (e.g. --task T-20261224-177)")
+    let question = d.question.trim().clone()
+    if !task.is_empty() && !question.is_empty() {
+        std.sys.Stdio.eprintln("iv: pass exactly one of --task or --question, not both")
+        return Option.None
+    }
+    if task.is_empty() && question.is_empty() {
+        std.sys.Stdio.eprintln("iv: --task is required (e.g. --task T-20261224-177) or pass --question \"...\"")
         return Option.None
     }
     let budget = match iv.args.parse_budget(d.budget.trim()) {
@@ -63,7 +72,7 @@ priv fn resolve_paths(d: iv.args.DripArgs) -> Option<Paths> needs { std.sys.Env,
     } else {
         iv.textutil.expand_home(d.out, home)
     }
-    Option.Some(Paths { home, source, out_dir, task, budget })
+    Option.Some(Paths { home, source, out_dir, task, question, budget })
 }
 
 /// Encode the JSON, run the privacy gate over the rendered streams + content fields + receipts,
@@ -93,8 +102,17 @@ pub fn run_drip(d: iv.args.DripArgs) -> u8 needs { std.sys.Env, std.sys.Stdio, s
     let display = c.display.clone()
     let statuses = c.statuses.clone()
     let source_name = iv.textutil.basename(paths.source)
-    let ranked = iv.rank.rank(c, paths.task)
-    let res = iv.pack.build(paths.task, paths.budget, source_name, display, statuses, ranked)
+    let question_mode = !paths.question.is_empty()
+    let ranked = if question_mode {
+        iv.rank.rank_question(c, paths.question)
+    } else {
+        iv.rank.rank(c, paths.task)
+    }
+    let res = if question_mode {
+        iv.pack.build_question(paths.question, paths.budget, source_name, display, statuses, ranked)
+    } else {
+        iv.pack.build(paths.task, paths.budget, source_name, display, statuses, ranked)
+    }
     let code = write_pack(res, paths.out_dir)?
     if code != 0 {
         std.sys.Stdio.eprintln("iv: refusing to write pack: output failed safety check")
@@ -124,7 +142,11 @@ pub fn run_drip(d: iv.args.DripArgs) -> u8 needs { std.sys.Env, std.sys.Stdio, s
         "not found"
     }
     std.sys.Stdio.write_out("iv: wrote ${paths.out_dir}/context-pack.md and ${paths.out_dir}/context-pack.json\n")?
-    std.sys.Stdio.write_out("  task: ${pack.task} (${found})\n")?
+    if question_mode {
+        std.sys.Stdio.write_out("  question: ${pack.task} (question mode)\n")?
+    } else {
+        std.sys.Stdio.write_out("  task: ${pack.task} (${found})\n")?
+    }
     std.sys.Stdio.write_out("  facts: ${pack.stats.included} included, ${pack.stats.omitted} omitted of ${pack.stats.candidates}\n")?
     std.sys.Stdio.write_out("  budget: ${pack.budget} tokens; estimated ${pack.estimated_tokens} tokens (${pack.pack_bytes} bytes)\n")?
     std.sys.Stdio.write_out("  sources: ${ok} ok, ${empty} empty, ${partial} partial, ${unavailable} unavailable\n")?

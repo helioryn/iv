@@ -363,6 +363,141 @@ pub fn build(task_id: str, budget: u64, source_name: str, source_display: str, s
     finish(task_id, budget, source_name, source_display, statuses, ctx, marker_facts, notes, marker, true)
 }
 
+priv fn compose_question(qid: str, question: str, budget: u64, used: u64, facts: Vec<iv.model.Fact>, statuses: Vec<iv.model.SourceStatus>, notes: Vec<str>) -> str {
+    let md = ""
+    md.push("# IV context pack — ${qid}\n")
+    md.push("Question: ${question}\n")
+    md.push("Budget: ${budget} tokens · Used: ${used} tokens (estimated ceil(bytes/4))\n")
+    let counts = source_counts(statuses)
+    md.push("Sources: ${counts.0} ok, ${counts.1} empty, ${counts.2} partial, ${counts.3} unavailable\n")
+    for i in 0..notes.len() {
+        md.push("Note: ${notes[i]}\n")
+    }
+    md.push("\n")
+
+    let order = kinds()
+    for g in 0..order.len() {
+        let kind = order[g].clone()
+        let count: u64 = 0
+        for i in 0..facts.len() {
+            if facts[i].included && facts[i].kind == kind {
+                count += 1
+            }
+        }
+        if count == 0 {
+            continue
+        }
+        md.push("## ${kind}\n\n")
+        for i in 0..facts.len() {
+            if facts[i].included && facts[i].kind == kind {
+                md.push(iv.rank.fact_block(facts[i].clone()))
+                md.push("\n")
+            }
+        }
+    }
+
+    let stats = stats_for(facts)
+    md.push("## omitted\n\n")
+    md.push("Omitted: ${stats.omitted} (budget ${stats.omit_budget}, lower_score ${stats.omit_lower_score}, duplicate ${stats.omit_duplicate}, excluded_unnecessary ${stats.omit_excluded_unnecessary}, unknown_task ${stats.omit_unknown_task})\n")
+    md
+}
+
+/// Render the full question-mode markdown pack, iterating the `Used:` number to a fixed point.
+priv fn render_question_full(qid: str, question: str, budget: u64, facts: Vec<iv.model.Fact>, statuses: Vec<iv.model.SourceStatus>, notes: Vec<str>) -> str {
+    let t = compose_question(qid, question, budget, 0, facts, statuses, notes)
+    loop (i: u64 = 0, text: str = t, used: u64 = 0) {
+        let est = iv.rank.estimate_tokens(text.len())
+        if est == used || i >= 8 {
+            break text
+        }
+        let next = compose_question(qid, question, budget, est, facts, statuses, notes)
+        continue(i + 1, next, est)
+    }
+}
+
+priv fn minimal_marker_question(qid: str, budget: u64) -> str {
+    "# IV context pack — ${qid}\nbudget too small: ${budget} tokens cannot fit the pack header\n"
+}
+
+/// Build the context pack and markdown for one question and token budget (question mode).
+/// The pack's `task` field carries the stable `Q-…` id, `task_title` the sanitized question and
+/// `task_found` stays false (no task file is targeted). Selection mirrors task mode: strict rank
+/// order within the markdown budget, first misfit `budget`, later positives `lower_score`;
+/// zero-score candidates keep `excluded_unnecessary` and duplicates keep `duplicate`.
+/// Deterministic.
+pub fn build_question(question: str, budget: u64, source_name: str, source_display: str, statuses_in: Vec<iv.model.SourceStatus>, ranked: iv.rank.Ranked) -> DripResult {
+    let ctx = ranked.ctx.clone()
+    let qid = ctx.id.clone()
+    let shown = iv.model.excerpt(ctx.title, 200)
+    let statuses = adjust_statuses(statuses_in, ranked.dropped_receipt, ranked.dropped_empty)
+    let base_notes: Vec<str> = []
+    base_notes.push("question mode: facts ranked by keyword overlap with the question; no task file targeted")
+    let task_dropped = ranked.dropped_receipt + ranked.dropped_empty
+    if task_dropped > 0 {
+        base_notes.push("${task_dropped} task candidate(s) dropped (${iv.model.drop_reason(ranked.dropped_receipt, ranked.dropped_empty)})")
+    }
+    if ranked.facts.len() == 0 {
+        let counts = source_counts(statuses)
+        if counts.3 == statuses.len() && statuses.len() > 0 {
+            base_notes.push("source root unavailable; no facts ingested")
+        } else {
+            base_notes.push("no facts ingested")
+        }
+    }
+
+    let facts = ranked.facts.clone()
+    let eligible: Vec<u64> = []
+    for i in 0..facts.len() {
+        if facts[i].omitted_reason == "" {
+            eligible.push(i)
+        }
+    }
+    if eligible.len() == 0 && ranked.facts.len() > 0 {
+        base_notes.push("no facts matched the question")
+    }
+
+    let included_count: u64 = 0
+    while included_count < eligible.len() {
+        let trial = facts.clone()
+        apply_states(mut trial, eligible, included_count + 1, false, 0)
+        let md_try = render_question_full(qid, shown, budget, trial, statuses, base_notes)
+        if iv.rank.estimate_tokens(md_try.len()) <= budget {
+            included_count += 1
+        } else {
+            break
+        }
+    }
+
+    let final_facts = facts.clone()
+    let cutoff = included_count < eligible.len()
+    apply_states(mut final_facts, eligible, included_count, cutoff, included_count)
+
+    let notes = base_notes
+    let budget_too_small = cutoff && included_count == 0 && eligible.len() > 0
+    if budget_too_small {
+        notes.push("budget too small: no fact fits within ${budget} tokens")
+    }
+    let md = render_question_full(qid, shown, budget, final_facts, statuses, notes)
+
+    while iv.rank.estimate_tokens(md.len()) > budget && included_count > 0 {
+        included_count -= 1
+        let shot = facts.clone()
+        apply_states(mut shot, eligible, included_count, true, included_count)
+        final_facts = shot
+        md = render_question_full(qid, shown, budget, final_facts, statuses, notes)
+    }
+
+    if iv.rank.estimate_tokens(md.len()) <= budget {
+        return finish(qid, budget, source_name, source_display, statuses, ctx, final_facts, notes, md, budget_too_small)
+    }
+
+    let marker_facts = facts
+    mark_all_eligible_budget(mut marker_facts, eligible)
+    notes.push("budget too small: minimal pack emitted")
+    let marker = minimal_marker_question(qid, budget)
+    finish(qid, budget, source_name, source_display, statuses, ctx, marker_facts, notes, marker, true)
+}
+
 priv fn mark_all_unknown_to_budget(mut facts: Vec<iv.model.Fact>) {
     for i in 0..facts.len() {
         if facts[i].omitted_reason == "unknown_task" {

@@ -1,6 +1,6 @@
-/// Privacy boundary for everything IV emits: home paths become `~/...`, session ids,
-/// credential-like tokens/assignments, email addresses and phone-like numbers are redacted,
-/// receipts are source-relative.
+/// Privacy boundary for everything IV emits: home paths (POSIX and Windows) become `~/...`,
+/// session ids, JWTs, credential-like tokens/assignments, email addresses and phone-like
+/// numbers are redacted, raw control bytes are stripped, receipts are source-relative.
 namespace iv.sanitize
 
 priv fn find_opt_from(s: str, needle: str, from: u64) -> Option<u64> {
@@ -64,6 +64,195 @@ priv fn scrub_home_paths(text: str) -> str {
     }
     out.push(rest)
     out
+}
+
+priv fn is_path_sep(b: u8) -> bool {
+    b == '\\' || b == '/'
+}
+
+/// End index just past a path separator at `pos`: `/`, `\`, or a doubled `\\` (the JSON-escaped
+/// form, so serialized JSON is matched the same way). `.None` when `pos` is not at a separator.
+priv fn sep_end(s: str, pos: u64) -> Option<u64> {
+    if pos >= s.len() {
+        return .None
+    }
+    let b = s.byte(pos)
+    if b == '/' {
+        return .Some(pos + 1)
+    }
+    if b == '\\' {
+        if pos + 1 < s.len() && s.byte(pos + 1) == '\\' {
+            return .Some(pos + 2)
+        }
+        return .Some(pos + 1)
+    }
+    .None
+}
+
+/// Match a Windows home path at `pos`: `<drive>:<sep>Users<sep><user>` with either separator
+/// style, any drive letter and `Users` in any case. On a match, returns the index where the
+/// kept remainder starts: just past the separator after the user name, or at the user name
+/// itself when no separator follows (mirroring `scrub_home_paths`, which keeps a bare
+/// `/home/<user>` as `~/<user>`).
+priv fn win_home_match(s: str, pos: u64) -> Option<u64> {
+    let n = s.len()
+    if pos + 3 > n || !is_alpha_byte(s.byte(pos)) || s.byte(pos + 1) != ':' {
+        return .None
+    }
+    if sep_end(s, pos + 2) is .Some(users_at) {
+        if users_at + 5 <= n {
+            let want = "users"
+            let ok = true
+            for k in 0..5 {
+                let c = s.byte(users_at + k)
+                let lc = if c >= 'A' && c <= 'Z' { c + 32 } else { c }
+                if lc != want.byte(k) {
+                    ok = false
+                }
+            }
+            if ok {
+                if sep_end(s, users_at + 5) is .Some(user_start) {
+                    let j = user_start
+                    while j < n && !is_path_sep(s.byte(j)) {
+                        j += 1
+                    }
+                    if j < n {
+                        if sep_end(s, j) is .Some(e) {
+                            return .Some(e)
+                        }
+                    }
+                    return .Some(user_start)
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Case-insensitive match of the literal `users` (5 bytes) at `at`.
+priv fn users_at(s: str, at: u64) -> bool {
+    if at + 5 > s.len() {
+        return false
+    }
+    let want = "users"
+    for k in 0..5 {
+        let c = s.byte(at + k)
+        let lc = if c >= 'A' && c <= 'Z' { c + 32 } else { c }
+        if lc != want.byte(k) {
+            return false
+        }
+    }
+    true
+}
+
+/// End index just past a UNC leading separator run at `pos`: `\\` or `//`, or the doubled
+/// `\\\\` / `////` of the JSON-escaped form. `.None` when `pos` does not start such a run
+/// (a lone separator, or a run of three or five-plus, is not a UNC prefix).
+priv fn unc_prefix_end(s: str, pos: u64) -> Option<u64> {
+    let n = s.len()
+    if pos + 1 >= n {
+        return .None
+    }
+    let b = s.byte(pos)
+    if b != '\\' && b != '/' {
+        return .None
+    }
+    if s.byte(pos + 1) != b {
+        return .None
+    }
+    if pos + 3 < n && s.byte(pos + 2) == b && s.byte(pos + 3) == b {
+        if pos + 4 < n && s.byte(pos + 4) == b {
+            return .None
+        }
+        return .Some(pos + 4)
+    }
+    if pos + 2 < n && s.byte(pos + 2) == b {
+        return .None
+    }
+    .Some(pos + 2)
+}
+
+/// Match a UNC home path at `pos`: `<lead><server><sep>Users<sep><user>` where `<lead>` is
+/// `\\`, `//` or the JSON-escaped doubled form, the separators after it are either style (a
+/// separator may itself be doubled in escaped text), and `Users` is any case. Returns the
+/// same resume index contract as `win_home_match`: just past the separator after the user
+/// name, or at the user name itself when no separator follows. A prefix directly after a
+/// word character, `:` or a separator is not a UNC start, so URLs such as
+/// `https://host/path` never match. UNC shares without a `Users\<user>` component (e.g.
+/// `\\<server>\public\docs`) carry no personal component and do not match.
+priv fn unc_home_match(s: str, pos: u64) -> Option<u64> {
+    let n = s.len()
+    if pos > 0 {
+        let prev = s.byte(pos - 1)
+        if is_wordish(prev) || prev == ':' || prev == '\\' || prev == '/' {
+            return .None
+        }
+    }
+    if unc_prefix_end(s, pos) is .Some(server_start) {
+        let j = server_start
+        while j < n && !is_path_sep(s.byte(j)) {
+            j += 1
+        }
+        if j == server_start {
+            return .None
+        }
+        if sep_end(s, j) is .Some(users_pos) {
+            if users_at(s, users_pos) {
+                if sep_end(s, users_pos + 5) is .Some(user_start) {
+                    let k = user_start
+                    while k < n && !is_path_sep(s.byte(k)) {
+                        k += 1
+                    }
+                    if k < n {
+                        if sep_end(s, k) is .Some(e) {
+                            return .Some(e)
+                        }
+                    }
+                    return .Some(user_start)
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Redact Windows home directories: `C:\Users\<user>\...` and UNC
+/// `\\<server>\Users\<user>\...` (either separator style, including the `//` form) become
+/// `~/...` — for UNC paths the server component is dropped together with the user name.
+priv fn scrub_windows_home_paths(text: str) -> str {
+    let out = ""
+    let seg: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let resume = win_home_match(text, i)
+        if resume is .None {
+            resume = unc_home_match(text, i)
+        }
+        match resume {
+            .Some(r) => {
+                out.push(text[seg..i])
+                out.push("~/")
+                seg = r
+                i = r
+            },
+            .None => {
+                i += 1
+            },
+        }
+    }
+    out.push(text[seg..])
+    out
+}
+
+pub fn contains_windows_home_path(text: str) -> bool {
+    let i: u64 = 0
+    while i < text.len() {
+        if win_home_match(text, i) is .Some(_) || unc_home_match(text, i) is .Some(_) {
+            return true
+        }
+        i += 1
+    }
+    false
 }
 
 priv fn tail_has_digit(s: str, start: u64, end: u64) -> bool {
@@ -205,6 +394,98 @@ pub fn contains_session(text: str) -> bool {
         let found = find_opt_from(text, "ses_", from)
         if found is .Some(pos) {
             if session_match_end(text, pos) is .Some(_) {
+                return true
+            }
+            from = pos + 1
+            continue
+        }
+        break
+    }
+    false
+}
+
+// --- JWT redaction ---
+
+priv fn is_base64url_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_'
+}
+
+/// End of a JWT starting at `pos`: three base64url segments joined by `.`, the first starting
+/// with `eyJ` (the base64url encoding of `{"`), each segment at least 4 chars, starting on a
+/// token boundary. Ordinary dotted strings (versions, file names) do not match.
+priv fn jwt_match_end(s: str, pos: u64) -> Option<u64> {
+    let n = s.len()
+    if pos + 3 > n {
+        return .None
+    }
+    if s.byte(pos) != 'e' || s.byte(pos + 1) != 'y' || s.byte(pos + 2) != 'J' {
+        return .None
+    }
+    if pos > 0 {
+        let prev = s.byte(pos - 1)
+        if is_wordish(prev) || prev == '-' || prev == '.' {
+            return .None
+        }
+    }
+    let i = pos
+    while i < n && is_base64url_byte(s.byte(i)) {
+        i += 1
+    }
+    if i - pos < 4 || i >= n || s.byte(i) != '.' {
+        return .None
+    }
+    i += 1
+    let seg2 = i
+    while i < n && is_base64url_byte(s.byte(i)) {
+        i += 1
+    }
+    if i - seg2 < 4 || i >= n || s.byte(i) != '.' {
+        return .None
+    }
+    i += 1
+    let seg3 = i
+    while i < n && is_base64url_byte(s.byte(i)) {
+        i += 1
+    }
+    if i - seg3 < 4 {
+        return .None
+    }
+    .Some(i)
+}
+
+/// Replace every JWT-shaped token with `[redacted]`.
+priv fn redact_jwts(text: str) -> str {
+    let out = ""
+    let seg: u64 = 0
+    let from: u64 = 0
+    loop {
+        let found = find_opt_from(text, "eyJ", from)
+        if found is .Some(pos) {
+            match jwt_match_end(text, pos) {
+                .Some(end) => {
+                    out.push(text[seg..pos])
+                    out.push("[redacted]")
+                    seg = end
+                    from = end
+                },
+                .None => {
+                    from = pos + 1
+                },
+            }
+            continue
+        }
+        break
+    }
+    out.push(text[seg..])
+    out
+}
+
+pub fn contains_jwt(text: str) -> bool {
+    let from: u64 = 0
+    loop {
+        let found = find_opt_from(text, "eyJ", from)
+        if found is .Some(pos) {
+            if jwt_match_end(text, pos) is .Some(_) {
                 return true
             }
             from = pos + 1
@@ -801,11 +1082,30 @@ priv fn has_token_prefix(text: str, prefix_lower: str) -> bool {
     false
 }
 
-/// Scrub a piece of source text for output: home paths, session ids, emails, phone-like numbers,
-/// credential-like token prefixes and key/value assignments.
+/// Remove C0 control bytes other than tab/newline/carriage return (and DEL): they carry
+/// terminal escape sequences and other invisible payloads and must never reach emitted
+/// markdown or JSON. Printable and non-ASCII bytes are preserved unchanged.
+priv fn strip_control_bytes(text: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(text.len())
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        let control = (c < 32 && c != 9 && c != 10 && c != 13) || c == 127
+        if !control {
+            b.push_byte(c)
+        }
+    }
+    b.to_str() ?? text.clone()
+}
+
+/// Scrub a piece of source text for output: control bytes stripped, home paths (POSIX and
+/// Windows), session ids, JWTs, emails, phone-like numbers, credential-like token prefixes
+/// and key/value assignments redacted.
 pub fn scrub(text: str) -> str {
-    let s = scrub_home_paths(text)
+    let s = strip_control_bytes(text)
+    let s = scrub_windows_home_paths(s)
+    let s = scrub_home_paths(s)
     let s = redact_sessions(s)
+    let s = redact_jwts(s)
     let s = redact_emails(s)
     let s = redact_phones(s)
     let s = redact_prefix_ci(s, "bearer ")
@@ -837,13 +1137,20 @@ pub fn is_safe_relative(path: str) -> bool {
     true
 }
 
-/// True when output is free of absolute home paths, session ids, emails, phone-like numbers,
-/// credential-like token prefixes and sensitive key/value assignments.
+/// True when output is free of absolute home paths (POSIX and Windows), session ids, JWTs,
+/// emails, phone-like numbers, credential-like token prefixes and sensitive key/value
+/// assignments.
 pub fn is_safe_output(text: str) -> bool {
     if text.contains("/home/") || text.contains("/Users/") {
         return false
     }
+    if contains_windows_home_path(text) {
+        return false
+    }
     if contains_session(text) {
+        return false
+    }
+    if contains_jwt(text) {
         return false
     }
     if contains_email(text) || contains_phone(text) {
