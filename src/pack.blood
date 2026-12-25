@@ -378,7 +378,7 @@ priv fn finish(task_id: str, budget: u64, source_name: str, source_display: str,
     let pack = iv.model.Pack {
         schema: 1
         generator: "iv 0.1.0"
-        toolchain: "blood 0.0.21"
+        toolchain: iv.model.pack_toolchain()
         task: task_id.clone()
         task_title: iv.model.excerpt(ctx.title, 200)
         task_found: ctx.found
