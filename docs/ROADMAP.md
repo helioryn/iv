@@ -37,6 +37,11 @@ Each slice below is separately owner-gated.
     See `docs/FORMAT.md` "Snapshot (S2-S)".
 - **S3** — agent recipes: session-start context file for OpenCode/Claude Code/Codex (local), optional
   `iv pack --out FILE`; docs + examples.
+  - S3 recipes: **built** (2026-12-25, pending review) — `iv pack` subcommand writes the pack
+    markdown as one session-start recipe file at the exact `--out` path (byte-identical to the
+    drip's `context-pack.md`, behind the same safety gate; an existing target is refused unless
+    `--force`). Per-harness recipes in `docs/recipes/`, worked examples in `examples/recipes/`.
+    See `docs/FORMAT.md` "Recipes (S3)".
 - **S4** — owner review; then decide on MCP/HTTP serving, incremental index, and IV family modules.
 
 ## IV family (ideas under the umbrella — not built yet)

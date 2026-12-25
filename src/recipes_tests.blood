@@ -1,0 +1,249 @@
+// S3 recipe tests: `iv pack` writes the pack markdown as a single session-start recipe
+// file at the exact `--out` path. The recipe content is byte-identical to the
+// `context-pack.md` the same inputs drip (no framing added); the write passes the same
+// safety gate as `iv drip`; an existing target is refused without `--force`. The three
+// harness recipes from `docs/recipes/` (OpenCode -> AGENTS.md, Claude Code -> CLAUDE.md,
+// Codex -> AGENTS.md) are exercised as shapes against the fixture studio.
+namespace iv.tests_recipes
+
+fn fixture(rel: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text(rel)?
+}
+
+priv fn seed(root: str, files: Vec<str>, texts: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for i in 0..files.len() {
+        let rel = files[i].clone()
+        let cut: u64 = 0
+        for k in 0..rel.len() {
+            if rel.byte(k) == '/' {
+                cut = k
+            }
+        }
+        if cut > 0 {
+            std.sys.Fs.make_dir_all("${root}/${rel[..cut]}")?
+        }
+        std.sys.write_text("${root}/${rel}", texts[i].clone())?
+    }
+}
+
+priv fn exists(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+}
+
+fn recipe_files() -> Vec<str> {
+    [
+        "work/tasks/T-20260115-001.md",
+        "work/tasks/T-20260115-002.md",
+        "work/knowledge/alpha-notes.md",
+        "docs/guide.md",
+    ]
+}
+
+fn read_texts(files: Vec<str>) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let v: Vec<str> = []
+    for i in 0..files.len() {
+        v.push(fixture("fixtures/studio/${files[i]}")?)
+    }
+    v
+}
+
+/// Same collect + rank + build as `main.run_pack` in task mode (MemFs-safe, no git probe).
+priv fn build_from(source: str, task: str, budget: u64) -> iv.pack.DripResult needs { std.sys.Fs } {
+    let c = iv.collect.collect_local(source, "/home/test")
+    let display = c.display.clone()
+    let statuses = c.statuses.clone()
+    let source_name = iv.textutil.basename(source)
+    let ranked = iv.rank.rank(c, task)
+    iv.pack.build(task, budget, source_name, display, statuses, ranked, false)
+}
+
+priv fn run_pack_offline(source: str, task: str, budget: u64, target: str, force: bool) -> u8 needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad } {
+    let res = build_from(source, task, budget)
+    iv.write_pack_file(res, target, force)?
+}
+
+/// Same pipeline as `main.run_pack` in question mode (MemFs-safe).
+priv fn run_pack_question_offline(source: str, question: str, budget: u64, target: str, force: bool) -> u8 needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad } {
+    let c = iv.collect.collect_local(source, "/home/test")
+    let display = c.display.clone()
+    let statuses = c.statuses.clone()
+    let source_name = iv.textutil.basename(source)
+    let ranked = iv.rank.rank_question(c, question)
+    let res = iv.pack.build_question(question, budget, source_name, display, statuses, ranked, false)
+    iv.write_pack_file(res, target, force)?
+}
+
+/// One harness recipe shape: seed the fixture studio at `root`, write the recipe into a
+/// separate project tree at `proj`/`name`, and assert the file is exactly the pack
+/// markdown for the same inputs and that no pack pair or snapshot appeared next to it.
+/// (The target lives outside the source tree here so the comparison build re-reads the
+/// same source; a recipe written into the source tree is itself an ingestible project
+/// doc on the next run — see docs/FORMAT.md "Recipes (S3)".)
+priv fn check_recipe(root: str, proj: str, name: str, files: Vec<str>, texts: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, std.Malformed } {
+    seed(root, files, texts)?
+    let target = "${proj}/${name}"
+    let code = run_pack_offline(root, "T-20260115-001", 4000, target, false)?
+    assert code == 0
+    assert exists(target)
+    let content = std.sys.Fs.read_text(target)?
+    let res = build_from(root, "T-20260115-001", 4000)
+    assert content == res.markdown
+    assert content.contains("# IV context pack — T-20260115-001")
+    assert iv.sanitize.is_safe_output(content)
+    assert !exists("${proj}/context-pack.md")
+    assert !exists("${proj}/context-pack.json")
+    assert !exists("${proj}/snapshot.json")
+}
+
+test "cli parses pack arguments" {
+    let args: Vec<str> = ["pack", "--task", "T-20260115-001", "--budget", "900", "--out", "AGENTS.md", "--source", "/studio"]
+    let cmd = cli.parse<iv.args.Command>(args)?
+    match cmd {
+        iv.args.Command.Pack(p) => {
+            assert p.task == "T-20260115-001"
+            assert p.question == ""
+            assert p.budget == "900"
+            assert p.out == "AGENTS.md"
+            assert p.source == "/studio"
+            assert !p.force
+        },
+        iv.args.Command.Drip(_) => { assert false },
+    }
+}
+
+test "cli parses pack question mode, --force and defaults" {
+    let args: Vec<str> = ["pack", "--question", "How does the drip rank facts?", "--budget", "900", "--out", "CLAUDE.md", "--force"]
+    let cmd = cli.parse<iv.args.Command>(args)?
+    match cmd {
+        iv.args.Command.Pack(p) => {
+            assert p.task == ""
+            assert p.question == "How does the drip rank facts?"
+            assert p.budget == "900"
+            assert p.out == "CLAUDE.md"
+            assert p.source == ""
+            assert p.force
+        },
+        iv.args.Command.Drip(_) => { assert false },
+    }
+}
+
+test "recipe: opencode AGENTS.md carries exactly the pack markdown" {
+    let files = recipe_files()
+    let texts = provide { std.sys.Host } { read_texts(files)? }
+    provide { std.sys.MemFs } {
+        check_recipe("/oc-src", "/oc", "AGENTS.md", files, texts)?
+    }
+}
+
+test "recipe: claude code CLAUDE.md carries exactly the pack markdown" {
+    let files = recipe_files()
+    let texts = provide { std.sys.Host } { read_texts(files)? }
+    provide { std.sys.MemFs } {
+        check_recipe("/cc-src", "/cc", "CLAUDE.md", files, texts)?
+    }
+}
+
+test "recipe: codex AGENTS.md carries exactly the pack markdown" {
+    let files = recipe_files()
+    let texts = provide { std.sys.Host } { read_texts(files)? }
+    provide { std.sys.MemFs } {
+        check_recipe("/cx-src", "/cx", "AGENTS.md", files, texts)?
+    }
+}
+
+test "recipe: question mode writes a question pack as the recipe file" {
+    let files = recipe_files()
+    let texts = provide { std.sys.Host } { read_texts(files)? }
+    provide { std.sys.MemFs } {
+        seed("/qr-src", files, texts)?
+        let q = "How does the context drip rank receipt-backed facts?"
+        let code = run_pack_question_offline("/qr-src", q, 4000, "/qr/CLAUDE.md", false)?
+        assert code == 0
+        let content = std.sys.Fs.read_text("/qr/CLAUDE.md")?
+        let qid = iv.rank.question_id(q)
+        assert content.contains("# IV context pack — ${qid}")
+        assert content.contains("Question: how does the context drip rank receipt-backed facts?")
+        assert iv.sanitize.is_safe_output(content)
+    }
+}
+
+test "recipe: existing target is refused without --force and overwritten with it" {
+    let files = recipe_files()
+    let texts = provide { std.sys.Host } { read_texts(files)? }
+    provide { std.sys.MemFs } {
+        seed("/ow-src", files, texts)?
+        let first = run_pack_offline("/ow-src", "T-20260115-001", 4000, "/ow/AGENTS.md", false)?
+        assert first == 0
+        let before = std.sys.Fs.read_text("/ow/AGENTS.md")?
+        // Second write without force: refused (code 2), file untouched.
+        let refused = run_pack_offline("/ow-src", "T-20260115-001", 1200, "/ow/AGENTS.md", false)?
+        assert refused == 2
+        assert std.sys.Fs.read_text("/ow/AGENTS.md")? == before
+        // With force: overwritten with the new budget's pack.
+        let forced = run_pack_offline("/ow-src", "T-20260115-001", 1200, "/ow/AGENTS.md", true)?
+        assert forced == 0
+        let after = std.sys.Fs.read_text("/ow/AGENTS.md")?
+        let res = build_from("/ow-src", "T-20260115-001", 1200)
+        assert after == res.markdown
+        assert after != before
+    }
+}
+
+test "recipe: a leaked secret fails the gate and writes nothing" {
+    let files = recipe_files()
+    let texts = provide { std.sys.Host } { read_texts(files)? }
+    provide { std.sys.MemFs } {
+        seed("/gate", files, texts)?
+        let res = build_from("/gate", "T-20260115-001", 4000)
+        // Leak in the rendered markdown.
+        let bad_md = iv.pack.DripResult { pack: res.pack.clone(), markdown: "${res.markdown}\nPASSWORD=hunter2\n", explain: Option.None }
+        assert iv.write_pack_file(bad_md, "/gate/AGENTS.md", false)? == 1
+        assert !exists("/gate/AGENTS.md")
+        // Leak in a fact's text (gate checks content fields, not just the stream).
+        let bad_pack = res.pack.clone()
+        bad_pack.facts[0].text = "PASSWORD=hunter2"
+        let bad_fact = iv.pack.DripResult { pack: bad_pack, markdown: res.markdown.clone(), explain: Option.None }
+        assert iv.write_pack_file(bad_fact, "/gate/CLAUDE.md", false)? == 1
+        assert !exists("/gate/CLAUDE.md")
+        // The clean result still writes.
+        assert iv.write_pack_file(res, "/gate/AGENTS.md", false)? == 0
+        assert exists("/gate/AGENTS.md")
+    }
+}
+
+test "recipe: hostile source content is redacted in the written recipe" {
+    let files: Vec<str> = ["work/tasks/T-20260115-001.md", "work/notes/hostile.md"]
+    let texts: Vec<str> = [
+        "# T-20260115-001 — Fixture context drip: build the receipt-backed context pack\n\n- **Status:** in progress\n\n## Request\n\nBuild the drip.\n",
+        "# Hostile note\n\nThe drip ranking uses PASSWORD=hunter2 and reads /Users/btaylor/secret and C:\\Users\\btaylor\\keys.txt for context.\n",
+    ]
+    provide { std.sys.MemFs } {
+        seed("/hostile", files, texts)?
+        let code = run_pack_offline("/hostile", "T-20260115-001", 6000, "/hostile/AGENTS.md", false)?
+        assert code == 0
+        let content = std.sys.Fs.read_text("/hostile/AGENTS.md")?
+        assert !content.contains("hunter2")
+        assert !content.contains("/Users/btaylor")
+        assert !content.contains("btaylor")
+        assert content.contains("[redacted]")
+        assert iv.sanitize.is_safe_output(content)
+    }
+}
+
+test "recipe: two runs are byte-identical and match the drip pack byte for byte" {
+    let files = recipe_files()
+    let texts = provide { std.sys.Host } { read_texts(files)? }
+    provide { std.sys.MemFs } {
+        seed("/det-src", files, texts)?
+        assert run_pack_offline("/det-src", "T-20260115-001", 4000, "/det/one/AGENTS.md", false)? == 0
+        assert run_pack_offline("/det-src", "T-20260115-001", 4000, "/det/two/AGENTS.md", false)? == 0
+        let a = std.sys.Fs.read_text("/det/one/AGENTS.md")?
+        let b = std.sys.Fs.read_text("/det/two/AGENTS.md")?
+        assert a == b
+        // The same inputs through `iv drip` produce the identical markdown file.
+        let res = build_from("/det-src", "T-20260115-001", 4000)
+        assert iv.write_pack(res, "/det/pack")? == 0
+        let dripped = std.sys.Fs.read_text("/det/pack/context-pack.md")?
+        assert a == dripped
+    }
+}
