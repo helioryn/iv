@@ -30,7 +30,11 @@ Each slice below is separately owner-gated.
     against the same budget) and one additive JSON `explain` object; schema stays 1 and
     default output is byte-identical. This slice also bumps the Blood pin 0.0.21 → 0.0.22.
     See `docs/FORMAT.md` "Explain mode (S2-E)".
-  - S2-S source snapshot: not started (separate slice).
+  - S2-S source snapshot: **built** (2026-12-25, pending review) — opt-in `--snapshot` flag:
+    a third output `snapshot.json` freezing the source evidence each pack was built from
+    (scrubbed cited lines per fact, commit list, cited-file manifest with FNV-1a checksums),
+    behind its own safety gate; pack schema stays 1 and default output is byte-identical.
+    See `docs/FORMAT.md` "Snapshot (S2-S)".
 - **S3** — agent recipes: session-start context file for OpenCode/Claude Code/Codex (local), optional
   `iv pack --out FILE`; docs + examples.
 - **S4** — owner review; then decide on MCP/HTTP serving, incremental index, and IV family modules.

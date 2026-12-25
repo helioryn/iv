@@ -1,6 +1,7 @@
 /// CLI argument definitions: `iv drip (--task <T-id> | --question <text>) --budget <tokens>
-/// [--out DIR] [--source DIR] [--explain]`. Exactly one of `--task` / `--question` selects the
-/// drip mode. `--explain` is opt-in: without it the pack output is unchanged.
+/// [--out DIR] [--source DIR] [--explain] [--snapshot]`. Exactly one of `--task` / `--question`
+/// selects the drip mode. `--explain` and `--snapshot` are opt-in: without them the pack
+/// output is unchanged and no `snapshot.json` is written.
 namespace iv.args
 
 @derive(cli.Command)
@@ -17,6 +18,8 @@ pub struct DripArgs {
     source: str,
     @cli.Command(long: "explain", help: "Add an explain section (selection logic + omitted-fact detail) to the pack")
     explain: bool,
+    @cli.Command(long: "snapshot", help: "Also write snapshot.json: the frozen source evidence the pack was built from")
+    snapshot: bool,
 }
 
 @derive(cli.Command)

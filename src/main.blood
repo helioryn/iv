@@ -6,7 +6,8 @@
 /// `iv drip --question <text> --budget <tokens>` does the same in question mode: the question
 /// is the query context and the pack carries a stable `Q-…` id. Exactly one of `--task` /
 /// `--question` must be given. `--explain` (opt-in) adds the explain section/object (S2-E);
-/// without it the output is unchanged.
+/// `--snapshot` (opt-in, S2-S) additionally writes `snapshot.json`, the frozen source
+/// evidence the pack was built from; without it no snapshot is built or written.
 ///
 /// Exit codes: 0 = pack written (even when empty, unknown task or budget too small);
 /// 1 = runtime / write failure; 2 = CLI usage error.
@@ -93,6 +94,19 @@ pub fn write_pack(res: iv.pack.DripResult, out_dir: str) -> u8 needs { std.sys.F
     0
 }
 
+/// Encode the snapshot JSON (via `iv.snapshot.snapshot_json`), run the snapshot privacy
+/// gate over the serialized stream + content fields + receipts, and only then write
+/// `snapshot.json`. Returns 0 written, 1 refused (nothing written).
+pub fn write_snapshot(snap: iv.snapshot.Snapshot, out_dir: str) -> u8 needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad } {
+    let snap_text = iv.snapshot.snapshot_json(snap)?
+    if !iv.snapshot.snapshot_is_safe(snap, snap_text) {
+        return 1
+    }
+    std.sys.Fs.make_dir_all(out_dir)?
+    std.sys.write_text(std.path.join(out_dir, "snapshot.json"), snap_text)?
+    0
+}
+
 pub fn run_drip(d: iv.args.DripArgs) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.json.Bad } {
     let paths = match resolve_paths(d) {
         .Some(p) => p,
@@ -114,10 +128,34 @@ pub fn run_drip(d: iv.args.DripArgs) -> u8 needs { std.sys.Env, std.sys.Stdio, s
     } else {
         iv.pack.build(paths.task, paths.budget, source_name, display, statuses, ranked, d.explain)
     }
+    // Opt-in snapshot (S2-S): build and gate it BEFORE writing anything, so a snapshot
+    // refusal — like a pack refusal — leaves no files behind. Without `--snapshot` nothing
+    // here runs and the drip is exactly as before.
+    let snap: Option<iv.snapshot.Snapshot> = if d.snapshot {
+        let s = iv.snapshot.build(paths.source, res.pack, question_mode)
+        let snap_text = iv.snapshot.snapshot_json(s)?
+        if !iv.snapshot.snapshot_is_safe(s, snap_text) {
+            std.sys.Stdio.eprintln("iv: refusing to write pack: snapshot failed safety check")
+            return 1
+        }
+        Option.Some(s)
+    } else {
+        Option.None
+    }
     let code = write_pack(res, paths.out_dir)?
     if code != 0 {
         std.sys.Stdio.eprintln("iv: refusing to write pack: output failed safety check")
         return code
+    }
+    match snap {
+        .Some(s) => {
+            let scode = write_snapshot(s, paths.out_dir)?
+            if scode != 0 {
+                std.sys.Stdio.eprintln("iv: refusing to write snapshot: output failed safety check")
+                return scode
+            }
+        },
+        .None => {},
     }
 
     let pack = res.pack.clone()
@@ -151,6 +189,12 @@ pub fn run_drip(d: iv.args.DripArgs) -> u8 needs { std.sys.Env, std.sys.Stdio, s
     std.sys.Stdio.write_out("  facts: ${pack.stats.included} included, ${pack.stats.omitted} omitted of ${pack.stats.candidates}\n")?
     std.sys.Stdio.write_out("  budget: ${pack.budget} tokens; estimated ${pack.estimated_tokens} tokens (${pack.pack_bytes} bytes)\n")?
     std.sys.Stdio.write_out("  sources: ${ok} ok, ${empty} empty, ${partial} partial, ${unavailable} unavailable\n")?
+    match snap {
+        .Some(s) => {
+            std.sys.Stdio.write_out("  snapshot: ${paths.out_dir}/snapshot.json (${s.facts.len()} facts frozen, ${s.files.len()} source files)\n")?
+        },
+        .None => {},
+    }
     if pack.budget_too_small {
         std.sys.Stdio.write_out("  note: budget too small — minimal pack emitted\n")?
     }
