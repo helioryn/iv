@@ -74,6 +74,22 @@ fn parse_ipv6(hex: &str) -> String {
     Ipv6Addr::from(addr).to_string()
 }
 
+pub fn format_endpoint(ip: &str, port: u16, v6: bool) -> String {
+    if v6 {
+        format!("[{}]:{}", ip, port)
+    } else {
+        format!("{}:{}", ip, port)
+    }
+}
+
+pub fn udp_state(code: &str) -> String {
+    if code.eq_ignore_ascii_case("07") {
+        "UNCONNECTED".to_string()
+    } else {
+        tcp_state(code)
+    }
+}
+
 fn parse_addr(s: &str, v6: bool) -> (String, u16) {
     let parts: Vec<&str> = s.split(':').collect();
     if parts.len() != 2 {
@@ -137,7 +153,7 @@ pub fn collect_net() -> Vec<NetConn> {
                 let (lip, lport) = parse_addr(fields[1], v6);
                 let (rip, rport) = parse_addr(fields[2], v6);
                 let state = if proto.starts_with("udp") {
-                    "UNCONNECTED".to_string()
+                    udp_state(fields[3])
                 } else {
                     tcp_state(fields[3])
                 };
@@ -153,8 +169,8 @@ pub fn collect_net() -> Vec<NetConn> {
                 });
                 conns.push(NetConn {
                     protocol: proto.to_string(),
-                    local: format!("{}:{}", lip, lport),
-                    remote: format!("{}:{}", rip, rport),
+                    local: format_endpoint(&lip, lport, v6),
+                    remote: format_endpoint(&rip, rport, v6),
                     state,
                     pid,
                     process,
@@ -218,5 +234,18 @@ mod tests {
         let j = c.to_json_line();
         assert!(j.contains("\"protocol\":\"tcp\""));
         assert!(j.contains("\"state\":\"LISTEN\""));
+    }
+
+    #[test]
+    fn udp_state_mapping() {
+        assert_eq!(udp_state("01"), "ESTABLISHED");
+        assert_eq!(udp_state("07"), "UNCONNECTED");
+    }
+
+    #[test]
+    fn ipv6_endpoint_bracketed() {
+        assert_eq!(format_endpoint("::1", 41717, true), "[::1]:41717");
+        assert_eq!(format_endpoint("::", 0, true), "[::]:0");
+        assert_eq!(format_endpoint("127.0.0.1", 80, false), "127.0.0.1:80");
     }
 }
