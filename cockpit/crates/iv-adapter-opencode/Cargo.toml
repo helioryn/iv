@@ -1,0 +1,10 @@
+[package]
+name = "iv-adapter-opencode"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+iv-adapter = { path = "../iv-adapter" }
+anyhow = { workspace = true }
+serde_json = { workspace = true }
+chrono = { workspace = true }

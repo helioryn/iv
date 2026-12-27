@@ -1,0 +1,19 @@
+[package]
+name = "iv-cockpit-cli"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "iv-cockpit"
+path = "src/main.rs"
+
+[dependencies]
+iv-cockpit-core = { path = "../iv-cockpit-core" }
+iv-adapter = { path = "../iv-adapter" }
+iv-adapter-opencode = { path = "../iv-adapter-opencode" }
+anyhow = { workspace = true }
+chrono = { workspace = true }
+clap = { workspace = true }
+rusqlite = { workspace = true }
+serde_json = { workspace = true }
+uuid = { workspace = true }
