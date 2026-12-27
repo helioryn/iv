@@ -298,7 +298,17 @@ images, archives, binaries, `.map`, `.lock`, …). The 128 KiB size cap applies 
 not size-capped. Receipts never contain absolute paths.
 
 Missing/unreadable inputs are recorded as `SourceStatus` entries with state `ok`, `empty`,
-`partial` or `unavailable`; they never produce invented facts. A reader candidate that cannot be
+`partial` or `unavailable`; they never produce invented facts.
+
+## Incremental index (cache)
+
+`collect_local` keeps a per-file cache in `.iv-index.json` at the source root: for each
+ingested file it stores the relative path, mtime (from `lstat`), size and the parsed
+facts. On a run, a file whose mtime and size match its cache entry reuses the cached
+facts instead of being re-read/re-parsed; changed files are re-parsed and the cache is
+updated; entries for deleted files are dropped. A missing or corrupt cache triggers a
+full rebuild with no error. The cache file is excluded from ingest. Two runs on
+unchanged inputs produce byte-identical output. A reader candidate that cannot be
 kept (invalid receipt or empty excerpt) is **never dropped silently**: drops are counted per
 source, reported in the source status detail as `, N dropped (invalid receipt | empty excerpt)`
 with state `partial` (and for task candidates as a pack `notes` entry). `--task` not found in the

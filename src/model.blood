@@ -115,7 +115,7 @@ pub fn excerpt(raw: str, max: u64) -> str {
 }
 
 /// One unscored fact candidate produced by an ingest reader.
-@derive(Eq)
+@derive(Eq, std.Json)
 pub struct Candidate {
     pub kind: str
     pub text: str

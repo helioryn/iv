@@ -20,3 +20,4 @@ tmp/
 *.pem
 
 .DS_Store
+.iv-index.json
