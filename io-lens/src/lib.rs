@@ -132,6 +132,9 @@ pub fn classify(notify_event: &NotifyEvent) -> Vec<IoEvent> {
     out
 }
 
+pub mod net;
+pub mod proc_io;
+
 pub fn within_depth(root: &std::path::Path, p: &std::path::Path, max_depth: Option<usize>) -> bool {
     let Some(max) = max_depth else { return true; };
     let rel = match p.strip_prefix(root) {

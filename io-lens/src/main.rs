@@ -1,5 +1,7 @@
 use clap::{Parser, Subcommand};
 use iv_io_lens::classify;
+use iv_io_lens::net::{self, NetConn};
+use iv_io_lens::proc_io::{self, ProcIo};
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -30,6 +32,30 @@ enum Commands {
         #[arg(long)]
         depth: Option<usize>,
     },
+    Net {
+        #[arg(long)]
+        json: bool,
+        #[arg(long)]
+        watch: bool,
+        #[arg(long, default_value = "2")]
+        interval: u64,
+        #[arg(long)]
+        pid: Option<u32>,
+        #[arg(long)]
+        state: Option<String>,
+    },
+    Proc {
+        #[arg(long)]
+        json: bool,
+        #[arg(long)]
+        watch: bool,
+        #[arg(long, default_value = "2")]
+        interval: u64,
+        #[arg(long)]
+        pid: Option<u32>,
+        #[arg(long, default_value = "read")]
+        sort: String,
+    },
 }
 
 fn main() {
@@ -46,7 +72,125 @@ fn main() {
                 std::process::exit(1);
             }
         }
+        Commands::Net {
+            json,
+            watch,
+            interval,
+            pid,
+            state,
+        } => {
+            if let Err(e) = run_net(json, watch, interval, pid, state) {
+                eprintln!("error: {}", e);
+                std::process::exit(1);
+            }
+        }
+        Commands::Proc {
+            json,
+            watch,
+            interval,
+            pid,
+            sort,
+        } => {
+            if let Err(e) = run_proc(json, watch, interval, pid, sort) {
+                eprintln!("error: {}", e);
+                std::process::exit(1);
+            }
+        }
     }
+}
+
+fn print_net(conns: &[NetConn], json: bool) {
+    if json {
+        for c in conns {
+            println!("{}", c.to_json_line());
+        }
+    } else {
+        println!(
+            "{:<6} {:<22} {:<22} {:<12} {:<8} PROCESS",
+            "PROTO", "LOCAL", "REMOTE", "STATE", "PID"
+        );
+        for c in conns {
+            println!("{}", c.to_text());
+        }
+    }
+    use std::io::Write;
+    let _ = std::io::stdout().flush();
+}
+
+fn print_proc(list: &[ProcIo], json: bool) {
+    if json {
+        for p in list {
+            println!("{}", p.to_json_line());
+        }
+    } else {
+        println!(
+            "{:<8} {:<20} {:<14} {:<14} {:<8} THREADS",
+            "PID", "NAME", "READ_BYTES", "WRITE_BYTES", "FDS"
+        );
+        for p in list {
+            println!("{}", p.to_text());
+        }
+    }
+    use std::io::Write;
+    let _ = std::io::stdout().flush();
+}
+
+fn run_net(
+    json: bool,
+    watch: bool,
+    interval: u64,
+    pid: Option<u32>,
+    state: Option<String>,
+) -> Result<(), String> {
+    unsafe {
+        libc::signal(libc::SIGINT, handle_sigint as *const () as libc::sighandler_t);
+    }
+    let interval = Duration::from_secs(interval.max(1));
+    loop {
+        let conns = net::collect_net();
+        let conns = net::filter_net(conns, pid, state.as_deref());
+        print_net(&conns, json);
+        if !watch {
+            break;
+        }
+        if SHUTDOWN.load(Ordering::SeqCst) {
+            break;
+        }
+        std::thread::sleep(interval);
+        if SHUTDOWN.load(Ordering::SeqCst) {
+            break;
+        }
+    }
+    Ok(())
+}
+
+fn run_proc(
+    json: bool,
+    watch: bool,
+    interval: u64,
+    pid: Option<u32>,
+    sort: String,
+) -> Result<(), String> {
+    unsafe {
+        libc::signal(libc::SIGINT, handle_sigint as *const () as libc::sighandler_t);
+    }
+    let interval = Duration::from_secs(interval.max(1));
+    loop {
+        let mut list = proc_io::collect_proc(pid);
+        proc_io::sort_proc(&mut list, &sort);
+        print_proc(&list, json);
+        if !watch {
+            break;
+        }
+        if SHUTDOWN.load(Ordering::SeqCst) {
+            break;
+        }
+        std::thread::sleep(interval);
+        if SHUTDOWN.load(Ordering::SeqCst) {
+            break;
+        }
+    }
+    Ok(())
 }
 
 fn run_watch(
