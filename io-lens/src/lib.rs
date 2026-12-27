@@ -134,6 +134,7 @@ pub fn classify(notify_event: &NotifyEvent) -> Vec<IoEvent> {
 
 pub mod net;
 pub mod proc_io;
+pub mod tokens;
 
 pub fn within_depth(root: &std::path::Path, p: &std::path::Path, max_depth: Option<usize>) -> bool {
     let Some(max) = max_depth else { return true; };
