@@ -1,0 +1,408 @@
+/// Tests for the incremental index cache (load/save/find/stat) and its integration
+/// with collect_local (hit/miss/prune/corrupt-or-missing fallback/parity).
+namespace iv.tests_index
+
+fn make_candidate(kind: str, text: str, path: str, line_start: u64, line_end: u64) -> iv.model.Candidate {
+    let reference = if line_end == line_start {
+        "${path}:${line_start}"
+    } else {
+        "${path}:${line_start}-${line_end}"
+    }
+    let receipt = iv.model.Receipt {
+        kind: "file"
+        reference
+        path: path.clone()
+        line_start
+        line_end
+        sha: ""
+    }
+    iv.model.Candidate { kind: kind.clone(), text: text.clone(), receipt, seq: 0 }
+}
+
+fn make_index(move entries: Vec<iv.index.IndexEntry>) -> iv.index.Index {
+    iv.index.Index { entries }
+}
+
+test "index load returns None when cache file is missing" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/studio")?
+        let got = iv.index.load("/studio")
+        match got {
+            .None => assert true,
+            .Some(_) => assert false,
+        }
+    }
+}
+
+test "index load returns None on corrupt json" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/studio")?
+        std.sys.write_text("/studio/.iv-index.json", "{not json at all")?
+        let got = iv.index.load("/studio")
+        match got {
+            .None => assert true,
+            .Some(_) => assert false,
+        }
+    }
+}
+
+test "index save then load roundtrips entries" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/studio")?
+        let c1 = make_candidate("note", "Alpha fact one", "work/notes/a.md", 1, 2)
+        let c2 = make_candidate("doc", "Beta fact two", "docs/guide.md", 3, 3)
+        let e1 = iv.index.IndexEntry {
+            path: "work/notes/a.md"
+            mtime_ns: 123456789
+            size: 42
+            dropped_receipt: 1
+            dropped_empty: 2
+            meta: 0
+            facts: [c1.clone()]
+        }
+        let e2 = iv.index.IndexEntry {
+            path: "docs/guide.md"
+            mtime_ns: 987654321
+            size: 99
+            dropped_receipt: 0
+            dropped_empty: 0
+            meta: 7
+            facts: [c2.clone()]
+        }
+        let idx = make_index([e1, e2])
+        iv.index.save("/studio", idx)
+        let loaded = iv.index.load("/studio")
+        match loaded {
+            .None => assert false,
+            .Some(got) => {
+                assert got.entries.len() == 2
+                assert got.entries[0].path == "work/notes/a.md"
+                assert got.entries[0].mtime_ns == 123456789
+                assert got.entries[0].size == 42
+                assert got.entries[0].dropped_receipt == 1
+                assert got.entries[0].dropped_empty == 2
+                assert got.entries[0].meta == 0
+                assert got.entries[0].facts.len() == 1
+                assert got.entries[0].facts[0].text == "Alpha fact one"
+                assert got.entries[0].facts[0].receipt.reference == "work/notes/a.md:1-2"
+                assert got.entries[1].path == "docs/guide.md"
+                assert got.entries[1].meta == 7
+                assert got.entries[1].facts[0].text == "Beta fact two"
+                assert got.entries[1].facts[0].receipt.reference == "docs/guide.md:3"
+            }
+        }
+    }
+}
+
+test "index find returns matching entry and none for missing" {
+    let e1 = make_candidate("note", "One", "work/notes/a.md", 1, 1)
+    let e2 = make_candidate("note", "Two", "work/notes/b.md", 1, 1)
+    let idx = make_index([
+        iv.index.IndexEntry { path: "work/notes/a.md", mtime_ns: 1, size: 10, dropped_receipt: 0, dropped_empty: 0, meta: 0, facts: [e1] },
+        iv.index.IndexEntry { path: "work/notes/b.md", mtime_ns: 2, size: 20, dropped_receipt: 0, dropped_empty: 0, meta: 0, facts: [e2] },
+    ])
+    match iv.index.find(idx, "work/notes/b.md") {
+        .Some(e) => {
+            assert e.path == "work/notes/b.md"
+            assert e.size == 20
+            assert e.facts[0].text == "Two"
+        }
+        .None => assert false,
+    }
+    match iv.index.find(idx, "work/notes/missing.md") {
+        .None => assert true,
+        .Some(_) => assert false,
+    }
+}
+
+test "index stat returns mtime and size for existing file and none for missing" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/studio/docs")?
+        std.sys.write_text("/studio/docs/hello.md", "hello world")?
+        let st = iv.index.stat("/studio", "docs/hello.md")
+        match st {
+            .Some((mtime_ns, size)) => {
+                assert size == 11
+                // mtime is non-negative; exact value is fs-dependent but must be present
+                assert mtime_ns >= 0
+            }
+            .None => assert false,
+        }
+        let missing = iv.index.stat("/studio", "docs/nope.md")
+        match missing {
+            .None => assert true,
+            .Some(_) => assert false,
+        }
+    }
+}
+
+fn seed_minimal() needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/studio/work/tasks")?
+    std.sys.Fs.make_dir_all("/studio/work/features")?
+    std.sys.Fs.make_dir_all("/studio/work/knowledge")?
+    std.sys.Fs.make_dir_all("/studio/work/notes")?
+    std.sys.Fs.make_dir_all("/studio/docs")?
+    std.sys.write_text("/studio/work/notes/alpha.md", "# Alpha\n\nAlpha original content for cache test.\n")?
+    std.sys.write_text("/studio/docs/guide.md", "# Guide\n\nGuide content stays stable.\n")?
+}
+
+fn has_fact_text(c: iv.collect.Collected, needle: str) -> bool {
+    for i in 0..c.source_facts.len() {
+        if c.source_facts[i].text.contains(needle) {
+            return true
+        }
+    }
+    false
+}
+
+fn has_fact_path(c: iv.collect.Collected, path: str) -> bool {
+    for i in 0..c.source_facts.len() {
+        if c.source_facts[i].receipt.path == path {
+            return true
+        }
+    }
+    false
+}
+
+test "collect cache hit uses cached facts without reparsing source file" {
+    provide { std.sys.MemFs } {
+        seed_minimal()?
+        // Cold run: parses files and writes the cache.
+        let cold = iv.collect.collect_local("/studio", "/home/test")
+        assert cold.available
+        assert has_fact_text(cold, "Alpha original content")
+        assert has_fact_text(cold, "Guide content stays stable")
+
+        // Load the cache written by the cold run and tamper with the alpha note entry.
+        let loaded = iv.index.load("/studio")
+        match loaded {
+            .None => assert false,
+            .Some(idx) => {
+                let tampered: Vec<iv.index.IndexEntry> = []
+                let found = false
+                for i in 0..idx.entries.len() {
+                    let e = idx.entries[i].clone()
+                    if e.path == "work/notes/alpha.md" {
+                        found = true
+                        let sentinel = make_candidate("note", "SENTINEL_CACHED_FACT", "work/notes/alpha.md", 1, 1)
+                        tampered.push(iv.index.IndexEntry {
+                            path: e.path.clone()
+                            mtime_ns: e.mtime_ns
+                            size: e.size
+                            dropped_receipt: e.dropped_receipt
+                            dropped_empty: e.dropped_empty
+                            meta: e.meta
+                            facts: [sentinel]
+                        })
+                    } else {
+                        tampered.push(e)
+                    }
+                }
+                assert found
+                iv.index.save("/studio", iv.index.Index { entries: tampered })
+            }
+        }
+
+        // Warm run: mtime+size unchanged, so collect must reuse the tampered cache entry.
+        let warm = iv.collect.collect_local("/studio", "/home/test")
+        assert warm.available
+        assert has_fact_text(warm, "SENTINEL_CACHED_FACT")
+        assert !has_fact_text(warm, "Alpha original content")
+        // Untampered doc entry is still served (from cache) normally.
+        assert has_fact_text(warm, "Guide content stays stable")
+    }
+}
+
+test "collect cache miss reparses changed file and updates cache" {
+    provide { std.sys.MemFs } {
+        seed_minimal()?
+        let cold = iv.collect.collect_local("/studio", "/home/test")
+        assert has_fact_text(cold, "Alpha original content")
+
+        let before = iv.index.load("/studio")
+        let before_size: u64 = 0
+        match before {
+            .None => assert false,
+            .Some(idx) => {
+                match iv.index.find(idx, "work/notes/alpha.md") {
+                    .Some(e) => { before_size = e.size; },
+                    .None => assert false,
+                }
+            }
+        }
+
+        // Change content (different size) so mtime+size no longer match.
+        std.sys.write_text("/studio/work/notes/alpha.md", "# Alpha\n\nAlpha changed content that is longer than before.\n")?
+
+        let warm = iv.collect.collect_local("/studio", "/home/test")
+        assert warm.available
+        assert has_fact_text(warm, "Alpha changed content that is longer")
+        assert !has_fact_text(warm, "Alpha original content")
+
+        // Cache was updated with the new size/facts.
+        let after = iv.index.load("/studio")
+        match after {
+            .None => assert false,
+            .Some(idx) => {
+                match iv.index.find(idx, "work/notes/alpha.md") {
+                    .None => assert false,
+                    .Some(e) => {
+                        assert e.size != before_size
+                        assert e.facts.len() > 0
+                        let saw_new = false
+                        for i in 0..e.facts.len() {
+                            if e.facts[i].text.contains("Alpha changed content that is longer") {
+                                saw_new = true
+                            }
+                        }
+                        assert saw_new
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "collect prunes deleted file from cache and results" {
+    provide { std.sys.MemFs } {
+        seed_minimal()?
+
+        let cold = iv.collect.collect_local("/studio", "/home/test")
+        assert has_fact_path(cold, "work/notes/alpha.md")
+
+        // Inject a stale cache entry for a file that no longer exists on disk.
+        let loaded = iv.index.load("/studio")
+        match loaded {
+            .None => assert false,
+            .Some(idx) => {
+                let stale = make_candidate("note", "GHOST_FACT_SHOULD_NOT_SURVIVE", "work/notes/ghost.md", 1, 1)
+                let entries: Vec<iv.index.IndexEntry> = []
+                for i in 0..idx.entries.len() {
+                    entries.push(idx.entries[i].clone())
+                }
+                entries.push(iv.index.IndexEntry {
+                    path: "work/notes/ghost.md"
+                    mtime_ns: 1
+                    size: 1
+                    dropped_receipt: 0
+                    dropped_empty: 0
+                    meta: 0
+                    facts: [stale]
+                })
+                iv.index.save("/studio", iv.index.Index { entries })
+            }
+        }
+
+        let warm = iv.collect.collect_local("/studio", "/home/test")
+        assert warm.available
+        assert has_fact_path(warm, "work/notes/alpha.md")
+        assert !has_fact_path(warm, "work/notes/ghost.md")
+        assert !has_fact_text(warm, "GHOST_FACT_SHOULD_NOT_SURVIVE")
+
+        // Pruned from the persisted cache.
+        let after = iv.index.load("/studio")
+        match after {
+            .None => assert false,
+            .Some(idx) => {
+                match iv.index.find(idx, "work/notes/alpha.md") {
+                    .Some(_) => assert true,
+                    .None => assert false,
+                }
+                match iv.index.find(idx, "work/notes/ghost.md") {
+                    .None => assert true,
+                    .Some(_) => assert false,
+                }
+            }
+        }
+    }
+}
+
+test "collect rebuilds from scratch when cache is missing" {
+    provide { std.sys.MemFs } {
+        seed_minimal()?
+        // No .iv-index.json exists: cold rebuild must succeed.
+        let exists: bool = try { std.sys.Fs.exists("/studio/.iv-index.json")? } catch { std.sys.IoError { .. } => false }
+        assert !exists
+
+        let c = iv.collect.collect_local("/studio", "/home/test")
+        assert c.available
+        assert has_fact_text(c, "Alpha original content")
+        assert has_fact_text(c, "Guide content stays stable")
+
+        // Cache was created.
+        let loaded = iv.index.load("/studio")
+        match loaded {
+            .None => assert false,
+            .Some(idx) => assert idx.entries.len() > 0,
+        }
+    }
+}
+
+test "collect rebuilds from scratch when cache is corrupt" {
+    provide { std.sys.MemFs } {
+        seed_minimal()?
+        std.sys.write_text("/studio/.iv-index.json", "<<<this is not json>>>")?
+
+        let c = iv.collect.collect_local("/studio", "/home/test")
+        assert c.available
+        assert has_fact_text(c, "Alpha original content")
+        assert has_fact_text(c, "Guide content stays stable")
+
+        // Corrupt cache was replaced with a valid one.
+        let loaded = iv.index.load("/studio")
+        match loaded {
+            .None => assert false,
+            .Some(idx) => {
+                assert idx.entries.len() > 0
+                // the alpha note is present in the rebuilt cache
+                match iv.index.find(idx, "work/notes/alpha.md") {
+                    .Some(e) => assert e.facts.len() > 0,
+                    .None => assert false,
+                }
+            }
+        }
+    }
+}
+
+fn seed_parity() needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/studio/work/tasks")?
+    std.sys.Fs.make_dir_all("/studio/work/features")?
+    std.sys.Fs.make_dir_all("/studio/work/knowledge")?
+    std.sys.Fs.make_dir_all("/studio/work/notes")?
+    std.sys.Fs.make_dir_all("/studio/docs")?
+    std.sys.write_text("/studio/work/tasks/T-20260115-001.md", "# T-20260115-001 — Alpha task\n\n## Goal\nBuild the alpha feature.\n\n## Links\n- Ledger: L-001\n")?
+    std.sys.write_text("/studio/work/ledger.md", "| id | date | project | owner | status | summary |\n| --- | --- | --- | --- | --- | --- |\n| L-001 | 2026-01-15 | alpha | eng | active | Alpha work started |\n")?
+    std.sys.write_text("/studio/work/decisions.md", "## 2026-01-15 — Alpha decision\n\n- Decision: Use cache.\n- Why: Faster.\n")?
+    std.sys.write_text("/studio/work/features/alpha.md", "# alpha\n\n## Now\n- Build the alpha feature.\n")?
+    std.sys.write_text("/studio/work/knowledge/alpha-notes.md", "# Alpha notes\n\nAlpha knowledge for the cache test.\n")?
+    std.sys.write_text("/studio/work/notes/alpha.md", "# Alpha\n\nAlpha note content.\n")?
+    std.sys.write_text("/studio/docs/guide.md", "# Guide\n\nGuide content.\n")?
+}
+
+test "cold then warm collect produces byte-identical pack output" {
+    provide { std.sys.MemFs } {
+        seed_parity()?
+
+        // Cold run (no .iv-index.json).
+        let c1 = iv.collect.collect_local("/studio", "/home/test")
+        let s1 = c1.statuses.clone()
+        let d1 = c1.display.clone()
+        let r1 = iv.rank.rank(c1, "T-20260115-001")
+        let out1 = iv.pack.build("T-20260115-001", 1200, "studio", d1, s1, r1, false)
+        let j1 = std.json.format_pretty(std.json.encode(out1.pack.clone()))?
+
+        // Warm run (cache present, all mtime+size unchanged).
+        let c2 = iv.collect.collect_local("/studio", "/home/test")
+        let s2 = c2.statuses.clone()
+        let d2 = c2.display.clone()
+        let r2 = iv.rank.rank(c2, "T-20260115-001")
+        let out2 = iv.pack.build("T-20260115-001", 1200, "studio", d2, s2, r2, false)
+        let j2 = std.json.format_pretty(std.json.encode(out2.pack.clone()))?
+
+        assert out1.markdown == out2.markdown
+        assert j1 == j2
+        assert out1.pack == out2.pack
+        assert out1.pack.estimated_tokens <= 1200
+        assert out2.pack.estimated_tokens <= 1200
+    }
+}
