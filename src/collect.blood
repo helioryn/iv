@@ -63,7 +63,7 @@ priv fn read_small(source_dir: str, rel: str) -> Option<str> needs { std.sys.Fs 
     }
     match stat_ok {
         .Ok(true) => read_text_opt(source_dir, rel),
-        _ => .None,
+        _ => Option.None,
     }
 }
 
@@ -214,6 +214,9 @@ pub fn file_allowed(rel: str) -> bool {
     if lower == ".ds_store" {
         return false
     }
+    if name == ".iv-index.json" {
+        return false
+    }
     if excluded_ext(lower) {
         return false
     }
@@ -319,11 +322,26 @@ pub fn collect_local(source_dir: str, home: str) -> Collected needs { std.sys.Fs
     }
     c.available = true
 
+    let idx = match iv.index.load(source_dir) {
+        .Some(i) => i,
+        .None => iv.index.empty(),
+    }
+    let seen: Vec<str> = []
+
     // --- Studio records: ledger ---
-    match read_text_opt(source_dir, "work/ledger.md") {
-        .Some(text) => {
-            let ledger = iv.ledger.parse(text)
-            let batch = iv.ledger.facts(ledger, "work/ledger.md")
+    let ledger_rel = "work/ledger.md"
+    let ledger_stat = iv.index.stat(source_dir, ledger_rel)
+    let ledger_cached: Option<iv.index.IndexEntry> = match ledger_stat {
+        .Some((m, sz)) => match iv.index.find(idx.clone(), ledger_rel) {
+            .Some(e) if e.mtime_ns == m && e.size == sz => Option.Some(e),
+            _ => Option.None,
+        },
+        .None => .None,
+    }
+    match ledger_cached {
+        .Some(e) => {
+            seen.push(ledger_rel)
+            let batch = iv.model.Batch { facts: e.facts.clone(), dropped_receipt: e.dropped_receipt, dropped_empty: e.dropped_empty }
             let n = batch.facts.len()
             let dropped = batch.dropped_receipt + batch.dropped_empty
             add_batch(mut c.source_facts, batch)
@@ -331,31 +349,101 @@ pub fn collect_local(source_dir: str, home: str) -> Collected needs { std.sys.Fs
             let detail = if n == 0 && dropped == 0 {
                 "work/ledger.md has no ledger rows"
             } else {
-                "${n} ledger rows${drop_suffix(batch.dropped_receipt, batch.dropped_empty)}"
+                "${n} ledger rows${drop_suffix(e.dropped_receipt, e.dropped_empty)}"
             }
             push_status(mut c, "ledger", state, detail)
         }
-        .None => push_status(mut c, "ledger", "unavailable", "work/ledger.md not found or unreadable"),
+        .None => match read_text_opt(source_dir, ledger_rel) {
+            .Some(text) => {
+                let ledger = iv.ledger.parse(text)
+                let batch = iv.ledger.facts(ledger, "work/ledger.md")
+                let n = batch.facts.len()
+                let dropped = batch.dropped_receipt + batch.dropped_empty
+                add_batch(mut c.source_facts, batch)
+                let state = state_of(n, 0, dropped)
+                let detail = if n == 0 && dropped == 0 {
+                    "work/ledger.md has no ledger rows"
+                } else {
+                    "${n} ledger rows${drop_suffix(batch.dropped_receipt, batch.dropped_empty)}"
+                }
+                push_status(mut c, "ledger", state, detail)
+                match iv.index.stat(source_dir, ledger_rel) {
+                    .Some((m, sz)) => {
+                        let entry = iv.index.IndexEntry { path: ledger_rel.clone(), mtime_ns: m, size: sz, dropped_receipt: batch.dropped_receipt, dropped_empty: batch.dropped_empty, meta: 0, facts: batch.facts.clone() }
+                        // remove old
+                        let new_entries: Vec<iv.index.IndexEntry> = []
+                        for i in 0..idx.entries.len() {
+                            if idx.entries[i].path != ledger_rel {
+                                new_entries.push(idx.entries[i].clone())
+                            }
+                        }
+                        new_entries.push(entry)
+                        idx.entries = new_entries
+                        seen.push(ledger_rel)
+                    }
+                    .None => {}
+                }
+            }
+            .None => push_status(mut c, "ledger", "unavailable", "work/ledger.md not found or unreadable"),
+        },
     }
 
     // --- Studio records: decisions ---
-    match read_text_opt(source_dir, "work/decisions.md") {
-        .Some(text) => {
-            let entries = iv.decisions.parse(text)
-            let sections = entries.len()
-            let batch = iv.decisions.facts(entries, "work/decisions.md")
+    let dec_rel = "work/decisions.md"
+    let dec_cached: Option<iv.index.IndexEntry> = match iv.index.stat(source_dir, dec_rel) {
+        .Some((m, sz)) => match iv.index.find(idx.clone(), dec_rel) {
+            .Some(e) if e.mtime_ns == m && e.size == sz => Option.Some(e),
+            _ => Option.None,
+        },
+        .None => .None,
+    }
+    match dec_cached {
+        .Some(e) => {
+            seen.push(dec_rel)
+            let batch = iv.model.Batch { facts: e.facts.clone(), dropped_receipt: e.dropped_receipt, dropped_empty: e.dropped_empty }
             let n = batch.facts.len()
             let dropped = batch.dropped_receipt + batch.dropped_empty
             add_batch(mut c.source_facts, batch)
             let state = state_of(n, 0, dropped)
+            let sections = e.meta
             let detail = if n == 0 && dropped == 0 {
                 "work/decisions.md has no sections"
             } else {
-                "${sections} sections, ${n} fact chunks${drop_suffix(batch.dropped_receipt, batch.dropped_empty)}"
+                "${sections} sections, ${n} fact chunks${drop_suffix(e.dropped_receipt, e.dropped_empty)}"
             }
             push_status(mut c, "decisions", state, detail)
         }
-        .None => push_status(mut c, "decisions", "unavailable", "work/decisions.md not found or unreadable"),
+        .None => match read_text_opt(source_dir, dec_rel) {
+            .Some(text) => {
+                let entries = iv.decisions.parse(text)
+                let sections = entries.len()
+                let batch = iv.decisions.facts(entries, "work/decisions.md")
+                let n = batch.facts.len()
+                let dropped = batch.dropped_receipt + batch.dropped_empty
+                add_batch(mut c.source_facts, batch)
+                let state = state_of(n, 0, dropped)
+                let detail = if n == 0 && dropped == 0 {
+                    "work/decisions.md has no sections"
+                } else {
+                    "${sections} sections, ${n} fact chunks${drop_suffix(batch.dropped_receipt, batch.dropped_empty)}"
+                }
+                push_status(mut c, "decisions", state, detail)
+                match iv.index.stat(source_dir, dec_rel) {
+                    .Some((m, sz)) => {
+                        let entry = iv.index.IndexEntry { path: dec_rel.clone(), mtime_ns: m, size: sz, dropped_receipt: batch.dropped_receipt, dropped_empty: batch.dropped_empty, meta: sections, facts: batch.facts.clone() }
+                        let new_entries: Vec<iv.index.IndexEntry> = []
+                        for i in 0..idx.entries.len() {
+                            if idx.entries[i].path != dec_rel { new_entries.push(idx.entries[i].clone()) }
+                        }
+                        new_entries.push(entry)
+                        idx.entries = new_entries
+                        seen.push(dec_rel)
+                    }
+                    .None => {}
+                }
+            }
+            .None => push_status(mut c, "decisions", "unavailable", "work/decisions.md not found or unreadable"),
+        },
     }
 
     // --- Studio records: task files ---
@@ -400,15 +488,43 @@ pub fn collect_local(source_dir: str, home: str) -> Collected needs { std.sys.Fs
                 if !file_allowed(rel) {
                     continue
                 }
-                match read_text_opt(source_dir, rel) {
-                    .Some(text) => {
-                        let batch = iv.features.facts(rel, text)
+                let cached: Option<iv.index.IndexEntry> = match iv.index.stat(source_dir, rel) {
+                    .Some((m, sz)) => match iv.index.find(idx.clone(), rel) {
+                        .Some(e) if e.mtime_ns == m && e.size == sz => Option.Some(e),
+                        _ => Option.None,
+                    },
+                    .None => .None,
+                }
+                match cached {
+                    .Some(e) => {
+                        seen.push(rel)
+                        let batch = iv.model.Batch { facts: e.facts.clone(), dropped_receipt: e.dropped_receipt, dropped_empty: e.dropped_empty }
                         dropped_receipt += batch.dropped_receipt
                         dropped_empty += batch.dropped_empty
                         add_batch(mut facts_all, batch)
                         loaded += 1
                     }
-                    .None => failed += 1,
+                    .None => match read_text_opt(source_dir, rel) {
+                        .Some(text) => {
+                            let batch = iv.features.facts(rel, text)
+                            dropped_receipt += batch.dropped_receipt
+                            dropped_empty += batch.dropped_empty
+                            add_batch(mut facts_all, batch)
+                            loaded += 1
+                            match iv.index.stat(source_dir, rel) {
+                                .Some((m, sz)) => {
+                                    let entry = iv.index.IndexEntry { path: rel.clone(), mtime_ns: m, size: sz, dropped_receipt: batch.dropped_receipt, dropped_empty: batch.dropped_empty, meta: 0, facts: batch.facts.clone() }
+                                    let ne: Vec<iv.index.IndexEntry> = []
+                                    for j in 0..idx.entries.len() { if idx.entries[j].path != rel { ne.push(idx.entries[j].clone()) } }
+                                    ne.push(entry)
+                                    idx.entries = ne
+                                    seen.push(rel)
+                                }
+                                .None => {}
+                            }
+                        }
+                        .None => failed += 1,
+                    },
                 }
             }
             let n = facts_all.len()
@@ -438,15 +554,43 @@ pub fn collect_local(source_dir: str, home: str) -> Collected needs { std.sys.Fs
                 if !file_allowed(rel) {
                     continue
                 }
-                match read_text_opt(source_dir, rel) {
-                    .Some(text) => {
-                        let batch = iv.markdown.facts(rel, text, "knowledge", 10, false)
+                let cached: Option<iv.index.IndexEntry> = match iv.index.stat(source_dir, rel) {
+                    .Some((m, sz)) => match iv.index.find(idx.clone(), rel) {
+                        .Some(e) if e.mtime_ns == m && e.size == sz => Option.Some(e),
+                        _ => Option.None,
+                    },
+                    .None => .None,
+                }
+                match cached {
+                    .Some(e) => {
+                        seen.push(rel)
+                        let batch = iv.model.Batch { facts: e.facts.clone(), dropped_receipt: e.dropped_receipt, dropped_empty: e.dropped_empty }
                         dropped_receipt += batch.dropped_receipt
                         dropped_empty += batch.dropped_empty
                         add_batch(mut facts_all, batch)
                         loaded += 1
                     }
-                    .None => failed += 1,
+                    .None => match read_text_opt(source_dir, rel) {
+                        .Some(text) => {
+                            let batch = iv.markdown.facts(rel, text, "knowledge", 10, false)
+                            dropped_receipt += batch.dropped_receipt
+                            dropped_empty += batch.dropped_empty
+                            add_batch(mut facts_all, batch)
+                            loaded += 1
+                            match iv.index.stat(source_dir, rel) {
+                                .Some((m, sz)) => {
+                                    let entry = iv.index.IndexEntry { path: rel.clone(), mtime_ns: m, size: sz, dropped_receipt: batch.dropped_receipt, dropped_empty: batch.dropped_empty, meta: 0, facts: batch.facts.clone() }
+                                    let ne: Vec<iv.index.IndexEntry> = []
+                                    for j in 0..idx.entries.len() { if idx.entries[j].path != rel { ne.push(idx.entries[j].clone()) } }
+                                    ne.push(entry)
+                                    idx.entries = ne
+                                    seen.push(rel)
+                                }
+                                .None => {}
+                            }
+                        }
+                        .None => failed += 1,
+                    },
                 }
             }
             let n = facts_all.len()
@@ -487,18 +631,47 @@ pub fn collect_local(source_dir: str, home: str) -> Collected needs { std.sys.Fs
             if !rel.ends_with(".md") || is_note_skip(rel) || !file_allowed(rel) {
                 continue
             }
-            match read_small(source_dir, rel) {
-                .Some(text) => {
-                    let left = chunks_cap - chunks
-                    let per_file: u64 = if left < 8 { left } else { 8 }
-                    let batch = iv.markdown.facts(rel, text, "note", per_file, false)
+            let cached: Option<iv.index.IndexEntry> = match iv.index.stat(source_dir, rel) {
+                .Some((m, sz)) => match iv.index.find(idx.clone(), rel) {
+                    .Some(e) if e.mtime_ns == m && e.size == sz => Option.Some(e),
+                    _ => Option.None,
+                },
+                .None => .None,
+            }
+            match cached {
+                .Some(e) => {
+                    seen.push(rel)
+                    let batch = iv.model.Batch { facts: e.facts.clone(), dropped_receipt: e.dropped_receipt, dropped_empty: e.dropped_empty }
                     dropped_receipt += batch.dropped_receipt
                     dropped_empty += batch.dropped_empty
                     chunks += batch.facts.len()
                     files_loaded += 1
                     add_batch(mut c.source_facts, batch)
                 }
-                .None => failed += 1,
+                .None => match read_small(source_dir, rel) {
+                    .Some(text) => {
+                        let left = chunks_cap - chunks
+                        let per_file: u64 = if left < 8 { left } else { 8 }
+                        let batch = iv.markdown.facts(rel, text, "note", per_file, false)
+                        dropped_receipt += batch.dropped_receipt
+                        dropped_empty += batch.dropped_empty
+                        chunks += batch.facts.len()
+                        files_loaded += 1
+                        add_batch(mut c.source_facts, batch)
+                        match iv.index.stat(source_dir, rel) {
+                            .Some((m, sz)) => {
+                                let entry = iv.index.IndexEntry { path: rel.clone(), mtime_ns: m, size: sz, dropped_receipt: batch.dropped_receipt, dropped_empty: batch.dropped_empty, meta: 0, facts: batch.facts.clone() }
+                                let ne: Vec<iv.index.IndexEntry> = []
+                                for j in 0..idx.entries.len() { if idx.entries[j].path != rel { ne.push(idx.entries[j].clone()) } }
+                                ne.push(entry)
+                                idx.entries = ne
+                                seen.push(rel)
+                            }
+                            .None => {}
+                        }
+                    }
+                    .None => failed += 1,
+                },
             }
         }
         let dropped = dropped_receipt + dropped_empty
@@ -537,33 +710,91 @@ pub fn collect_local(source_dir: str, home: str) -> Collected needs { std.sys.Fs
             if docs_files >= docs_files_cap || docs_chunks >= docs_chunks_cap {
                 continue
             }
-            match read_small(source_dir, rel) {
-                .Some(text) => {
-                    let left = docs_chunks_cap - docs_chunks
-                    let per_file: u64 = if left < 6 { left } else { 6 }
-                    let batch = iv.markdown.facts(rel, text, "doc", per_file, false)
+            let cached: Option<iv.index.IndexEntry> = match iv.index.stat(source_dir, rel) {
+                .Some((m, sz)) => match iv.index.find(idx.clone(), rel) {
+                    .Some(e) if e.mtime_ns == m && e.size == sz => Option.Some(e),
+                    _ => Option.None,
+                },
+                .None => .None,
+            }
+            match cached {
+                .Some(e) => {
+                    seen.push(rel)
+                    let batch = iv.model.Batch { facts: e.facts.clone(), dropped_receipt: e.dropped_receipt, dropped_empty: e.dropped_empty }
                     docs_dropped_receipt += batch.dropped_receipt
                     docs_dropped_empty += batch.dropped_empty
                     docs_chunks += batch.facts.len()
                     docs_files += 1
                     add_batch(mut c.source_facts, batch)
                 }
-                .None => docs_failed += 1,
+                .None => match read_small(source_dir, rel) {
+                    .Some(text) => {
+                        let left = docs_chunks_cap - docs_chunks
+                        let per_file: u64 = if left < 6 { left } else { 6 }
+                        let batch = iv.markdown.facts(rel, text, "doc", per_file, false)
+                        docs_dropped_receipt += batch.dropped_receipt
+                        docs_dropped_empty += batch.dropped_empty
+                        docs_chunks += batch.facts.len()
+                        docs_files += 1
+                        add_batch(mut c.source_facts, batch)
+                        match iv.index.stat(source_dir, rel) {
+                            .Some((m, sz)) => {
+                                let entry = iv.index.IndexEntry { path: rel.clone(), mtime_ns: m, size: sz, dropped_receipt: batch.dropped_receipt, dropped_empty: batch.dropped_empty, meta: 0, facts: batch.facts.clone() }
+                                let ne: Vec<iv.index.IndexEntry> = []
+                                for j in 0..idx.entries.len() { if idx.entries[j].path != rel { ne.push(idx.entries[j].clone()) } }
+                                ne.push(entry)
+                                idx.entries = ne
+                                seen.push(rel)
+                            }
+                            .None => {}
+                        }
+                    }
+                    .None => docs_failed += 1,
+                },
             }
         } else {
             if repo_files >= repo_files_cap {
                 continue
             }
-            match read_small(source_dir, rel) {
-                .Some(text) => {
-                    let batch = repo_file_facts(rel, text)
+            let cached: Option<iv.index.IndexEntry> = match iv.index.stat(source_dir, rel) {
+                .Some((m, sz)) => match iv.index.find(idx.clone(), rel) {
+                    .Some(e) if e.mtime_ns == m && e.size == sz => Option.Some(e),
+                    _ => Option.None,
+                },
+                .None => .None,
+            }
+            match cached {
+                .Some(e) => {
+                    seen.push(rel)
+                    let batch = iv.model.Batch { facts: e.facts.clone(), dropped_receipt: e.dropped_receipt, dropped_empty: e.dropped_empty }
                     repo_dropped_receipt += batch.dropped_receipt
                     repo_dropped_empty += batch.dropped_empty
                     repo_facts_total += batch.facts.len()
                     repo_files += 1
                     add_batch(mut c.source_facts, batch)
                 }
-                .None => repo_failed += 1,
+                .None => match read_small(source_dir, rel) {
+                    .Some(text) => {
+                        let batch = repo_file_facts(rel, text)
+                        repo_dropped_receipt += batch.dropped_receipt
+                        repo_dropped_empty += batch.dropped_empty
+                        repo_facts_total += batch.facts.len()
+                        repo_files += 1
+                        add_batch(mut c.source_facts, batch)
+                        match iv.index.stat(source_dir, rel) {
+                            .Some((m, sz)) => {
+                                let entry = iv.index.IndexEntry { path: rel.clone(), mtime_ns: m, size: sz, dropped_receipt: batch.dropped_receipt, dropped_empty: batch.dropped_empty, meta: 0, facts: batch.facts.clone() }
+                                let ne: Vec<iv.index.IndexEntry> = []
+                                for j in 0..idx.entries.len() { if idx.entries[j].path != rel { ne.push(idx.entries[j].clone()) } }
+                                ne.push(entry)
+                                idx.entries = ne
+                                seen.push(rel)
+                            }
+                            .None => {}
+                        }
+                    }
+                    .None => repo_failed += 1,
+                },
             }
         }
     }
@@ -583,6 +814,23 @@ pub fn collect_local(source_dir: str, home: str) -> Collected needs { std.sys.Fs
         "${repo_files} repo files, ${unreadable_part(repo_failed)}${repo_facts_total} facts${drop_suffix(repo_dropped_receipt, repo_dropped_empty)}"
     }
     push_status(mut c, "repo", repo_state, repo_detail)
+
+    // Prune deleted files and persist cache.
+    let pruned: Vec<iv.index.IndexEntry> = []
+    for i in 0..idx.entries.len() {
+        let p = idx.entries[i].path.clone()
+        let found = false
+        for j in 0..seen.len() {
+            if seen[j] == p {
+                found = true
+            }
+        }
+        if found {
+            pruned.push(idx.entries[i].clone())
+        }
+    }
+    idx.entries = pruned
+    iv.index.save(source_dir, idx)
 
     c
 }

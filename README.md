@@ -78,7 +78,8 @@ Layout:
 
 - `package.blood` — Blood manifest (`toolchain: "0.0.22"` pinned, `caps: [.Fs, .Process, .Stdio, .Env]`, zero deps, no network/TLS/crypto).
 - `src/` — `textutil`, `sanitize`, `model`, readers (`ledger`, `decisions`, `tasks`, `features`,
-  `markdown`, `commits`, `collect`), `rank`, `pack`, `args`, `main` + `*_tests.blood`.
+  `markdown`, `commits`, `collect`), `index` (incremental fact cache), `rank`, `pack`, `args`,
+  `main` + `*_tests.blood`.
 - `fixtures/` — synthetic Studio records + `gitlog.txt` for deterministic tests.
 - `examples/T-20261224-177/` — real demo pack built from live Studio records (redacted, committed).
 - `docs/` — `FORMAT.md`, `ROADMAP.md`.
