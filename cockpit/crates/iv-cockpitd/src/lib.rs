@@ -586,6 +586,33 @@ async fn api_worktree_diff(
     }
 }
 
+/// Hold the thread's worktree for a git action, refusing while a session runs there.
+fn hold_worktree(
+    conn: &rusqlite::Connection,
+    id: &str,
+    ctx: &ThreadContext,
+    action: &str,
+) -> Result<Option<iv_cockpit_core::worktree::WorktreeLock>, Box<Response>> {
+    let held = iv_cockpit_core::session::end_stale_sessions(conn)
+        .and_then(|_| iv_cockpit_core::session::running_on(conn, id))
+        .and_then(|running| match running {
+            Some(_) => Err(anyhow::anyhow!("a session is running on this thread")),
+            None => iv_cockpit_core::worktree::WorktreeLock::acquire(Path::new(&ctx.worktree_path)),
+        });
+    held.map_err(|e| {
+        let msg = iv_adapter::redact_text(&e.to_string());
+        let _ = PolicyEngine { conn }.record_audit(
+            Some(id),
+            Some(&ctx.project_id),
+            "user",
+            action,
+            "denied",
+            Some(&msg),
+        );
+        Box::new((StatusCode::CONFLICT, Json(json!({"ok":false,"error":msg}))).into_response())
+    })
+}
+
 async fn api_commit(
     State(state): State<Arc<AppState>>,
     AxumPath(id): AxumPath<String>,
@@ -598,6 +625,7 @@ async fn api_commit(
         )
             .into_response();
     }
+    let _hold;
     let (wpath, default_branch, allowed, reason, decision_id) = {
         let db = state.db.lock().await;
         let ctx = match load_thread_context(&db.conn, &id) {
@@ -609,6 +637,10 @@ async fn api_commit(
                 )
                     .into_response()
             }
+        };
+        _hold = match hold_worktree(&db.conn, &id, &ctx, "commit") {
+            Ok(h) => h,
+            Err(res) => return *res,
         };
         let wt = PathBuf::from(&ctx.worktree_path);
         if let Ok(branch) = WorktreeManager::current_branch(&wt) {
@@ -672,11 +704,13 @@ async fn api_commit(
         }
         Err(e) => {
             let msg = iv_adapter::redact_text(&e.to_string());
-            let status = if msg.contains("default branch") || msg.contains("secret") {
-                StatusCode::FORBIDDEN
-            } else {
-                StatusCode::INTERNAL_SERVER_ERROR
-            };
+            let status =
+                if msg.contains("default branch") || msg.contains("secret") || msg.contains(".iv/")
+                {
+                    StatusCode::FORBIDDEN
+                } else {
+                    StatusCode::INTERNAL_SERVER_ERROR
+                };
             (status, Json(json!({"ok":false,"error":msg}))).into_response()
         }
     }
@@ -721,6 +755,7 @@ async fn api_push(
         )
             .into_response();
     }
+    let _hold;
     let (wpath, default_branch, allowed, reason, decision_id) = {
         let db = state.db.lock().await;
         let ctx = match load_thread_context(&db.conn, &id) {
@@ -732,6 +767,10 @@ async fn api_push(
                 )
                     .into_response()
             }
+        };
+        _hold = match hold_worktree(&db.conn, &id, &ctx, "push") {
+            Ok(h) => h,
+            Err(res) => return *res,
         };
         match authorize_confirmed_action(
             &db.conn,
@@ -784,7 +823,10 @@ async fn api_push(
         }
         Err(e) => {
             let msg = iv_adapter::redact_text(&e.to_string());
-            let status = if msg.contains("force") || msg.contains("default branch") {
+            let status = if msg.contains("force")
+                || msg.contains("default branch")
+                || msg.contains(".iv/")
+            {
                 StatusCode::FORBIDDEN
             } else {
                 StatusCode::INTERNAL_SERVER_ERROR
@@ -834,6 +876,7 @@ async fn api_pr(
         )
             .into_response();
     }
+    let _hold;
     let (wpath, allowed, reason, decision_id) = {
         let db = state.db.lock().await;
         let ctx = match load_thread_context(&db.conn, &id) {
@@ -845,6 +888,10 @@ async fn api_pr(
                 )
                     .into_response()
             }
+        };
+        _hold = match hold_worktree(&db.conn, &id, &ctx, "pr") {
+            Ok(h) => h,
+            Err(res) => return *res,
         };
         match authorize_confirmed_action(&db.conn, &id, &ctx.project_id, "pr", &ctx.permission_mode)
         {

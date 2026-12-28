@@ -338,3 +338,118 @@ fn redact_text_covers_tokens_and_home_paths() {
     assert!(!red.contains("ghp_abcdefghijklmnopqrstuvwxyz1234"));
     assert!(red.contains("[redacted]"));
 }
+
+fn git_out(dir: &std::path::Path, args: &[&str]) -> String {
+    let o = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    String::from_utf8_lossy(&o.stdout).into_owned()
+}
+
+#[test]
+fn git_actions_never_include_iv_files() {
+    let repo = TempDir::new().unwrap();
+    let wts = TempDir::new().unwrap();
+    init_repo(repo.path());
+    let dest = wts.path().join("wt");
+    WorktreeManager::create(repo.path(), &dest, "iv/private", "HEAD").unwrap();
+    std::fs::create_dir_all(dest.join(".iv/packs/r")).unwrap();
+    std::fs::write(dest.join(".iv/packs/r/context-pack.md"), "privatepack").unwrap();
+    std::fs::create_dir_all(dest.join("sub/.iv")).unwrap();
+    std::fs::write(dest.join("sub/.iv/index.json"), "privatepack").unwrap();
+    std::fs::write(dest.join(".iv-index.json"), "privatepack").unwrap();
+    std::fs::write(dest.join("a.txt"), "hello").unwrap();
+    let st = WorktreeManager::status(&dest).unwrap();
+    assert!(!st.untracked.iter().any(|p| p.contains(".iv")));
+    assert!(!WorktreeManager::diff_untracked(&dest)
+        .unwrap()
+        .contains("privatepack"));
+    WorktreeManager::commit(&dest, "add a").unwrap();
+    assert!(!git_out(&dest, &["ls-files"]).contains(".iv"));
+
+    git_out(&dest, &["add", "-f", ".iv/packs/r/context-pack.md"]);
+    std::fs::write(dest.join("b.txt"), "b").unwrap();
+    assert!(!WorktreeManager::diff(&dest, true, None)
+        .unwrap()
+        .contains("privatepack"));
+    assert_eq!(
+        WorktreeManager::diff(&dest, true, Some(".iv/packs/r/context-pack.md")).unwrap(),
+        ""
+    );
+    let err = WorktreeManager::commit(&dest, "add b").unwrap_err();
+    assert!(err.to_string().contains(".iv/"), "{err}");
+
+    git_out(&dest, &["commit", "-qm", "manual"]);
+    let err = WorktreeManager::push(&dest, Some("origin"), None, false).unwrap_err();
+    assert!(err.to_string().contains(".iv/"), "{err}");
+}
+
+#[test]
+fn worktree_lock_is_exclusive() {
+    use iv_cockpit_core::worktree::WorktreeLock;
+    let repo = TempDir::new().unwrap();
+    init_repo(repo.path());
+    let held = WorktreeLock::acquire(repo.path()).unwrap();
+    assert!(held.is_some());
+    assert!(WorktreeLock::acquire(repo.path()).is_err());
+    drop(held);
+    assert!(WorktreeLock::acquire(repo.path()).unwrap().is_some());
+}
+
+#[test]
+fn migrations_apply_to_fresh_and_existing_databases() {
+    use iv_cockpit_core::db::MIGRATIONS;
+    let names = |db: &Database| -> Vec<String> {
+        let mut st = db
+            .conn
+            .prepare("SELECT name FROM schema_migrations ORDER BY name")
+            .unwrap();
+        st.query_map([], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    };
+    let mut all: Vec<String> = MIGRATIONS.iter().map(|(n, _)| n.to_string()).collect();
+    all.sort();
+    assert_eq!(names(&Database::open_in_memory().unwrap()), all);
+
+    // Databases created by main (0001 + 0004) and by each earlier prefix of the list.
+    let mut starts: Vec<Vec<&str>> = vec![vec!["0001_init", "0004_session_owner"]];
+    for n in 1..MIGRATIONS.len() {
+        starts.push(MIGRATIONS[..n].iter().map(|(m, _)| *m).collect());
+    }
+    for start in starts {
+        let t = TempDir::new().unwrap();
+        let path = t.path().join("c.sqlite");
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute(
+            "CREATE TABLE schema_migrations (name TEXT PRIMARY KEY, applied_at TEXT NOT NULL)",
+            [],
+        )
+        .unwrap();
+        for (name, sql) in MIGRATIONS.iter().filter(|(m, _)| start.contains(m)) {
+            conn.execute_batch(sql).unwrap();
+            conn.execute("INSERT INTO schema_migrations VALUES (?1, 't')", [name])
+                .unwrap();
+        }
+        conn.execute(
+            "INSERT INTO project (id,name,path,default_branch) VALUES ('p','p','/x','main')",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+        let db = Database::open(&path).unwrap();
+        assert_eq!(names(&db), all);
+        let n: i64 = db
+            .conn
+            .query_row("SELECT count(*) FROM project", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 1);
+        drop(db);
+        assert_eq!(names(&Database::open(&path).unwrap()), all);
+    }
+}

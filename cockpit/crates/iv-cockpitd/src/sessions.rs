@@ -91,7 +91,8 @@ pub async fn start(
                 let msg = e.to_string();
                 let code = match msg.as_str() {
                     "thread not found" => StatusCode::NOT_FOUND,
-                    "a session is already running on this thread" => StatusCode::CONFLICT,
+                    "a session is already running on this thread"
+                    | "worktree is busy with a session or git action" => StatusCode::CONFLICT,
                     _ => StatusCode::BAD_REQUEST,
                 };
                 return error(code, &msg);
