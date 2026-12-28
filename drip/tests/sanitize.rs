@@ -506,3 +506,13 @@ fn redacted_tail_masks_secrets_across_chunks() {
     );
     assert!(streamed(&words).ends_with("end private key\n"));
 }
+
+#[test]
+fn redacted_tail_strips_terminal_colors() {
+    assert_eq!(
+        streamed("\u{1b}[91m\u{1b}[1mError:\u{1b}[0m bad\n").trim(),
+        "Error:  bad"
+    );
+    let out = streamed("x\u{1b}[1mBEGIN PRIVATE KEY\u{1b}[0m\nMIIEkeymaterial\nEND PRIVATE KEY\n");
+    assert!(!out.contains("keymaterial"), "{out}");
+}

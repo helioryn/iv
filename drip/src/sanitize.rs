@@ -1076,7 +1076,8 @@ impl RedactedTail {
     }
 
     fn keep(&mut self, raw: &str) {
-        self.tail.push_str(&scrub(&mask_multiline_secrets(raw)));
+        let raw = strip_ansi(raw);
+        self.tail.push_str(&scrub(&mask_multiline_secrets(&raw)));
         if self.tail.len() > self.limit {
             let mut cut = self.tail.len() - self.limit;
             while !self.tail.is_char_boundary(cut) {
@@ -1097,7 +1098,7 @@ impl RedactedTail {
             self.skipping = true;
             return;
         };
-        let head = String::from_utf8_lossy(&self.pending[..=nl]).into_owned();
+        let head = strip_ansi(&String::from_utf8_lossy(&self.pending[..=nl]));
         let rest = self.pending[nl + 1..].to_vec();
         let cut = open_secret_start(&head);
         self.keep(&head[..cut]);
@@ -1108,6 +1109,29 @@ impl RedactedTail {
         self.pending = carry.into_bytes();
         self.pending.extend_from_slice(&rest);
     }
+}
+
+/// Replace terminal color and cursor sequences with a space.
+fn strip_ansi(text: &str) -> String {
+    if !text.contains('\u{1b}') {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' && chars.peek() == Some(&'[') {
+            chars.next();
+            while chars
+                .next_if(|c| c.is_ascii_digit() || matches!(c, ';' | '?' | ':'))
+                .is_some()
+            {}
+            chars.next_if(|c| c.is_ascii_alphabetic());
+            out.push(' ');
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// Start of the line holding the earliest multiline secret that may continue past `text`.
