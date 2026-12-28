@@ -91,3 +91,15 @@ npm run test
 ```
 
 No TCP listener beyond loopback; no external assets/CDN in the UI bundle.
+
+## Permission modes and adapters
+
+The cockpit policy engine always applies. Harness CLIs get extra flags only when they
+expose a stable equivalent:
+
+- Claude Code: `--permission-mode default|acceptEdits|auto|plan|bypassPermissions`.
+- Codex: `--sandbox workspace-write|read-only|danger-full-access`. Plan-only maps to
+  `read-only`; Full access maps to `danger-full-access`.
+- OpenCode: `opencode run` has no per-mode flag. Supervised and plan-only omit
+  `--auto`, so permission prompts are rejected. Auto, auto-accept and full access
+  pass `--auto`. Git actions still go through the cockpit policy engine.

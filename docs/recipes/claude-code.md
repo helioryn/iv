@@ -23,6 +23,13 @@ is added or removed. `--source` is read-only; the only file written is the one `
 names. IV never edits Claude Code's own settings or configuration — `CLAUDE.md` is
 written only because this command named it.
 
+## Permission modes
+
+When the cockpit starts Claude Code it passes `--permission-mode` for the thread mode:
+`default` (Supervised), `acceptEdits` (Auto-accept), `auto` (Auto), `plan`
+(Plan-only), `bypassPermissions` (Full access). Git actions still go through the
+cockpit policy engine.
+
 ## Regenerate
 
 Regeneration is explicit and user-invoked. If `CLAUDE.md` already exists, `iv pack`

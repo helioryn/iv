@@ -572,7 +572,7 @@ async fn api_worktree_diff(
     let untracked = q.untracked.as_deref() == Some("true") || q.untracked.as_deref() == Some("1");
     let wt = PathBuf::from(ctx.worktree_path);
     let diff_res = if untracked {
-        WorktreeManager::diff_untracked(&wt)
+        WorktreeManager::diff_untracked(&wt, q.path.as_deref())
     } else {
         WorktreeManager::diff(&wt, staged, q.path.as_deref())
     };
@@ -877,7 +877,7 @@ async fn api_pr(
             .into_response();
     }
     let _hold;
-    let (wpath, allowed, reason, decision_id) = {
+    let (wpath, default_branch, allowed, reason, decision_id) = {
         let db = state.db.lock().await;
         let ctx = match load_thread_context(&db.conn, &id) {
             Some(c) => c,
@@ -895,7 +895,13 @@ async fn api_pr(
         };
         match authorize_confirmed_action(&db.conn, &id, &ctx.project_id, "pr", &ctx.permission_mode)
         {
-            Ok((allowed, reason, decision_id)) => (ctx.worktree_path, allowed, reason, decision_id),
+            Ok((allowed, reason, decision_id)) => (
+                ctx.worktree_path,
+                ctx.default_branch,
+                allowed,
+                reason,
+                decision_id,
+            ),
             Err(e) => {
                 return (
                     StatusCode::INTERNAL_SERVER_ERROR,
@@ -913,7 +919,7 @@ async fn api_pr(
             .into_response();
     }
     let wt = PathBuf::from(wpath);
-    match WorktreeManager::create_pr(&wt, &req.title, &req.body) {
+    match WorktreeManager::create_pr_on(&wt, &req.title, &req.body, Some(&default_branch)) {
         Ok(url) => {
             let db = state.db.lock().await;
             let log = EventLog { conn: &db.conn };

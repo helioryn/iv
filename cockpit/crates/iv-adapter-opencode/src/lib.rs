@@ -36,15 +36,14 @@ impl Adapter for OpenCodeAdapter {
         &self,
         prompt: &str,
         cwd: &std::path::Path,
-        _mode: PermissionMode,
+        mode: PermissionMode,
     ) -> Result<AdapterRun> {
         // Subprocess invocation. We attempt `opencode run` with JSON output if supported;
         // normalize stdout lines as assistant messages. This is a best-effort adapter.
-        let output = Command::new(&self.command)
-            .arg("run")
-            .arg(prompt)
-            .current_dir(cwd)
-            .output()?;
+        let mut cmd = Command::new(&self.command);
+        cmd.arg("run");
+        apply_opencode_mode(&mut cmd, mode);
+        let output = cmd.arg(prompt).current_dir(cwd).output()?;
         let mut events = Vec::new();
         let ts = chrono::Utc::now();
         // stdout lines -> assistant_message
@@ -85,11 +84,13 @@ impl Adapter for OpenCodeAdapter {
         &self,
         prompt: &str,
         cwd: &std::path::Path,
-        _mode: PermissionMode,
+        mode: PermissionMode,
         control: &SessionControl,
     ) -> Result<AdapterRun> {
         let mut cmd = Command::new(&self.command);
-        cmd.arg("run").arg(prompt).current_dir(cwd);
+        cmd.arg("run");
+        apply_opencode_mode(&mut cmd, mode);
+        cmd.arg(prompt).current_dir(cwd);
         run_harness("opencode", cmd, control, |line| {
             let payload =
                 serde_json::from_str(line).unwrap_or_else(|_| serde_json::json!({"text": line}));
@@ -102,6 +103,18 @@ impl Adapter for OpenCodeAdapter {
                 parent_id: None,
             }]
         })
+    }
+}
+
+fn apply_opencode_mode(cmd: &mut Command, mode: PermissionMode) {
+    // `opencode run` rejects permission prompts unless `--auto` is set. Supervised and
+    // plan-only stay without it so asks are refused. Auto, auto-accept and full access
+    // pass `--auto`. OpenCode has no finer CLI mapping for those three modes.
+    match mode {
+        PermissionMode::Auto | PermissionMode::AutoAccept | PermissionMode::FullAccess => {
+            cmd.arg("--auto");
+        }
+        PermissionMode::Supervised | PermissionMode::PlanOnly => {}
     }
 }
 

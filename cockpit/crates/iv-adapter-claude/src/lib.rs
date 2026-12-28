@@ -180,7 +180,7 @@ impl Adapter for ClaudeCodeAdapter {
         &self,
         prompt: &str,
         cwd: &std::path::Path,
-        _mode: PermissionMode,
+        mode: PermissionMode,
     ) -> Result<AdapterRun> {
         let version = self.detect()?;
         if !Self::is_supported_version(&version) {
@@ -190,13 +190,13 @@ impl Adapter for ClaudeCodeAdapter {
             ));
         }
         // Prefer streaming JSON output.
-        let output = Command::new(&self.command)
-            .arg("-p")
+        let mut cmd = Command::new(&self.command);
+        cmd.arg("-p")
             .arg(prompt)
             .arg("--output-format")
-            .arg("stream-json")
-            .current_dir(cwd)
-            .output()?;
+            .arg("stream-json");
+        apply_claude_mode(&mut cmd, mode);
+        let output = cmd.current_dir(cwd).output()?;
         let lines: Vec<String> = String::from_utf8_lossy(&output.stdout)
             .lines()
             .map(|s| s.to_string())
@@ -215,7 +215,7 @@ impl Adapter for ClaudeCodeAdapter {
         &self,
         prompt: &str,
         cwd: &std::path::Path,
-        _mode: PermissionMode,
+        mode: PermissionMode,
         control: &iv_adapter::control::SessionControl,
     ) -> Result<AdapterRun> {
         let version = self.detect()?;
@@ -226,10 +226,17 @@ impl Adapter for ClaudeCodeAdapter {
             ));
         }
         let mut cmd = Command::new(&self.command);
-        cmd.args(["-p", prompt, "--output-format", "stream-json"])
-            .current_dir(cwd);
+        cmd.args(["-p", prompt, "--output-format", "stream-json"]);
+        apply_claude_mode(&mut cmd, mode);
+        cmd.current_dir(cwd);
         iv_adapter::process::run_harness("claude-code", cmd, control, |line| {
             Self::normalize_lines(&[line.to_string()])
         })
+    }
+}
+
+fn apply_claude_mode(cmd: &mut Command, mode: PermissionMode) {
+    if let Some(args) = iv_adapter::permission_cli_args(mode) {
+        cmd.args(args);
     }
 }
