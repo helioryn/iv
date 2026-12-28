@@ -10,7 +10,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 const START_TIMEOUT: Duration = Duration::from_secs(8);
-const STOP_TIMEOUT: Duration = Duration::from_secs(3);
+// Longer than the daemon's own wait for running sessions to stop.
+const STOP_TIMEOUT: Duration = Duration::from_secs(12);
 
 static MANAGED_PID: AtomicU32 = AtomicU32::new(0);
 
@@ -43,6 +44,9 @@ impl DaemonSession {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .env("IV_COCKPITD_EXIT_ON_STDIN_CLOSE", "1");
+        if let Some(iv) = &cfg.iv_bin {
+            cmd.env("IV_BIN", iv);
+        }
         set_parent_death_signal(&mut cmd);
         let mut child = cmd
             .spawn()
@@ -110,7 +114,7 @@ impl DaemonSession {
     }
 
     pub fn shutdown(&mut self) -> Result<()> {
-        // Closing the pipe asks the daemon to exit even if SIGTERM is missed.
+        // Closing the pipe starts the daemon's graceful shutdown, which stops running sessions.
         self.stdin.take();
         if self.child.try_wait()?.is_some() {
             MANAGED_PID.store(0, Ordering::SeqCst);
@@ -129,6 +133,10 @@ impl DaemonSession {
         let _ = self.child.wait();
         MANAGED_PID.store(0, Ordering::SeqCst);
         Ok(())
+    }
+
+    pub fn exit_status(&mut self) -> Option<std::process::ExitStatus> {
+        self.child.try_wait().ok().flatten()
     }
 
     pub fn pid(&self) -> u32 {
@@ -156,7 +164,7 @@ fn read_launch_token(stdout: impl Read + Send + 'static) -> Result<String> {
                 }
             }
             // Drain remaining stdout so the child pipe cannot fill. Never print the token.
-            if !line.contains("token:") {
+            if !line.contains("token:") && !line.contains("#launch=") {
                 eprintln!("iv-cockpitd: {line}");
             }
         }
@@ -246,7 +254,8 @@ fn terminate_child(child: &mut Child) -> Result<()> {
     }
     #[cfg(not(unix))]
     {
-        child.kill()?;
+        // The closed stdin pipe already asked for a graceful shutdown.
+        let _ = child;
         Ok(())
     }
 }

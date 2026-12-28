@@ -50,6 +50,7 @@ fn test_config(home: &Path) -> DesktopConfig {
         iv_home: home.to_path_buf(),
         daemon_bin: daemon_bin(),
         ui_dir: write_ui(home),
+        iv_bin: None,
         updater_enabled: false,
     }
 }
@@ -80,6 +81,7 @@ fn daemon_starts_on_loopback_and_stops() {
 
     let pid = session.pid();
     session.shutdown().unwrap();
+    assert!(session.exit_status().is_some_and(|s| s.success()));
 
     let deadline = Instant::now() + Duration::from_secs(3);
     while Instant::now() < deadline && process_is_running(pid) {
@@ -193,4 +195,41 @@ fn parent_death_stops_managed_daemon() {
         !process_is_running(daemon_pid),
         "daemon child must exit when its parent dies"
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn desktop_passes_the_iv_drip_binary_and_closes_stdin_on_shutdown() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let mut cfg = test_config(tmp.path());
+    let script = |name: &str, body: String| {
+        let p = tmp.path().join(name);
+        std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        p
+    };
+    let seen = tmp.path().join("seen");
+    let closed = tmp.path().join("closed");
+    let iv = script("iv", "exit 0".into());
+    // A stand-in daemon that ignores SIGTERM, so only the closed stdin pipe can end it.
+    let wrapper = script(
+        "wrapper",
+        format!(
+            "echo \"$IV_BIN\" > '{seen}'\ntrap '' TERM\nexec 3<&0\nenv -u IV_COCKPITD_EXIT_ON_STDIN_CLOSE '{daemon}' \"$@\" < /dev/null &\nd=$!\ncat <&3 > /dev/null\necho yes > '{closed}'\nkill -KILL $d",
+            seen = seen.display(),
+            closed = closed.display(),
+            daemon = cfg.daemon_bin.display()
+        ),
+    );
+    cfg.daemon_bin = wrapper;
+    cfg.iv_bin = Some(iv.clone());
+    let mut session = DaemonSession::start(&cfg).expect("start daemon");
+    assert_eq!(
+        std::fs::read_to_string(&seen).unwrap().trim(),
+        iv.to_str().unwrap()
+    );
+    session.shutdown().unwrap();
+    assert!(closed.exists());
+    assert!(session.exit_status().is_some_and(|s| s.success()));
 }

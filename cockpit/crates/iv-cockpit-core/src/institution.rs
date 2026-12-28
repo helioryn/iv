@@ -924,7 +924,19 @@ impl<'a> Institution<'a> {
                 .unwrap_or_else(|_| "unknown".into()),
             _ => "unknown".into(),
         };
-        self.set_checks_status(thread_id, &status)?;
+        // The UI refreshes readiness on thread events, so an unchanged status must not log one.
+        let stored: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT checks_status FROM pull_request WHERE thread_id=?1",
+                [thread_id],
+                |r| r.get(0),
+            )
+            .ok()
+            .flatten();
+        if stored.as_deref() != Some(status.as_str()) {
+            self.set_checks_status(thread_id, &status)?;
+        }
         Ok(status)
     }
 

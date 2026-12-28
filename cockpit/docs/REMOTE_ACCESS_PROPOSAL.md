@@ -9,10 +9,10 @@ phone access, a tunnel daemon, or any public surface.
 Current approved posture (P3-S2 through P3-S6):
 
 - `iv-cockpitd` binds `127.0.0.1` only
-- per-launch token + loopback origin check
-- desktop host auto-starts that same loopback daemon and stops it on exit
+- per-launch token sent in a header, and an origin check pinned to the daemon's own port
+- desktop host auto-starts that same loopback daemon and shuts it down gracefully on exit
 - no telemetry, accounts, cloud relay, or auto-updater
-- Blood (`src/`) stays off the network; TLS/crypto in Blood remains forbidden
+- the Rust context drip (`drip/`) stays off the network
 
 Remote access is **amber** when confined to a private network with a written
 auth plan. **Public exposure is red** and stays blocked.
@@ -29,7 +29,7 @@ Non-goals for any first remote slice:
 
 - Public internet listener or "open the port on the router"
 - Cloud relay, hosted accounts, or multi-tenant service
-- Implementing TLS, JWT, or Noise inside Blood
+- Adding TLS, JWT, or Noise to the context drip
 - Auto-exposing the desktop app or daemon on LAN/`0.0.0.0`
 - Replacing harness bring-your-own auth
 
@@ -77,7 +77,7 @@ Threats a remote design must answer:
 | Stolen long-lived token | Short-lived sessions, revoke, device list |
 | CSRF / confused deputy from a browser | Origin allow-list; no cookie auth without CSRF tokens |
 | Public scan finds an open port | Default deny; no public bind |
-| TLS implemented in Blood | Forbidden; terminate TLS only in a best-fit component |
+| Hand-rolled TLS or auth crypto | Forbidden; use an established TLS terminator |
 | Remote client escalates to Full access silently | Same daemon policy engine; amber/red still named |
 | Logs leak tokens or home paths | Existing redaction gate before persistence |
 
@@ -97,9 +97,9 @@ which is the SSH tunnel, not a new IV listener.
 
 Properties:
 
-- IV code stays unchanged and loopback-only
+- IV code stays unchanged and loopback-only when the forward uses the daemon's own port
 - Authn is the user's existing SSH keys
-- Encryption is SSH, outside Blood
+- Encryption is SSH, outside IV
 - No IV pairing UI required for a first experiment
 
 Limits:
@@ -107,6 +107,7 @@ Limits:
 - Phone SSH clients are clumsy
 - Port-forward is easy to misconfigure (`-R` / gateway ports)
 - No IV-level device revoke beyond SSH key revoke
+- The daemon only accepts its own origin, so a different local port is refused
 
 ### A2. Tailscale / similar mesh
 
@@ -122,6 +123,7 @@ Properties:
 Limits:
 
 - Adds a third-party control plane the owner must accept
+- A tailnet hostname would need an explicit origin allow-list in the daemon
 - Tailnet ACLs become part of the security boundary
 - Still needs the per-launch (or paired) cockpit token so a tailnet peer
   cannot call the API anonymously
@@ -137,7 +139,7 @@ remote clients directly.
 
 Required shape:
 
-- A reverse proxy or dedicated terminator (**not Blood**) holds certificates
+- A reverse proxy or dedicated terminator (outside the context drip) holds certificates
   and speaks TLS to clients
 - `iv-cockpitd` remains on loopback; the terminator is the only remote listener
 - Pairing ceremony issues a device credential stored in the OS keychain
@@ -172,10 +174,10 @@ auth protocol.
 
 Rules that stay in force:
 
-- No TLS, certificate parsing, or JWT in Blood
+- No TLS, certificate parsing, or JWT in the context drip
 - No TLS listener inside `iv-cockpitd` in the current local slices
 - If Option B is ever approved, terminate TLS in a best-fit component
-  (reverse proxy, or a Rust crate outside Blood) after a separate review
+  (reverse proxy, or an established Rust TLS crate) after a separate review
 - Certificates and private keys never enter git, context packs, or event logs
 
 Loopback HTTP on `127.0.0.1` remains acceptable for the local desktop/web UI
@@ -189,7 +191,7 @@ because the path does not leave the machine.
 | Document this proposal | amber (this slice) | No listener added |
 | SSH/Tailscale to loopback, owner-operated | amber | IV still local-only; owner runs the tunnel |
 | IV binds a tailnet/LAN address | amber | Requires named owner approval + auth plan |
-| IV ships its own TLS terminator | amber | Outside Blood; separate slice |
+| IV ships its own TLS terminator | amber | Separate slice |
 | OS keychain for device keys | amber | Secrets integration |
 | Public bind, cloud relay, open WAN port | **red** | Do not implement |
 | Expose or copy harness/`gh` secrets | **red** | Do not implement |
@@ -204,10 +206,10 @@ Confirmed absent from P3-S6:
 - No pairing service, QR login, or device database
 - No Tailscale/SSH helper daemon inside IV
 - No phone client
-- No change to Blood `src/` networking (there is none)
+- No change to the context drip in `drip/`
 
 The desktop client loads `http://127.0.0.1:<port>/` only. Navigation to any
-non-loopback URL is refused.
+other origin is refused.
 
 ## 10. Open owner decisions
 

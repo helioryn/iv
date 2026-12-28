@@ -1694,11 +1694,21 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
+name = "iv"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "iv-adapter"
 version = "0.1.0"
 dependencies = [
  "anyhow",
  "chrono",
+ "libc",
  "serde",
  "serde_json",
 ]
@@ -1749,6 +1759,7 @@ dependencies = [
  "iv-cockpit-core",
  "rusqlite",
  "serde_json",
+ "tempfile",
  "uuid",
 ]
 
@@ -1758,6 +1769,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "chrono",
+ "iv",
  "iv-adapter",
  "rusqlite",
  "serde",
@@ -1790,6 +1802,7 @@ dependencies = [
  "clap",
  "futures",
  "iv-adapter",
+ "iv-adapter-opencode",
  "iv-cockpit-core",
  "rusqlite",
  "serde",

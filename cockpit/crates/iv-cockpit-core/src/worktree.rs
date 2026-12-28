@@ -202,6 +202,10 @@ impl WorktreeManager {
                 path = recs[i + 1].to_string();
                 i += 1;
             }
+            if is_iv_path(&path) {
+                i += 1;
+                continue;
+            }
             if xy == "??" {
                 untracked.push(path);
                 i += 1;
@@ -239,9 +243,13 @@ impl WorktreeManager {
         if staged {
             cmd.arg("--cached");
         }
-        if let Some(p) = path {
-            cmd.arg("--").arg(p);
-        }
+        cmd.arg("--");
+        match path {
+            Some(p) if is_iv_path(p) => return Ok(String::new()),
+            Some(p) => cmd.arg(format!(":(literal){p}")),
+            None => cmd.arg(":/"),
+        };
+        cmd.args(EXCLUDE_IV);
         let out = cmd.output()?;
         if !out.status.success() {
             bail!("git diff failed: {}", String::from_utf8_lossy(&out.stderr));
@@ -276,6 +284,8 @@ impl WorktreeManager {
             .arg(wt)
             .arg("diff")
             .arg("--stat")
+            .args(["--", ":/"])
+            .args(EXCLUDE_IV)
             .output()?;
         if !out.status.success() {
             bail!(
@@ -341,15 +351,34 @@ impl WorktreeManager {
         if worktree_contains_secret(wt)? {
             bail!("refusing to commit: secret material in worktree changes");
         }
-        // stage all
+        // stage all except IV's own files
         let add = Command::new("git")
             .arg("-C")
             .arg(wt)
             .arg("add")
             .arg("-A")
+            .args(["--", ":/"])
+            .args(EXCLUDE_IV)
             .output()?;
         if !add.status.success() {
             bail!("git add failed: {}", String::from_utf8_lossy(&add.stderr));
+        }
+        let staged = Command::new("git")
+            .arg("-C")
+            .arg(wt)
+            .args(["diff", "--cached", "--name-only", "-z"])
+            .output()?;
+        if !staged.status.success() {
+            bail!(
+                "git diff failed: {}",
+                String::from_utf8_lossy(&staged.stderr)
+            );
+        }
+        if String::from_utf8_lossy(&staged.stdout)
+            .split('\0')
+            .any(is_iv_path)
+        {
+            bail!("refusing to commit: .iv/ files are staged");
         }
         let out = Command::new("git")
             .arg("-C")
@@ -400,6 +429,7 @@ impl WorktreeManager {
         if remote.starts_with('-') || remote.contains("force") {
             bail!("refusing unsafe remote name");
         }
+        refuse_iv_commits(wt, &default_branch)?;
         let mut cmd = Command::new("git");
         cmd.arg("-C").arg(wt).arg("push").arg(remote).arg("HEAD");
         // never force flags; always push current HEAD, never an arbitrary dest ref
@@ -523,6 +553,7 @@ impl WorktreeManager {
         if !pf.authenticated {
             bail!("gh not authenticated: {}", pf.error.unwrap_or_default());
         }
+        refuse_iv_commits(wt, &Self::default_branch(wt)?)?;
         let mut cmd = Command::new("gh");
         cmd.arg("pr").arg("merge").arg("--merge").current_dir(wt);
         if let Some(sha) = match_head {
@@ -585,6 +616,7 @@ impl WorktreeManager {
                 default_branch
             );
         }
+        refuse_iv_commits(wt, &default_branch)?;
         // Never pass merge/auto-merge flags. PR creation is not a merge path.
         let out = Command::new("gh")
             .arg("pr")
@@ -724,6 +756,8 @@ fn worktree_contains_secret(wt: &Path) -> Result<bool> {
         .arg(wt)
         .arg("diff")
         .arg("HEAD")
+        .args(["--", ":/"])
+        .args(EXCLUDE_IV)
         .output()?;
     if iv_adapter::contains_secret(&String::from_utf8_lossy(&diff.stdout)) {
         return Ok(true);
@@ -738,4 +772,84 @@ fn worktree_contains_secret(wt: &Path) -> Result<bool> {
         }
     }
     Ok(false)
+}
+
+const IV_PATHS: [&str; 4] = [
+    ":(top,glob)**/.iv",
+    ":(top,glob)**/.iv/**",
+    ":(top,glob)**/.iv-index.json",
+    ":(top,glob)**/.iv.tmp-*/**",
+];
+
+const EXCLUDE_IV: [&str; 4] = [
+    ":(top,exclude,glob)**/.iv",
+    ":(top,exclude,glob)**/.iv/**",
+    ":(top,exclude,glob)**/.iv-index.json",
+    ":(top,exclude,glob)**/.iv.tmp-*/**",
+];
+
+/// Whether `path` is inside IV's private `.iv/` directory or is one of its cache files.
+pub fn is_iv_path(path: &str) -> bool {
+    path.split(['/', '\\'])
+        .any(|c| c == ".iv" || c == ".iv-index.json" || c.starts_with(".iv.tmp-"))
+}
+
+/// Refuse to publish commits on this branch that touch IV's private files.
+fn refuse_iv_commits(wt: &Path, default_branch: &str) -> Result<()> {
+    let range = format!("{default_branch}..HEAD");
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(wt)
+        .args(["log", "-1", "--format=%H", &range, "--"])
+        .args(IV_PATHS)
+        .output()?;
+    if !out.status.success() {
+        bail!(
+            "git log failed: {}",
+            iv_adapter::redact_text(&String::from_utf8_lossy(&out.stderr))
+        );
+    }
+    if !out.stdout.is_empty() {
+        bail!("refusing to publish: branch contains .iv/ files");
+    }
+    Ok(())
+}
+
+/// Exclusive hold on a worktree, shared by sessions and git actions across processes.
+#[derive(Debug)]
+pub struct WorktreeLock {
+    _file: std::fs::File,
+}
+
+impl WorktreeLock {
+    /// Take the lock for `wt`. Returns `None` when `wt` is not a git worktree.
+    pub fn acquire(wt: &Path) -> Result<Option<Self>> {
+        if !wt.join(".git").exists() {
+            return Ok(None);
+        }
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(wt)
+            .args(["rev-parse", "--absolute-git-dir"])
+            .output()?;
+        if !out.status.success() {
+            bail!(
+                "git rev-parse failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        let dir = std::path::PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(dir.join("iv-worktree.lock"))?;
+        match file.try_lock() {
+            Ok(()) => Ok(Some(Self { _file: file })),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                bail!("worktree is busy with a session or git action")
+            }
+            Err(std::fs::TryLockError::Error(e)) => Err(e.into()),
+        }
+    }
 }

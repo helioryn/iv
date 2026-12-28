@@ -210,4 +210,26 @@ impl Adapter for ClaudeCodeAdapter {
             exit_code: output.status.code(),
         })
     }
+
+    fn start_controlled(
+        &self,
+        prompt: &str,
+        cwd: &std::path::Path,
+        _mode: PermissionMode,
+        control: &iv_adapter::control::SessionControl,
+    ) -> Result<AdapterRun> {
+        let version = self.detect()?;
+        if !Self::is_supported_version(&version) {
+            return Err(anyhow!(
+                "unsupported mode: claude-code version '{}' is not supported",
+                version
+            ));
+        }
+        let mut cmd = Command::new(&self.command);
+        cmd.args(["-p", prompt, "--output-format", "stream-json"])
+            .current_dir(cwd);
+        iv_adapter::process::run_harness("claude-code", cmd, control, |line| {
+            Self::normalize_lines(&[line.to_string()])
+        })
+    }
 }

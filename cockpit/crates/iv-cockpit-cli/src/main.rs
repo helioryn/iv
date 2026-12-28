@@ -1,7 +1,11 @@
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use iv_adapter::Adapter;
-use iv_cockpit_core::{Database, EventLog, Project, Thread, WorktreeManager};
+use iv_adapter::process::{install_signal_handlers, shutdown_signal};
+use iv_cockpit_core::drip::{drip_and_record, project_source};
+use iv_cockpit_core::session::{self, Session, StopResult};
+use iv_cockpit_core::{
+    run_drip, Database, DripRequest, EventLog, Project, Thread, WorktreeManager,
+};
 use std::path::PathBuf;
 
 #[derive(Parser)]
@@ -32,6 +36,12 @@ enum Commands {
         project: String,
         #[arg(long)]
         out: String,
+        #[arg(long)]
+        task: Option<String>,
+        #[arg(long, allow_hyphen_values = true)]
+        question: Option<String>,
+        #[arg(long, default_value_t = 4000)]
+        budget: u64,
     },
 }
 
@@ -44,6 +54,8 @@ enum ProjectCmd {
         path: String,
         #[arg(long, default_value = "main")]
         default_branch: String,
+        #[arg(long)]
+        source_root: Option<String>,
     },
     List,
 }
@@ -64,7 +76,7 @@ enum ThreadCmd {
     Run {
         #[arg(long)]
         thread: String,
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true)]
         prompt: String,
     },
     Events {
@@ -124,9 +136,16 @@ fn main() -> Result<()> {
                 name,
                 path,
                 default_branch,
+                source_root,
             } => {
                 let db = open_db(&cli)?;
-                let p = Project::add(&db.conn, name, path, default_branch)?;
+                let p = Project::add_with_source(
+                    &db.conn,
+                    name,
+                    path,
+                    default_branch,
+                    source_root.as_deref(),
+                )?;
                 println!("added project {} ({})", p.name, p.id);
             }
             ProjectCmd::List => {
@@ -184,51 +203,28 @@ fn main() -> Result<()> {
                     "INSERT INTO thread (id,project_id,title,status,worktree_path,branch,base_ref,permission_mode,created_at,updated_at) VALUES (?1,?2,?3,'active',?4,?5,?6,'supervised',?7,?7)",
                     rusqlite::params![tid, pid, title, dest.to_string_lossy().to_string(), branch, base_ref, now],
                 )?;
+                drip_and_record(&db.conn, &tid, title)?;
                 println!("created thread {} worktree {}", tid, dest.display());
             }
             ThreadCmd::Run { thread, prompt } => {
                 let db = open_db(&cli)?;
-                let (tid, wpath): (String, Option<String>) = db
-                    .conn
-                    .query_row(
-                        "SELECT id, worktree_path FROM thread WHERE id=?1",
-                        [thread],
-                        |r| Ok((r.get(0)?, r.get(1)?)),
-                    )
-                    .context("thread not found")?;
-                let cwd = wpath.clone().unwrap_or_else(|| ".".to_string());
                 let adapter = iv_adapter_opencode::OpenCodeAdapter::new("opencode");
-                // session record
-                let sid = uuid::Uuid::new_v4().to_string();
-                let now = chrono::Utc::now().to_rfc3339();
-                db.conn.execute(
-                    "INSERT INTO session (id,thread_id,adapter_id,status,started_at,cwd) VALUES (?1,?2,'opencode','running',?3,?4)",
-                    rusqlite::params![sid, tid, now, cwd],
-                )?;
-                let run = adapter.start(
-                    prompt,
-                    std::path::Path::new(&cwd),
-                    iv_adapter::PermissionMode::Supervised,
-                )?;
-                let log = EventLog { conn: &db.conn };
-                for ev in &run.events {
-                    log.append(&tid, Some(&sid), ev)?;
+                install_signal_handlers();
+                let session = Session::create(&db.conn, thread, prompt, &adapter)?;
+                let outcome = session.run(&db.conn, &adapter)?;
+                println!(
+                    "session {} {}; {} events",
+                    session.id, outcome.status, outcome.events
+                );
+                if let Some(sig) = shutdown_signal() {
+                    std::process::exit(128 + sig);
                 }
-                // exit event
-                let ts = chrono::Utc::now();
-                let exit_ev = iv_adapter::NormalizedEvent {
-                    seq: 0,
-                    ts,
-                    event_type: iv_adapter::EventType::Exit,
-                    actor: "opencode".to_string(),
-                    payload: serde_json::json!({"code": run.exit_code}),
-                    parent_id: None,
-                };
-                log.append(&tid, Some(&sid), &exit_ev)?;
-                // update session
-                db.conn.execute("UPDATE session SET status='completed', ended_at=?1, external_session_ref=?2 WHERE id=?3",
-                    rusqlite::params![chrono::Utc::now().to_rfc3339(), run.external_session_ref, sid])?;
-                println!("session {} completed; {} events", sid, run.events.len() + 1);
+                if outcome.status == "failed" {
+                    if !outcome.stderr.is_empty() {
+                        eprintln!("{}", outcome.stderr);
+                    }
+                    anyhow::bail!("session {} failed", session.id);
+                }
             }
             ThreadCmd::Events { thread } => {
                 let db = open_db(&cli)?;
@@ -246,25 +242,36 @@ fn main() -> Result<()> {
         Commands::Session { c } => match c {
             SessionCmd::Stop { session } => {
                 let db = open_db(&cli)?;
-                db.conn.execute(
-                    "UPDATE session SET status='stopped', ended_at=?1 WHERE id=?2",
-                    rusqlite::params![chrono::Utc::now().to_rfc3339(), session],
-                )?;
-                println!("stopped {}", session);
+                match session::stop(&db.conn, session)? {
+                    StopResult::Stopped => println!("stopped {}", session),
+                    StopResult::AlreadyEnded(status) => {
+                        anyhow::bail!("session {session} already ended ({status})")
+                    }
+                    StopResult::NotFound => anyhow::bail!("session {session} not found"),
+                }
             }
         },
-        Commands::ContextDrip { project, out } => {
-            // stub: invoke iv pack via subprocess if available
-            let status = std::process::Command::new("iv")
-                .arg("pack")
-                .arg("--out")
-                .arg(out)
-                .status();
-            match status {
-                Ok(s) if s.success() => println!("context drip invoked for project {}", project),
-                Ok(s) => println!("iv pack exited with {}", s),
-                Err(e) => println!("iv not available ({}); stub only", e),
-            }
+        Commands::ContextDrip {
+            project,
+            out,
+            task,
+            question,
+            budget,
+        } => {
+            let db = open_db(&cli)?;
+            let pid = find_project(&db.conn, project)?;
+            let pack = run_drip(&DripRequest {
+                source: project_source(&db.conn, &pid)?,
+                out_dir: PathBuf::from(out),
+                task: task.clone(),
+                question: question.clone(),
+                budget: *budget,
+            })?;
+            println!(
+                "context drip wrote {} and {}",
+                pack.markdown_path.display(),
+                pack.json_path.display()
+            );
         }
     }
     Ok(())

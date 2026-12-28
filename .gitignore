@@ -2,11 +2,10 @@
 target/
 build/
 *.out
-.blood/
-.blood-db/
 
-# compiled binary (blood build)
+# compiled binary
 /iv
+/drip/target/
 
 # default drip output (the committed demo lives under examples/)
 /context-pack/
@@ -21,3 +20,4 @@ tmp/
 
 .DS_Store
 .iv-index.json
+.iv/

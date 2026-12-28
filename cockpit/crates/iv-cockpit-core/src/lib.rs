@@ -1,14 +1,17 @@
 pub mod db;
+pub mod drip;
 pub mod events;
 pub mod institution;
 pub mod policy;
 pub mod project;
 pub mod records;
 pub mod roles;
+pub mod session;
 pub mod thread;
 pub mod worktree;
 
 pub use db::Database;
+pub use drip::{default_out_dir, find_iv_bin, infuse_prompt, run_drip, DripOutcome, DripRequest};
 pub use events::{Event, EventLog};
 pub use institution::Institution;
 pub use policy::{PolicyDecision, PolicyEngine};

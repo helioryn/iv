@@ -20,29 +20,35 @@ opens a remote listener.
 | --- | --- |
 | `iv-cockpit-desktop` | Tauri 2 host window (`IV / The Drip`) |
 | `iv-cockpitd` | Loopback daemon + static UI server, started as a child process |
+| `iv` | Rust context drip built from `drip/`, run by the daemon |
 | `cockpit/ui/dist` | Local React/Vite bundle; no CDN, fonts, or remote assets |
 
 The host picks a free `127.0.0.1` port, starts `iv-cockpitd --bind 127.0.0.1`,
-injects the per-launch token into the webview, and sends `SIGTERM` (or the
-platform equivalent) when the window/app exits.
+and injects the per-launch token into the webview. When the window/app exits, the
+host closes the daemon's stdin pipe and sends `SIGTERM` on Unix. Either one starts
+the daemon's graceful shutdown, which stops running sessions and their harness
+processes. The host waits up to 12 seconds before killing the daemon.
 
 ## Common local prep (all platforms)
 
 From the repository root:
 
 ```sh
-# 1. UI bundle (local assets only)
+# 1. Context drip binary
+cargo build --manifest-path drip/Cargo.toml --release --locked
+
+# 2. UI bundle (local assets only)
 cd cockpit/ui
 npm ci
 npm run typecheck
 npm run test
 npm run build
 
-# 2. Daemon binary
+# 3. Daemon binary
 cd ..
 cargo build -p iv-cockpitd --release --locked
 
-# 3. Desktop host (requires platform webview/SDK)
+# 4. Desktop host (requires platform webview/SDK)
 cargo build -p iv-cockpit-desktop --release --locked
 ```
 
@@ -54,8 +60,10 @@ cd cockpit/crates/iv-cockpit-desktop
 cargo tauri build
 ```
 
-Place a copy of `iv-cockpitd` next to `iv-cockpit-desktop` (or set
-`IV_COCKPITD`) so the host can spawn it. Point `IV_UI_DIR` at `cockpit/ui/dist`
+Place copies of `iv-cockpitd` and `iv` next to `iv-cockpit-desktop` (or set
+`IV_COCKPITD` and `IV_BIN`). The host looks for `iv` beside itself, in the bundle
+resources, beside `iv-cockpitd`, in the source checkout's `drip/target`, and on
+`PATH`, and passes the result to the daemon as `IV_BIN`. Point `IV_UI_DIR` at `cockpit/ui/dist`
 when the bundled resource path is not used.
 
 Do **not** commit:
@@ -173,7 +181,7 @@ When an owner later authorizes Authenticode signing:
 
 1. Use a code-signing certificate from the Windows certificate store or an HSM.
    Do not commit `.pfx` files or passwords.
-2. Sign `iv-cockpit-desktop.exe`, `iv-cockpitd.exe`, and the installer with
+2. Sign `iv-cockpit-desktop.exe`, `iv-cockpitd.exe`, `iv.exe`, and the installer with
    SHA-256 and a timestamp server chosen at signing time.
 3. Verify with `signtool verify /pa`.
 
@@ -190,9 +198,10 @@ SmartScreen reputation is a publishing concern and stays owner-gated.
    ```
 
 3. Confirm `/api/health` without the launch token returns 401.
-4. Quit the window and confirm the `iv-cockpitd` child exits and the port
-   closes.
-5. Confirm the UI bundle contains no `http://` or `https://` asset URLs.
+4. Create a thread and confirm its events show `context.drip · ok`.
+5. Quit the window and confirm the `iv-cockpitd` child and any running harness
+   exit and the port closes.
+6. Confirm the UI bundle contains no `http://` or `https://` asset URLs.
 
 ## Explicitly out of scope
 

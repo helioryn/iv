@@ -76,13 +76,14 @@ fn daemon_slot() -> &'static Mutex<Option<DaemonSession>> {
 }
 
 fn shutdown_global_daemon() {
-    if let Ok(mut guard) = daemon_slot().lock() {
-        if let Some(mut session) = guard.take() {
+    // Hold the slot while shutting down so a concurrent exit waits for the graceful stop.
+    let mut guard = daemon_slot().lock().unwrap_or_else(|e| e.into_inner());
+    match guard.take() {
+        Some(mut session) => {
             let _ = session.shutdown();
-            return;
         }
+        None => daemon::kill_managed_child(),
     }
-    daemon::kill_managed_child();
 }
 
 fn install_unix_signal_watch() {

@@ -83,7 +83,11 @@ fn watch_desktop_parent() {
         let mut buf = [0u8; 64];
         loop {
             match stdin.read(&mut buf) {
-                Ok(0) | Err(_) => std::process::exit(0),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Ok(0) | Err(_) => {
+                    iv_adapter::process::request_shutdown();
+                    return;
+                }
                 Ok(_) => {}
             }
         }

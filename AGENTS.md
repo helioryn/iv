@@ -1,27 +1,24 @@
 # IV — project instructions
 
-**IV (the context drip)** is a Blood-native local context service for AI agents: it keeps a curated,
+**IV (the context drip)** is a Rust-native local context service for AI agents: it keeps a curated,
 receipt-backed memory of a project and drips only the relevant facts into each agent session, within a
 token budget. Owner: Helioryn. Project owner/author: Studio Master (`studio`). Built under
 `~/Projects/studio/policy/autonomy.md` (green → worktree → PR → independent reviewer → master merges;
 amber/red → owner decision).
 
-## Main language: Blood
+## Main language: Rust
 
-Everything IV owns is written in **Blood** — https://blood-lang.org · https://github.com/anomalyco/blood
+Everything IV owns is written in **Rust**. Owner instruction 2026-12-28: no Blood; change IV to Rust.
 
-- Read `blood guide` (offline) + the Blood skill before writing Blood. Toolchain: `~/.blood/bin/blood`
-  (0.0.22 pinned); clang 19 present.
-- Blood is early pre-alpha (no back-compat before 1.0): pin the toolchain, keep modules small and well
-  tested (`blood test`, property tests, `provide` service replacement), finish with `blood check` +
-  `blood lint` + `blood build`.
-- **Crypto/TLS unaudited: no network/TLS/publishing logic in Blood code.** v1 is local-only. Serving
-  over HTTP/MCP or any public surface is a separate owner decision.
+- Context drip crate: `drip/` (`cargo test`, `cargo clippy --all-targets -- -D warnings`, `cargo fmt`).
+- Cockpit: `cockpit/` workspace. I/O lens: `io-lens/`.
+- v1 stays local-only. Serving over HTTP/MCP beyond the existing loopback/stdio surfaces is a separate
+  owner decision.
 - Thin shell may call read-only `git` / `gh` for metadata; no JS/TS/Python business logic.
 
 ## Product vision (owner 2026-12-24)
 
-IV is a **complete Blood-native standalone studio** — best of Studio + T3 Code: the T3 cockpit (multi-harness
+IV is a **complete Rust-native standalone studio** — best of Studio + T3 Code: the T3 cockpit (multi-harness
 threads, worktree per thread, one-click PR, permission modes, desktop/web/phone, remote) plus Studio's
 institution (agent team roles, green/amber/red autonomy policy, ledger/decisions/approvals, independent
 review, receipts, live Floor visualisation) plus IV's own context drip. Slices start with **context drip**
@@ -42,9 +39,10 @@ Do not build beyond the approved slice; record ideas in `work/features/iv.md`.
 
 ## Layout (target)
 
-- `package.blood` — Blood manifest.
-- `src/` — Blood sources (readers/index/rank/render/cli) + tests (`*_tests.blood`).
-- `tests/` or `fixtures/` — fixture records for deterministic tests.
+- `drip/` — Rust context drip crate (`iv` binary, library, tests).
+- `cockpit/` — Rust cockpit workspace.
+- `io-lens/` — Rust I/O lens.
+- `fixtures/` — fixture records for deterministic tests.
 - `docs/` — ROADMAP, FORMAT.
 
 ## Boundaries & hygiene
@@ -61,26 +59,19 @@ Do not build beyond the approved slice; record ideas in `work/features/iv.md`.
 The owner pre-approved amber steps in IV that advance this approved vision/roadmap (slices, IV family
 modules under the IV name, private repos/components inside IV, private design choices): the Studio
 Master/session may decide and record them when comfortable — independent reviewer green, tests/checks
-green, local-only Blood rules, no personal data/secrets. **Still owner-required:** public/publishing
+green, local-only rules, no personal data/secrets. **Still owner-required:** public/publishing
 (public repo, release, launch post, web/network/MCP serving beyond loopback), money, secrets,
 destructive actions, anything outside the approved vision. Record decisions in the task file/ledger.
 
-## Blood packages/extensions (owner approved 2026-12-24)
+## Crates and dependencies
 
-The owner approved using Blood's own packages (`blood pkg add <name>`) and Blood-ecosystem Git packages
-where they make IV better — e.g. `walk`, `git` (read local repo history/diffs), `fuzzy`, `regex`,
-`syntax`, `tree_sitter`, `md`, `toml`/`yaml`, `diff`, `kv`/`bsqlite`/`sql`, `cache`, `graph`, `trie`,
-`watch`, `verify`, `semver`, `time`, `log`, `metrics`; for UI: `ui`/`ui.app`/`ui.desktop`/`ui.web`,
-`tui`/`terminal`, `svg`, `image`, `motion`, `color`, `shader`, `gpu`, `audio`, `timeline`. Evaluate with
-`blood guide packages` / `blood map '<pkg>.*' --docs`, pin versions + `package.lock`, keep `caps`/`grants`
-tight, review early/pre-alpha packages carefully, and follow `~/Projects/studio/docs/blood-visual-style.md`
-for any UI. **Boundary:** Blood crypto/TLS (`std.crypto`, `tls`, `jwt`, `bls`, `kzg`, `merkle`,
-`secp256k1` and anything built on them) stays out (unaudited). Network/HTTP beyond loopback, public
-serving/publishing, releases, money, secrets still owner-required.
+Prefer the Rust standard library and the crates already used by `drip/`, `cockpit/`, and `io-lens/`.
+Keep network/HTTP beyond loopback, public serving/publishing, releases, money, and secrets
+owner-required.
 
 ## Naming rule (owner 2026-12-24)
 
-This is the blood project: **never use "Studio" or "Floor"** in IV branding, visuals, UI labels, copy or
+This is the IV project: **never use "Studio" or "Floor"** in IV branding, visuals, UI labels, copy or
 docs — keep everything in relation to the **IV**: IV, The Drip, the bag, drip rate, bag level, dose,
 infusion, vein, cells, bloodstream. (The bag mockup reads "IV"; the live view is "IV / The Drip", not
 "The Floor"; the agents are the roster cells in the bloodstream.)
