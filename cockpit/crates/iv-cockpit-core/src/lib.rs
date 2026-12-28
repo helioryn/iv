@@ -3,6 +3,7 @@ pub mod drip;
 pub mod events;
 pub mod policy;
 pub mod project;
+pub mod session;
 pub mod thread;
 pub mod worktree;
 

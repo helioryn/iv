@@ -5,6 +5,7 @@ edition.workspace = true
 
 [dependencies]
 iv-adapter = { path = "../iv-adapter" }
+iv = { path = "../../../drip" }
 anyhow = { workspace = true }
 chrono = { workspace = true }
 rusqlite = { workspace = true }

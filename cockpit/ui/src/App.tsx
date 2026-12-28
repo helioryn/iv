@@ -1,4 +1,6 @@
 import React, { useEffect, useState } from "react";
+import { RunPrompt, eventSummary } from "./RunPrompt";
+import { streamEvents } from "./stream";
 
 type Thread = {
   id: string;
@@ -13,6 +15,7 @@ type EventItem = {
   actor?: string;
   ts?: string;
   payload?: any;
+  session_id?: string | null;
 };
 
 declare global {
@@ -36,6 +39,15 @@ function token(): string {
 }
 
 const API = "/api";
+
+function isSessionStart(payload: unknown): boolean {
+  try {
+    const value = typeof payload === "string" ? JSON.parse(payload) : payload;
+    return (value as any)?.kind === "session.start";
+  } catch {
+    return false;
+  }
+}
 
 export function App() {
   const [threads, setThreads] = useState<Thread[]>([]);
@@ -61,16 +73,38 @@ export function App() {
   useEffect(() => {
     if (!selected) return;
     setEvents([]);
-    const es = new EventSource(`${API}/threads/${selected}/events?token=${encodeURIComponent(token())}`);
-    es.onmessage = (e) => {
+    setSessionId("");
+    setStopResult(null);
+    let live = true;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const refreshRunning = () => {
+      clearTimeout(timer);
+      timer = setTimeout(() => {
+        fetch(`${API}/threads/${encodeURIComponent(selected)}/sessions`, {
+          headers: { Authorization: `Bearer ${token()}` },
+        })
+          .then((res) => res.json())
+          .then((data) => {
+            if (live && typeof data.running === "string") setSessionId(data.running);
+          })
+          .catch(() => {});
+      }, 50);
+    };
+    refreshRunning();
+    const close = streamEvents(`${API}/threads/${encodeURIComponent(selected)}/events`, token(), (data) => {
       try {
-        const ev = JSON.parse(e.data) as EventItem;
+        const ev = JSON.parse(data) as EventItem;
         setEvents((prev) => (ev.seq !== undefined && prev.some((x) => x.seq === ev.seq) ? prev : [...prev, ev]));
+        if (ev.session_id && isSessionStart(ev.payload)) refreshRunning();
       } catch {
         /* ignore */
       }
+    });
+    return () => {
+      live = false;
+      clearTimeout(timer);
+      close();
     };
-    return () => es.close();
   }, [selected]);
 
   async function createThread(e: React.FormEvent) {
@@ -138,10 +172,15 @@ export function App() {
         </section>
       </aside>
       <main style={{ flex: 1, padding: 12, overflow: "auto" }}>
+        {selected && <RunPrompt key={selected} threadId={selected} token={token} onStarted={setSessionId} />}
         <h3>Thread events</h3>
         <ul>
           {events.map((ev, i) => (
-            <li key={i}>{ev.type} {ev.actor}</li>
+            <li key={i}>
+              {ev.type} {ev.actor}{" "}
+              {ev.session_id && <code title="session id" style={{ fontSize: 11 }}>{ev.session_id} </code>}
+              <span style={{ color: "#666" }}>{eventSummary(ev.payload)}</span>
+            </li>
           ))}
         </ul>
       </main>

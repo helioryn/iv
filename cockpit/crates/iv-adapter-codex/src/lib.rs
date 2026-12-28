@@ -200,4 +200,25 @@ impl Adapter for CodexAdapter {
             exit_code: output.status.code(),
         })
     }
+
+    fn start_controlled(
+        &self,
+        prompt: &str,
+        cwd: &std::path::Path,
+        _mode: PermissionMode,
+        control: &iv_adapter::control::SessionControl,
+    ) -> Result<AdapterRun> {
+        let version = self.detect()?;
+        if !Self::is_supported_version(&version) {
+            return Err(anyhow!(
+                "unsupported mode: codex version '{}' is not supported",
+                version
+            ));
+        }
+        let mut cmd = Command::new(&self.command);
+        cmd.args(["exec", "--json", prompt]).current_dir(cwd);
+        iv_adapter::process::run_harness("codex", cmd, control, |line| {
+            Self::normalize_lines(&[line.to_string()])
+        })
+    }
 }
