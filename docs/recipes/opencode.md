@@ -38,10 +38,13 @@ ever matters, delete the old file before regenerating instead of using `--force`
 ## Worked example
 
 [`examples/recipes/opencode/AGENTS.md`](../../examples/recipes/opencode/AGENTS.md) was
-generated from IV's fixture records with:
+generated from a copy of IV's fixture records placed outside any git repository (so the
+enclosing repository's history is not ingested and the fixture tree stays untouched):
 
 ```sh
-iv pack --task T-20260115-001 --budget 4000 --source fixtures/studio --out examples/recipes/opencode/AGENTS.md
+src="$(mktemp -d)/studio"
+cp -r fixtures/studio "$src"
+iv pack --task T-20260115-001 --budget 4000 --source "$src" --out examples/recipes/opencode/AGENTS.md --force
 ```
 
 Full format and safety rules: [`docs/FORMAT.md`](../FORMAT.md) ("Recipes (S3)").

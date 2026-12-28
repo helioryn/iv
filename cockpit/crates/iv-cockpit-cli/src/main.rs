@@ -1,9 +1,9 @@
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use iv_adapter::Adapter;
+use iv_cockpit_core::drip::{drip_and_record, project_source};
 use iv_cockpit_core::{
-    default_out_dir, infuse_prompt, run_drip, Database, DripRequest, EventLog, Project, Thread,
-    WorktreeManager,
+    infuse_prompt, run_drip, Database, DripRequest, EventLog, Project, Thread, WorktreeManager,
 };
 use std::path::PathBuf;
 
@@ -37,7 +37,7 @@ enum Commands {
         out: String,
         #[arg(long)]
         task: Option<String>,
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true)]
         question: Option<String>,
         #[arg(long, default_value_t = 4000)]
         budget: u64,
@@ -53,6 +53,8 @@ enum ProjectCmd {
         path: String,
         #[arg(long, default_value = "main")]
         default_branch: String,
+        #[arg(long)]
+        source_root: Option<String>,
     },
     List,
 }
@@ -73,7 +75,7 @@ enum ThreadCmd {
     Run {
         #[arg(long)]
         thread: String,
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true)]
         prompt: String,
     },
     Events {
@@ -133,9 +135,16 @@ fn main() -> Result<()> {
                 name,
                 path,
                 default_branch,
+                source_root,
             } => {
                 let db = open_db(&cli)?;
-                let p = Project::add(&db.conn, name, path, default_branch)?;
+                let p = Project::add_with_source(
+                    &db.conn,
+                    name,
+                    path,
+                    default_branch,
+                    source_root.as_deref(),
+                )?;
                 println!("added project {} ({})", p.name, p.id);
             }
             ProjectCmd::List => {
@@ -193,6 +202,7 @@ fn main() -> Result<()> {
                     "INSERT INTO thread (id,project_id,title,status,worktree_path,branch,base_ref,permission_mode,created_at,updated_at) VALUES (?1,?2,?3,'active',?4,?5,?6,'supervised',?7,?7)",
                     rusqlite::params![tid, pid, title, dest.to_string_lossy().to_string(), branch, base_ref, now],
                 )?;
+                drip_and_record(&db.conn, &tid, title)?;
                 println!("created thread {} worktree {}", tid, dest.display());
             }
             ThreadCmd::Run { thread, prompt } => {
@@ -206,40 +216,9 @@ fn main() -> Result<()> {
                     )
                     .context("thread not found")?;
                 let cwd = wpath.clone().unwrap_or_else(|| ".".to_string());
-                let source: String = db.conn.query_row(
-                    "SELECT p.path FROM thread t JOIN project p ON p.id = t.project_id WHERE t.id=?1",
-                    [&tid],
-                    |r| r.get(0),
-                )?;
-                let out_dir = default_out_dir(std::path::Path::new(&cwd));
-                let infused = match run_drip(&DripRequest {
-                    source: PathBuf::from(&source),
-                    out_dir: out_dir.clone(),
-                    task: None,
-                    question: Some(prompt.clone()),
-                    budget: 4000,
-                }) {
-                    Ok(pack) => {
-                        let log = EventLog { conn: &db.conn };
-                        let ev = iv_adapter::NormalizedEvent {
-                            seq: 0,
-                            ts: chrono::Utc::now(),
-                            event_type: iv_adapter::EventType::System,
-                            actor: "iv".to_string(),
-                            payload: serde_json::json!({
-                                "kind": "context.drip",
-                                "markdown": pack.markdown_path,
-                                "json": pack.json_path
-                            }),
-                            parent_id: None,
-                        };
-                        log.append(&tid, None, &ev)?;
-                        infuse_prompt(&pack.markdown, prompt)
-                    }
-                    Err(e) => {
-                        eprintln!("iv context drip skipped: {e}");
-                        prompt.clone()
-                    }
+                let infused = match drip_and_record(&db.conn, &tid, prompt)? {
+                    Some(pack) => infuse_prompt(&pack.markdown, prompt),
+                    None => prompt.clone(),
                 };
                 let adapter = iv_adapter_opencode::OpenCodeAdapter::new("opencode");
                 // session record
@@ -306,11 +285,8 @@ fn main() -> Result<()> {
         } => {
             let db = open_db(&cli)?;
             let pid = find_project(&db.conn, project)?;
-            let source: String =
-                db.conn
-                    .query_row("SELECT path FROM project WHERE id=?1", [&pid], |r| r.get(0))?;
             let pack = run_drip(&DripRequest {
-                source: PathBuf::from(source),
+                source: project_source(&db.conn, &pid)?,
                 out_dir: PathBuf::from(out),
                 task: task.clone(),
                 question: question.clone(),

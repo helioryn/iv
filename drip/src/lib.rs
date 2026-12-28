@@ -1,6 +1,8 @@
 pub mod collect;
+mod fsutil;
 pub mod index;
 pub mod model;
+pub mod output;
 pub mod pack;
 pub mod rank;
 pub mod sanitize;

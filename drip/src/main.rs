@@ -1,11 +1,13 @@
 use clap::{Parser, Subcommand};
-use iv::pack::{drip, output_is_safe, pack_json};
-use iv::serve::{serve_stdio, ServeCtx};
+use iv::output::{
+    drip_summary, parse_budget, recipe_summary, write_pack, write_pack_file, write_snapshot,
+    Written,
+};
+use iv::pack::drip;
+use iv::serve::{serve_stdio, ServeCtx, PROTOCOL_VERSION};
 use iv::snapshot::{build as build_snapshot, snapshot_is_safe, snapshot_json};
 use iv::textutil::expand_home;
 use std::env;
-use std::fs;
-use std::path::Path;
 use std::process::ExitCode;
 
 #[derive(Parser, Debug)]
@@ -33,7 +35,7 @@ enum Command {
 struct DripArgs {
     #[arg(long, default_value = "")]
     task: String,
-    #[arg(long, default_value = "")]
+    #[arg(long, default_value = "", allow_hyphen_values = true)]
     question: String,
     #[arg(long, default_value = "")]
     budget: String,
@@ -51,7 +53,7 @@ struct DripArgs {
 struct PackArgs {
     #[arg(long, default_value = "")]
     task: String,
-    #[arg(long, default_value = "")]
+    #[arg(long, default_value = "", allow_hyphen_values = true)]
     question: String,
     #[arg(long, default_value = "")]
     budget: String,
@@ -67,13 +69,6 @@ struct PackArgs {
 struct ServeArgs {
     #[arg(long, default_value = "")]
     source: String,
-}
-
-fn parse_budget(s: &str) -> Option<u64> {
-    if s.is_empty() || s.len() > 15 || !s.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    s.parse().ok()
 }
 
 fn resolve_source(source: &str, home: &str) -> Result<String, u8> {
@@ -102,19 +97,6 @@ fn resolve_selector(task: &str, question: &str) -> Result<(String, String), u8> 
     Ok((task, question))
 }
 
-fn write_pack(res: &iv::pack::DripResult, out_dir: &str) -> Result<u8, String> {
-    let json_text = pack_json(res).map_err(|_| "iv: JSON error".to_string())?;
-    if !output_is_safe(res, &json_text) {
-        return Ok(1);
-    }
-    fs::create_dir_all(out_dir).map_err(|e| format!("iv: io error: {e}"))?;
-    fs::write(Path::new(out_dir).join("context-pack.md"), &res.markdown)
-        .map_err(|e| format!("iv: io error: {e}"))?;
-    fs::write(Path::new(out_dir).join("context-pack.json"), json_text)
-        .map_err(|e| format!("iv: io error: {e}"))?;
-    Ok(0)
-}
-
 fn run_drip(args: DripArgs) -> u8 {
     let (task, question) = match resolve_selector(&args.task, &args.question) {
         Ok(v) => v,
@@ -137,9 +119,10 @@ fn run_drip(args: DripArgs) -> u8 {
     } else {
         expand_home(&args.out, &home)
     };
+    let question_mode = !question.is_empty();
     let res = drip(&source, &home, &task, &question, budget, args.explain, true);
     let snap = if args.snapshot {
-        let s = build_snapshot(&source, &res.pack, !question.is_empty());
+        let s = build_snapshot(&source, &res.pack, question_mode);
         let text = match snapshot_json(&s) {
             Ok(t) => t,
             Err(_) => {
@@ -151,12 +134,12 @@ fn run_drip(args: DripArgs) -> u8 {
             eprintln!("iv: refusing to write pack: snapshot failed safety check");
             return 1;
         }
-        Some((s, text))
+        Some(s)
     } else {
         None
     };
     match write_pack(&res, &out_dir) {
-        Ok(0) => {}
+        Ok(Written::Ok) => {}
         Ok(_) => {
             eprintln!("iv: refusing to write pack: output failed safety check");
             return 1;
@@ -166,31 +149,22 @@ fn run_drip(args: DripArgs) -> u8 {
             return 1;
         }
     }
-    if let Some((_, text)) = snap {
-        if let Err(e) = fs::write(Path::new(&out_dir).join("snapshot.json"), text) {
-            eprintln!("iv: io error: {e}");
-            return 1;
+    if let Some(s) = &snap {
+        match write_snapshot(s, &out_dir) {
+            Ok(Written::Ok) => {}
+            Ok(_) => {
+                eprintln!("iv: refusing to write snapshot: output failed safety check");
+                return 1;
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                return 1;
+            }
         }
     }
-    let pack = &res.pack;
-    println!("iv: wrote {out_dir}/context-pack.md and {out_dir}/context-pack.json");
-    if !question.is_empty() {
-        println!("  question: {} (question mode)", pack.task);
-    } else {
-        let found = if pack.task_found {
-            "found"
-        } else {
-            "not found"
-        };
-        println!("  task: {} ({found})", pack.task);
-    }
-    println!(
-        "  facts: {} included, {} omitted of {}",
-        pack.stats.included, pack.stats.omitted, pack.stats.candidates
-    );
-    println!(
-        "  budget: {} tokens; estimated {} tokens ({} bytes)",
-        pack.budget, pack.estimated_tokens, pack.pack_bytes
+    print!(
+        "{}",
+        drip_summary(&res.pack, &out_dir, question_mode, snap.as_ref())
     );
     0
 }
@@ -218,37 +192,29 @@ fn run_pack(args: PackArgs) -> u8 {
     };
     let out_file = expand_home(&args.out, &home);
     let res = drip(&source, &home, &task, &question, budget, false, true);
-    let json_text = match pack_json(&res) {
-        Ok(t) => t,
-        Err(_) => {
-            eprintln!("iv: JSON error");
-            return 1;
+    match write_pack_file(&res, &out_file, args.force) {
+        Ok(Written::Ok) => {
+            print!(
+                "{}",
+                recipe_summary(&res.pack, &out_file, !question.is_empty())
+            );
+            0
         }
-    };
-    if !output_is_safe(&res, &json_text) {
-        eprintln!("iv: refusing to write recipe: output failed safety check");
-        return 1;
-    }
-    if !args.force && Path::new(&out_file).exists() {
-        eprintln!(
-            "iv: refusing to write recipe: {out_file} already exists (pass --force to overwrite)"
-        );
-        return 1;
-    }
-    if let Some(parent) = Path::new(&out_file).parent() {
-        if !parent.as_os_str().is_empty() {
-            if let Err(e) = fs::create_dir_all(parent) {
-                eprintln!("iv: io error: {e}");
-                return 1;
-            }
+        Ok(Written::Refused) => {
+            eprintln!("iv: refusing to write recipe: output failed safety check");
+            1
+        }
+        Ok(Written::Exists) => {
+            eprintln!(
+                "iv: refusing to write recipe: {out_file} already exists (pass --force to overwrite)"
+            );
+            1
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            1
         }
     }
-    if let Err(e) = fs::write(&out_file, &res.markdown) {
-        eprintln!("iv: io error: {e}");
-        return 1;
-    }
-    println!("iv: wrote {out_file} (session-start recipe)");
-    0
 }
 
 fn run_serve(args: ServeArgs) -> u8 {
@@ -257,6 +223,9 @@ fn run_serve(args: ServeArgs) -> u8 {
         Ok(s) => s,
         Err(c) => return c,
     };
+    eprintln!(
+        "iv: serving the drip over MCP on stdio (protocol {PROTOCOL_VERSION}; source {source})"
+    );
     match serve_stdio(ServeCtx { source, home }) {
         Ok(()) => 0,
         Err(e) => {

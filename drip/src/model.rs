@@ -130,7 +130,7 @@ impl Batch {
             Some(r) if r.is_valid() => {
                 let text = excerpt(raw, 420);
                 if text.is_empty() {
-                    self.dropped_empty += 1;
+                    self.dropped_empty = self.dropped_empty.saturating_add(1);
                 } else {
                     self.facts.push(Candidate {
                         kind: kind.to_string(),
@@ -140,14 +140,14 @@ impl Batch {
                     });
                 }
             }
-            _ => self.dropped_receipt += 1,
+            _ => self.dropped_receipt = self.dropped_receipt.saturating_add(1),
         }
     }
 
     pub fn merge(&mut self, other: Batch) {
         self.facts.extend(other.facts);
-        self.dropped_receipt += other.dropped_receipt;
-        self.dropped_empty += other.dropped_empty;
+        self.dropped_receipt = self.dropped_receipt.saturating_add(other.dropped_receipt);
+        self.dropped_empty = self.dropped_empty.saturating_add(other.dropped_empty);
     }
 }
 
@@ -179,7 +179,7 @@ pub fn drop_reason(dropped_receipt: u64, dropped_empty: u64) -> &'static str {
 }
 
 pub fn drop_suffix(dropped_receipt: u64, dropped_empty: u64) -> String {
-    let total = dropped_receipt + dropped_empty;
+    let total = dropped_receipt.saturating_add(dropped_empty);
     if total == 0 {
         String::new()
     } else {
@@ -250,8 +250,10 @@ pub struct SourceInfo {
     pub statuses: Vec<SourceStatus>,
 }
 
+/// The toolchain string recorded in every pack. It names the crate's declared minimum Rust
+/// version (`rust-version` in `Cargo.toml`) so pack bytes stay identical across compilers.
 pub fn pack_toolchain() -> String {
-    "rustc".into()
+    concat!("rust ", env!("CARGO_PKG_RUST_VERSION"), "+ (edition 2021)").into()
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

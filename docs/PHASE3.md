@@ -41,8 +41,8 @@ Hard rules:
   - **Remote access** (any non-loopback bind, phone access, tunnel) — **amber**, owner decision
     with a concrete auth/TLS plan; public exposure is **red**.
   - **TLS/network serving** (HTTP beyond loopback, any listener, TLS termination) — **amber**;
-    current IV rules say HTTP serving is not authorized until the owner says so. TLS/network code
-    in Blood is forbidden outright.
+    current IV rules say HTTP serving is not authorized until the owner says so. The context drip
+    itself has no network or TLS code.
   - **Secrets/keychain** (reading/writing secrets, OS keychain integration, storing tokens) —
     **amber** to design/integrate; exposing/copying/changing secrets is **red**.
   - **Auto-merge** — **red**: never merge automatically, never bypass checks or review. Merge
@@ -54,14 +54,14 @@ Hard rules:
 
 | Duty | Recommendation (proposal) | Alternatives | Rationale |
 | --- | --- | --- | --- |
-| Core daemon/orchestrator | **Rust** (single `iv-cockpitd` binary) | TypeScript/Node, Go, Blood | Matches `iv-io-lens`; single local binary, strong process/PTY + SQLite ecosystem, no runtime to ship. Blood is reserved for the context drip and lacks network/crypto/TLS. |
+| Core daemon/orchestrator | **Rust** (single `iv-cockpitd` binary) | TypeScript/Node, Go | Matches `drip/` and `iv-io-lens`; single local binary, strong process/PTY + SQLite ecosystem, no runtime to ship. |
 | Local storage | **SQLite** via `rusqlite` (bundled), WAL; migrations in-tree | JSON files, sled, Postgres | One local file, transactional, queryable, zero server; JSONL export for replay. |
 | Harness adapters | **Out-of-process subprocess adapters** in Rust; optional stdio JSON-RPC/SDK transport per harness | In-process SDKs, ACP, session-file parsing | Visible processes, harness owns its auth/login, versionable, crash-isolated. Session files are fragile and read-only import at best. |
 | Thread/worktree manager | **Rust core shelling out to `git` and `gh`** | libgit2/`git2`, GitHub API client | Git CLI handles worktrees/hooks/attributes correctly; matches the repo's thin-shell pattern. `gh` already holds the user's GitHub auth; no token handling in IV. |
 | Local UI | **TypeScript + React + Vite**, static bundle served by daemon | Svelte, Solid, server-rendered templates | Ecosystem/component speed; no Node server at runtime; bundle assets locally (no CDN/fonts). |
 | Desktop client | **Tauri 2** wrapper later | Electron, native (Swift/GTK/WinUI) | Small binary, Rust backend shares daemon crates; trade-offs: system-webview differences (Linux WebKitGTK), extra packaging/signing work. Electron is heavier; native is 3x the work. |
 | Institution layer | Rust domain/policy engine + markdown records + SQLite projection | Separate service | Same daemon, explicit policy gates, records stay git-reviewable and IV-ingestible. |
-| Live visualization | TypeScript/React canvas/SVG reading the event stream | Blood `ui`/`gpu` packages | First UI slice should reuse the web stack; Blood UI can be revisited when stable. |
+| Live visualization | TypeScript/React canvas/SVG reading the event stream | Native Rust GUI toolkit | First UI slice should reuse the web stack. |
 
 ### Core daemon / orchestrator
 
@@ -70,8 +70,7 @@ It is a local daemon with a CLI (`iv-cockpit`) and, from S2, a loopback-only API
 daemon talk over a Unix domain socket (`$IV_HOME/cockpit.sock`, `0600` in a `0700` dir) — no TCP
 listener. Suggested stack: Rust 2021, `serde`/`serde_json`, `clap`, `rusqlite` (bundled SQLite),
 `tokio` for async process supervision, `git`/`gh` via subprocess; avoid a web framework until S2.
-Rejected: Node/TypeScript daemon (two runtimes with the Rust lens/adapter layer, heavier memory);
-Blood (owner rule + no network/crypto/TLS + pre-alpha ecosystem).
+Rejected: Node/TypeScript daemon (two runtimes with the Rust lens/adapter layer, heavier memory).
 
 ### Harness adapters (bring-your-own keys)
 
@@ -90,7 +89,7 @@ normalized to `message`/`tool_call`/`tool_result`/`permission_request`/`usage`/`
   permission prompts through the adapter. Verify exact flags/version at the adapter slice.
 - **Codex:** non-interactive `exec` mode or its stdio JSON-RPC/app-server mode; map approvals the
   same way. Verify flags/version at the adapter slice.
-- **MCP boundary:** `iv serve` (Blood, stdio) is how harnesses receive the context drip live
+- **MCP boundary:** `iv serve` (Rust, stdio) is how harnesses receive the context drip live
   (`iv_drip`/`iv_pack`); session-start recipes (`iv pack`) are the fallback. MCP is not the
   cockpit orchestration bus.
 - **Session files:** read-only import for history/backstage if useful; never the live control
@@ -101,8 +100,8 @@ normalized to `message`/`tool_call`/`tool_result`/`permission_request`/`usage`/`
 
 - One git worktree per thread, created from the project default branch (or a user-chosen base):
   `$IV_HOME/worktrees/<project-id>/<thread-id>/`, branch `iv/<thread-id>-<slug>`. Keeping worktrees
-  out of the project checkout avoids polluting it; `.iv-index.json` stays where Blood already puts
-  it (source root, gitignored).
+  out of the project checkout avoids polluting it; `.iv-index.json` stays where the drip puts
+  it (source root, excluded from git).
 - Operations via `git` CLI: add/remove worktree, status, diff (staged/unstaged/untracked),
   commit, push. PR via `gh pr create` only after the user asks (one-click = explicit click, never
   background).
@@ -158,7 +157,7 @@ filesystem rights. Document that limit honestly; never label worktree isolation 
   loopback, per-launch token and origin checks, no remote bind.
 - **Desktop (later, Tauri 2):** wraps the same UI + daemon; packaging/signing/notarization is amber.
 - **Phone / remote access:** deferred and **amber-gated**. Until the owner approves a concrete
-  design (auth, TLS terminated in a best-fit component — never in Blood — or an SSH/Tailscale
+  design (auth, TLS terminated in a best-fit component or an SSH/Tailscale
   private-network path, no public exposure), IV is local-only. No cloud relay or accounts.
 
 ### Integration boundary with the Rust context drip
@@ -171,6 +170,13 @@ filesystem rights. Document that limit honestly; never label worktree isolation 
   prefer calling the existing CLI/MCP contract.
 - `.iv-index.json` ownership stays with the drip service (per-source-root cache, excluded from
   ingest). Cockpit features must never break the deterministic pack/recipe outputs.
+- **Drip source:** the cockpit drips from the project, using `project.source_root` when set and
+  the project's canonical checkout otherwise. The thread worktree is where the harness runs and
+  where the pack is stored, but it is not the source: the project holds the canonical records,
+  including uncommitted ones, and keeps a single `.iv-index.json` cache.
+- **Pack storage:** each thread creation and each session run writes its own pack to
+  `<worktree>/.iv/packs/<run-id>/`, ignored by git through `.iv/.gitignore`. The `context.drip`
+  event stores worktree-relative paths, or `status: "failed"` with a short error.
 
 ## 3. Data model sketch (proposal; SQLite + markdown)
 
@@ -188,7 +194,7 @@ SQLite stores operational state and a rebuildable projection of those records.
 | `decision` | id, project_id, scope, text, approved_action (explicitly named), decided_by, decided_at, source_ref (`work/decisions.md:line`) |
 | `approval` | id, request_event_id, project_id/thread_id, requester, action (exact named action), risk_tier, policy_rule, status (pending/approved/denied), approver (owner or delegated role), decided_at, note, bounds (thread/project/time) |
 | `review` | id, thread_id, pr_ref/branch, head_sha, reviewer_role, adapter/model, verdict (approve/approve_with_notes/fail), findings, independent_of_author, created_at |
-| `receipt` | id, kind (file, ledger, decision, commit, pack, pr, approval, review, check), reference, path/line range or sha, created_at (same receipt shape as `iv.model.Receipt` where applicable) |
+| `receipt` | id, kind (file, ledger, decision, commit, pack, pr, approval, review, check), reference, path/line range or sha, created_at (same receipt shape as `iv::model::Receipt` where applicable) |
 | `adapter` | id (opencode/claude-code/codex), transport (cli/stdio-jsonrpc/sdk), command, detected_version, capabilities_json, default_permission_map, enabled |
 | `worktree` / `pull_request` | thread_id, worktree_path, branch, base_sha, head_sha, diff_stat; pr_number, pr_url, pr_state, checks_status (or PR fields on thread + separate PR table) |
 
@@ -200,10 +206,11 @@ $IV_HOME/ (default ~/.iv; 0700)
   cockpit.sqlite              # operational DB (WAL, 0600)
   cockpit.sock                # daemon UDS (0600) in S1
   worktrees/<project>/<thread>/
+    .iv/packs/<run-id>/       # per-run context packs (self-ignored by .iv/.gitignore)
   events/                     # optional JSONL replay export
 project checkout/
   work/{ledger.md,decisions.md,tasks/,features/,knowledge/}   # existing-compatible records
-  .iv-index.json              # Blood-owned incremental cache (gitignored)
+  .iv-index.json              # drip-owned incremental cache (excluded from git)
 ```
 
 `events` is append-only. Clients never write SQLite directly; daemon mutations are transactional
@@ -235,8 +242,9 @@ and append an event. Export/import must be deterministic enough for replay and t
 ## 5. Phased slice plan
 
 Each slice: one worktree, one PR, independent review, separately owner-gated. Run existing IV
-checks (`blood test`, `blood check`, `blood lint`, `blood build`) in every slice that touches the
-repo, even when only adding Rust/web files. No slice rewrites `src/` ranking behavior.
+checks (`cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test` in `drip/`)
+in every slice that touches the repo, even when only adding cockpit/web files. No slice rewrites
+`drip/` ranking behavior.
 
 ### P3-S1 (recommended first) — Headless shell: threads + worktree + one adapter + event log
 
@@ -245,21 +253,21 @@ repo, even when only adding Rust/web files. No slice rewrites `src/` ranking beh
   thread list/create/archive; git worktree create/remove; OpenCode adapter (subprocess,
   normalized events, permission hook stub); append-only event log; CLI commands
   (`project add/list`, `thread list/new/run/events`, `session stop`); UDS daemon/CLI control.
-  Context-drip invocation stub calls existing `iv serve`/`iv pack` via subprocess (no
+  Context-drip invocation calls the existing `iv drip` CLI via subprocess (no
   reimplementation).
 - **Language:** Rust (daemon + CLI); tests in Rust.
 - **Risk tier:** green (local CLI/subprocess/worktree; no listener, no network, no secrets).
 - **Acceptance checks:** `cargo fmt --check`, `cargo clippy -- -D warnings`, `cargo test` covering
   temp-git-repo worktree creation, event sequencing, fake adapter fixture, and policy deny path;
   manual smoke: register a project, create a thread, launch one real OpenCode run, see ordered
-  events and `.iv-index.json`/Blood outputs untouched; no listening TCP socket; existing Blood
+  events and existing pack bytes unchanged; no listening TCP socket; existing drip
   checks green; docs updated in `cockpit/README.md`.
 - **Dependencies:** owner picks first harness (recommend OpenCode); Rust/git toolchain; owner go
   for P3-S1.
 - **Suggested layout:**
   `cockpit/{Cargo.toml, migrations/, crates/iv-cockpit-core/, crates/iv-cockpitd/,
   crates/iv-cockpit-cli/, crates/iv-adapter/ (contract), crates/iv-adapter-opencode/,
-  tests/fixtures/}` — keep blood `src/` and `io-lens/` independent.
+  tests/fixtures/}` — keep `drip/` and `io-lens/` independent.
 
 ### P3-S2 — Local cockpit UI (loopback-only)
 
@@ -273,7 +281,7 @@ repo, even when only adding Rust/web files. No slice rewrites `src/` ranking beh
   current "HTTP serving not authorized" rule. Loopback only, no remote bind, no TLS.
 - **Acceptance checks:** UI typecheck/build/tests; API tests reject missing token and non-loopback
   bind; verify with `ss -ltnp` only `127.0.0.1`; manual smoke of thread create + streaming events;
-  no network calls/assets in built bundle; Blood checks green.
+  no network calls/assets in built bundle; drip checks green.
 - **Dependencies:** P3-S1; owner approval of loopback listener.
 
 ### P3-S3 — Harness breadth (Claude Code, Codex)
@@ -285,7 +293,7 @@ repo, even when only adding Rust/web files. No slice rewrites `src/` ranking beh
 - **Language:** Rust adapters.
 - **Risk tier:** green (subprocess/local only, bring-your-own auth untouched).
 - **Acceptance checks:** contract tests against fixture streams; real manual run per harness;
-  no credential/env capture in events; deterministic event normalization tests; Blood checks
+  no credential/env capture in events; deterministic event normalization tests; drip checks
   green.
 - **Dependencies:** P3-S1; can proceed in parallel with S2.
 
@@ -300,7 +308,7 @@ repo, even when only adding Rust/web files. No slice rewrites `src/` ranking beh
 - **Risk tier:** amber (permission model, security/access control, pushes/PR creation).
 - **Acceptance checks:** integration tests with temp git repo/remote for worktree diff, commit,
   push guard refusal, PR-preflight failure; policy unit tests for every mode/tier; UI tests for
-  confirmation and Full-access warning; no auto-merge path exists; Blood checks green.
+  confirmation and Full-access warning; no auto-merge path exists; drip checks green.
 - **Dependencies:** P3-S1, P3-S2 (UI), P3-S3 optional.
 
 ### P3-S5 — Institution layer: roles, records, review gate, receipts/replay, live view
@@ -315,7 +323,7 @@ repo, even when only adding Rust/web files. No slice rewrites `src/` ranking beh
 - **Acceptance checks:** round-trip tests: cockpit-written ledger/decisions/tasks parse with
   `iv drip` (pack candidates include them, deterministic pack unchanged when read-only); reviewer
   cannot edit; merge action blocked until review approve + checks green; replay renders a recorded
-  session from events; no fake data in live view; Blood checks green and existing pack bytes
+  session from events; no fake data in live view; drip checks green and existing pack bytes
   unchanged.
 - **Dependencies:** P3-S1..S4.
 
@@ -324,7 +332,7 @@ repo, even when only adding Rust/web files. No slice rewrites `src/` ranking beh
 - **Goal:** polished desktop app (Tauri 2) over the same daemon/UI, and a written remote-access
   design for owner decision — not an implementation.
 - **Scope:** Tauri wrapper, local packaging/signing prep, auto-start of daemon, updater deferred;
-  remote/phone design doc (auth, TLS termination outside Blood, private-network option, threat
+  remote/phone design doc (auth, TLS termination outside the drip, private-network option, threat
   model) left as a proposal only.
 - **Language:** Rust (Tauri host) + TypeScript UI; docs.
 - **Risk tier:** amber (packaging/signing); remote access itself remains separately owner-gated
@@ -332,7 +340,7 @@ repo, even when only adding Rust/web files. No slice rewrites `src/` ranking beh
   separately gated.
 - **Acceptance checks:** desktop build/local smoke on chosen platform; no remote listener;
   signing/release steps documented but not published; security review of proposed remote design;
-  Blood checks green.
+  drip checks green.
 - **Dependencies:** P3-S2, P3-S4/S5; explicit owner decisions on packaging platform and remote
   access.
 

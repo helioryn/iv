@@ -1,13 +1,5 @@
 pub fn ascii_lower(s: &str) -> String {
-    s.chars()
-        .map(|c| {
-            if c.is_ascii_uppercase() {
-                c.to_ascii_lowercase()
-            } else {
-                c
-            }
-        })
-        .collect()
+    s.to_ascii_lowercase()
 }
 
 fn is_word_byte(b: u8) -> bool {

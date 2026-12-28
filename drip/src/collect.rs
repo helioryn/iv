@@ -1,10 +1,16 @@
-use crate::index::Index;
-use crate::model::{drop_suffix, Batch, Candidate, Receipt, SourceStatus};
-use crate::sanitize::scrub;
+use crate::fsutil::{lstat_inside, read_regular};
+use crate::index::{stamp_of, Index, IndexEntry, CACHE_FILE};
+use crate::model::{drop_suffix, excerpt, Batch, Candidate, Receipt, SourceStatus};
 use crate::textutil::{basename, basename_no_md};
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+/// Size cap for notes, docs and repo files.
+pub const SMALL_FILE_CAP: u64 = 131_072;
+pub const GIT_LOG_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Clone, Debug)]
 pub struct TaskSection {
@@ -50,17 +56,17 @@ pub fn display_source(source_dir: &str, home: &str) -> String {
     source_dir.to_string()
 }
 
+/// Uncapped read for the structured records.
 fn read_text(source: &Path, rel: &str) -> Option<String> {
-    let full = source.join(rel);
-    let meta = fs::symlink_metadata(&full).ok()?;
-    if !meta.file_type().is_file() || meta.len() > 131072 {
-        return None;
-    }
-    fs::read_to_string(full).ok()
+    let (full, meta) = lstat_inside(source, rel)?;
+    read_regular(&full, &meta, None)
 }
 
 fn list_md_names(source: &Path, rel: &str) -> Option<Vec<String>> {
-    let dir = source.join(rel);
+    let (dir, meta) = lstat_inside(source, rel)?;
+    if !meta.file_type().is_dir() {
+        return None;
+    }
     let mut names = Vec::new();
     for entry in fs::read_dir(dir).ok()? {
         let entry = entry.ok()?;
@@ -77,6 +83,7 @@ fn excluded_dir_name(name: &str) -> bool {
     matches!(
         name,
         ".git"
+            | ".iv"
             | "node_modules"
             | "target"
             | "build"
@@ -88,9 +95,6 @@ fn excluded_dir_name(name: &str) -> bool {
             | "vendor"
             | ".cache"
             | "coverage"
-            | "blood-build"
-            | ".blood"
-            | ".blood-db"
             | ".tmp"
             | "logs"
             | "approvals"
@@ -110,9 +114,9 @@ fn excluded_ext(lower: &str) -> bool {
 
 fn allowed_text_ext(lower: &str) -> bool {
     const EXTS: &[&str] = &[
-        ".blood", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".py", ".sh", ".json", ".jsonc",
-        ".yml", ".yaml", ".toml", ".xml", ".plist", ".css", ".html", ".txt", ".sql", ".swift",
-        ".kt", ".java", ".c", ".h", ".cc", ".rs", ".go", ".rb", ".conf", ".ini", ".m",
+        ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".py", ".sh", ".json", ".jsonc", ".yml",
+        ".yaml", ".toml", ".xml", ".plist", ".css", ".html", ".txt", ".sql", ".swift", ".kt",
+        ".java", ".c", ".h", ".cc", ".rs", ".go", ".rb", ".conf", ".ini", ".m",
     ];
     EXTS.iter().any(|e| lower.ends_with(e))
 }
@@ -126,7 +130,7 @@ pub fn file_allowed(rel: &str) -> bool {
     if lower.contains("secret") || lower.contains("credential") || lower.contains("transcript") {
         return false;
     }
-    if lower == ".ds_store" || name == ".iv-index.json" {
+    if lower == ".ds_store" || name == CACHE_FILE || rel.split('/').any(|c| c == ".iv") {
         return false;
     }
     if excluded_ext(&lower) {
@@ -213,26 +217,84 @@ fn add_batch(dst: &mut Vec<Candidate>, batch: &Batch) {
     dst.extend(batch.facts.iter().cloned());
 }
 
-fn cached_or_build<F>(index: &mut Index, source: &Path, rel: &str, build: F) -> Batch
-where
-    F: FnOnce() -> Batch,
-{
-    if let Some(entry) = index.hit(source, rel) {
-        return Batch {
-            facts: entry.facts.clone(),
-            dropped_receipt: entry.dropped_receipt,
-            dropped_empty: entry.dropped_empty,
-        };
+/// The cache loaded at the start of a run and the entries this run actually used.
+struct Cache<'a> {
+    source: &'a Path,
+    old: Index,
+    new: Index,
+}
+
+struct Reader<'a> {
+    kind: &'a str,
+    cap: Option<u64>,
+    limit: usize,
+}
+
+impl Cache<'_> {
+    /// Reuse a valid cached entry for an unchanged file, otherwise read and parse it.
+    fn load(
+        &mut self,
+        rel: &str,
+        reader: Reader<'_>,
+        build: impl FnOnce(&str) -> (u64, Batch),
+    ) -> Option<(u64, Batch)> {
+        let (full, meta) = lstat_inside(self.source, rel)?;
+        if !meta.file_type().is_file() || reader.cap.is_some_and(|c| meta.len() > c) {
+            return None;
+        }
+        let stamp = stamp_of(&meta);
+        let limit = reader.limit as u64;
+        if let Some(entry) = stamp.and_then(|st| self.old.hit(rel, st)) {
+            if entry.is_valid_for(rel, reader.kind, limit) {
+                let entry = entry.clone();
+                let out = (
+                    entry.meta,
+                    Batch {
+                        facts: entry.facts.clone(),
+                        dropped_receipt: entry.dropped_receipt,
+                        dropped_empty: entry.dropped_empty,
+                    },
+                );
+                self.new.insert(entry);
+                return Some(out);
+            }
+        }
+        let text = read_regular(&full, &meta, reader.cap)?;
+        let (extra, batch) = build(&text);
+        if let Some((mtime_ns, size)) = stamp {
+            self.new.insert(IndexEntry {
+                path: rel.to_string(),
+                mtime_ns,
+                size,
+                dropped_receipt: batch.dropped_receipt,
+                dropped_empty: batch.dropped_empty,
+                meta: extra,
+                limit,
+                facts: batch.facts.clone(),
+            });
+        }
+        Some((extra, batch))
     }
-    let batch = build();
-    index.store(
-        source,
-        rel,
-        batch.facts.clone(),
-        batch.dropped_receipt,
-        batch.dropped_empty,
-    );
-    batch
+}
+
+fn record(kind: &str, limit: usize) -> Reader<'_> {
+    Reader {
+        kind,
+        cap: None,
+        limit,
+    }
+}
+
+fn small(kind: &str, limit: usize) -> Reader<'_> {
+    Reader {
+        kind,
+        cap: Some(SMALL_FILE_CAP),
+        limit,
+    }
+}
+
+fn dropped_of(b: &Batch) -> u64 {
+    b.dropped_receipt.saturating_add(b.dropped_empty)
 }
 
 #[derive(Clone, Debug)]
@@ -314,7 +376,7 @@ fn markdown_chunks(text: &str, skip_tables: bool) -> Vec<Chunk> {
     out
 }
 
-fn markdown_facts(
+pub fn markdown_facts(
     path: &str,
     text: &str,
     kind: &str,
@@ -390,7 +452,7 @@ fn wanted_section(section: &str) -> bool {
         || section.starts_with("Parked")
 }
 
-fn ledger_facts(text: &str, path: &str) -> Batch {
+pub fn ledger_facts(text: &str, path: &str) -> Batch {
     let mut b = Batch::default();
     let mut section = String::new();
     for (i, line) in text.lines().enumerate() {
@@ -433,7 +495,7 @@ fn ledger_facts(text: &str, path: &str) -> Batch {
     b
 }
 
-fn decision_facts(text: &str, path: &str) -> (usize, Batch) {
+pub fn decision_facts(text: &str, path: &str) -> (usize, Batch) {
     struct Entry {
         heading: String,
         line: u64,
@@ -499,7 +561,7 @@ fn decision_facts(text: &str, path: &str) -> (usize, Batch) {
     (sections, batch)
 }
 
-fn parse_task(path: &str, text: &str) -> TaskDoc {
+pub fn parse_task(path: &str, text: &str) -> TaskDoc {
     let mut title = String::new();
     let mut title_line = 1u64;
     let mut has_title = false;
@@ -607,7 +669,7 @@ pub fn task_facts(doc: &TaskDoc) -> Batch {
     batch
 }
 
-fn feature_facts(path: &str, text: &str) -> Batch {
+pub fn feature_facts(path: &str, text: &str) -> Batch {
     let mut batch = Batch::default();
     for (i, line) in text.lines().enumerate() {
         let t = line.trim();
@@ -632,7 +694,7 @@ fn feature_facts(path: &str, text: &str) -> Batch {
     batch
 }
 
-fn repo_file_facts(rel: &str, text: &str) -> Batch {
+pub fn repo_file_facts(rel: &str, text: &str) -> Batch {
     let mut b = Batch::default();
     let mut picked = String::new();
     let mut first = 0u64;
@@ -689,15 +751,19 @@ pub fn collect_local(source_dir: &str, home: &str) -> Collected {
         return c;
     }
     c.available = true;
-    let mut index = Index::load(&source);
+    let mut index = Cache {
+        source: &source,
+        old: Index::load(&source),
+        new: Index::default(),
+    };
 
-    match read_text(&source, "work/ledger.md") {
-        Some(text) => {
-            let batch = cached_or_build(&mut index, &source, "work/ledger.md", || {
-                ledger_facts(&text, "work/ledger.md")
-            });
+    let ledger = index.load("work/ledger.md", record("ledger", 0), |t| {
+        (0, ledger_facts(t, "work/ledger.md"))
+    });
+    match ledger {
+        Some((_, batch)) => {
             let n = batch.facts.len() as u64;
-            let dropped = batch.dropped_receipt + batch.dropped_empty;
+            let dropped = dropped_of(&batch);
             add_batch(&mut c.source_facts, &batch);
             let detail = if n == 0 && dropped == 0 {
                 "work/ledger.md has no ledger rows".to_string()
@@ -717,13 +783,14 @@ pub fn collect_local(source_dir: &str, home: &str) -> Collected {
         ),
     }
 
-    match read_text(&source, "work/decisions.md") {
-        Some(text) => {
-            let parsed = decision_facts(&text, "work/decisions.md");
-            let sections = parsed.0;
-            let batch = cached_or_build(&mut index, &source, "work/decisions.md", || parsed.1);
+    let decisions = index.load("work/decisions.md", record("decision", 0), |t| {
+        let (sections, batch) = decision_facts(t, "work/decisions.md");
+        (sections as u64, batch)
+    });
+    match decisions {
+        Some((sections, batch)) => {
             let n = batch.facts.len() as u64;
-            let dropped = batch.dropped_receipt + batch.dropped_empty;
+            let dropped = dropped_of(&batch);
             add_batch(&mut c.source_facts, &batch);
             let detail = if n == 0 && dropped == 0 {
                 "work/decisions.md has no sections".to_string()
@@ -786,18 +853,16 @@ pub fn collect_local(source_dir: &str, home: &str) -> Collected {
                 if !file_allowed(&rel) {
                     continue;
                 }
-                match read_text(&source, &rel) {
-                    Some(text) => {
-                        facts_all.merge(cached_or_build(&mut index, &source, &rel, || {
-                            feature_facts(&rel, &text)
-                        }));
+                match index.load(&rel, record("feature", 0), |t| (0, feature_facts(&rel, t))) {
+                    Some((_, batch)) => {
+                        facts_all.merge(batch);
                         loaded += 1;
                     }
                     None => failed += 1,
                 }
             }
             let n = facts_all.facts.len() as u64;
-            let dropped = facts_all.dropped_receipt + facts_all.dropped_empty;
+            let dropped = dropped_of(&facts_all);
             add_batch(&mut c.source_facts, &facts_all);
             let detail = if n == 0 && failed == 0 && dropped == 0 {
                 format!("{loaded} feature files, no facts")
@@ -827,18 +892,19 @@ pub fn collect_local(source_dir: &str, home: &str) -> Collected {
                 if !file_allowed(&rel) {
                     continue;
                 }
-                match read_text(&source, &rel) {
-                    Some(text) => {
-                        facts_all.merge(cached_or_build(&mut index, &source, &rel, || {
-                            markdown_facts(&rel, &text, "knowledge", 10, false)
-                        }));
+                let got = index.load(&rel, record("knowledge", 10), |t| {
+                    (0, markdown_facts(&rel, t, "knowledge", 10, false))
+                });
+                match got {
+                    Some((_, batch)) => {
+                        facts_all.merge(batch);
                         loaded += 1;
                     }
                     None => failed += 1,
                 }
             }
             let n = facts_all.facts.len() as u64;
-            let dropped = facts_all.dropped_receipt + facts_all.dropped_empty;
+            let dropped = dropped_of(&facts_all);
             add_batch(&mut c.source_facts, &facts_all);
             let detail = if n == 0 && failed == 0 && dropped == 0 {
                 format!("{loaded} knowledge files, no chunks")
@@ -863,7 +929,7 @@ pub fn collect_local(source_dir: &str, home: &str) -> Collected {
         ),
     }
 
-    if !source.join("work").exists() {
+    if !lstat_inside(&source, "work").is_some_and(|(_, m)| m.file_type().is_dir()) {
         push_status(&mut c, "notes", "unavailable", "work directory not found");
     } else {
         let mut paths = Vec::new();
@@ -881,15 +947,14 @@ pub fn collect_local(source_dir: &str, home: &str) -> Collected {
             if !rel.ends_with(".md") || is_note_skip(&rel) || !file_allowed(&rel) {
                 continue;
             }
-            match read_text(&source, &rel) {
-                Some(text) => {
-                    let left = 240 - chunks;
-                    let per_file = left.min(8) as usize;
-                    let batch = cached_or_build(&mut index, &source, &rel, || {
-                        markdown_facts(&rel, &text, "note", per_file, false)
-                    });
-                    dropped_receipt += batch.dropped_receipt;
-                    dropped_empty += batch.dropped_empty;
+            let per_file = (240 - chunks).min(8) as usize;
+            let got = index.load(&rel, small("note", per_file), |t| {
+                (0, markdown_facts(&rel, t, "note", per_file, false))
+            });
+            match got {
+                Some((_, batch)) => {
+                    dropped_receipt = dropped_receipt.saturating_add(batch.dropped_receipt);
+                    dropped_empty = dropped_empty.saturating_add(batch.dropped_empty);
                     chunks += batch.facts.len() as u64;
                     files_loaded += 1;
                     add_batch(&mut c.source_facts, &batch);
@@ -897,7 +962,7 @@ pub fn collect_local(source_dir: &str, home: &str) -> Collected {
                 None => failed += 1,
             }
         }
-        let dropped = dropped_receipt + dropped_empty;
+        let dropped = dropped_receipt.saturating_add(dropped_empty);
         let detail = if files_loaded == 0 && failed == 0 && dropped == 0 {
             "0 note files under work/".to_string()
         } else {
@@ -940,15 +1005,14 @@ pub fn collect_local(source_dir: &str, home: &str) -> Collected {
             if docs_files >= 80 || docs_chunks >= 120 {
                 continue;
             }
-            match read_text(&source, &rel) {
-                Some(text) => {
-                    let left = 120 - docs_chunks;
-                    let per_file = left.min(8) as usize;
-                    let batch = cached_or_build(&mut index, &source, &rel, || {
-                        markdown_facts(&rel, &text, "doc", per_file, false)
-                    });
-                    docs_dr += batch.dropped_receipt;
-                    docs_de += batch.dropped_empty;
+            let per_file = (120 - docs_chunks).min(6) as usize;
+            let got = index.load(&rel, small("doc", per_file), |t| {
+                (0, markdown_facts(&rel, t, "doc", per_file, false))
+            });
+            match got {
+                Some((_, batch)) => {
+                    docs_dr = docs_dr.saturating_add(batch.dropped_receipt);
+                    docs_de = docs_de.saturating_add(batch.dropped_empty);
                     docs_chunks += batch.facts.len() as u64;
                     docs_files += 1;
                     add_batch(&mut c.source_facts, &batch);
@@ -956,12 +1020,10 @@ pub fn collect_local(source_dir: &str, home: &str) -> Collected {
                 None => docs_failed += 1,
             }
         } else if repo_files < 80 {
-            match read_text(&source, &rel) {
-                Some(text) => {
-                    let batch =
-                        cached_or_build(&mut index, &source, &rel, || repo_file_facts(&rel, &text));
-                    repo_dr += batch.dropped_receipt;
-                    repo_de += batch.dropped_empty;
+            match index.load(&rel, small("repo", 1), |t| (0, repo_file_facts(&rel, t))) {
+                Some((_, batch)) => {
+                    repo_dr = repo_dr.saturating_add(batch.dropped_receipt);
+                    repo_de = repo_de.saturating_add(batch.dropped_empty);
                     repo_facts += batch.facts.len() as u64;
                     repo_files += 1;
                     add_batch(&mut c.source_facts, &batch);
@@ -970,7 +1032,7 @@ pub fn collect_local(source_dir: &str, home: &str) -> Collected {
             }
         }
     }
-    let docs_dropped = docs_dr + docs_de;
+    let docs_dropped = docs_dr.saturating_add(docs_de);
     let docs_detail = if docs_files == 0 && docs_failed == 0 && docs_dropped == 0 {
         "0 markdown docs outside work/".to_string()
     } else {
@@ -990,7 +1052,7 @@ pub fn collect_local(source_dir: &str, home: &str) -> Collected {
         state_of(docs_files, docs_failed, docs_dropped),
         &docs_detail,
     );
-    let repo_dropped = repo_dr + repo_de;
+    let repo_dropped = repo_dr.saturating_add(repo_de);
     let repo_detail = if repo_files == 0 && repo_failed == 0 && repo_dropped == 0 {
         "0 eligible repo files".to_string()
     } else {
@@ -1010,7 +1072,8 @@ pub fn collect_local(source_dir: &str, home: &str) -> Collected {
         state_of(repo_files, repo_failed, repo_dropped),
         &repo_detail,
     );
-    index.save(&source);
+    // Only entries used by this run survive, which prunes deleted files.
+    index.new.save(&source);
     c
 }
 
@@ -1025,12 +1088,13 @@ pub fn parse_git_log(text: &str) -> Vec<(String, String)> {
         if line.is_empty() {
             continue;
         }
-        let mut parts = line.split('\u{1f}');
-        let sha = parts.next().unwrap_or("");
+        let Some((sha, rest)) = line.split_once('\u{1f}') else {
+            continue;
+        };
         if !is_sha40(sha) {
             continue;
         }
-        let subject = parts.collect::<Vec<_>>().join(" ");
+        let subject = rest.replace('\u{1f}', " ");
         out.push((sha.to_string(), subject));
     }
     out
@@ -1067,44 +1131,84 @@ pub fn add_commits(c: &mut Collected, text: &str) {
     }
 }
 
+fn drain(mut r: impl Read + Send + 'static) -> std::thread::JoinHandle<Vec<u8>> {
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = r.read_to_end(&mut buf);
+        buf
+    })
+}
+
+/// Run the read-only `git log` probe with a timeout.
+pub fn git_log_text(source_dir: &str, timeout: Duration) -> Result<String, String> {
+    let mut cmd = Command::new("git");
+    cmd.args(["-C", source_dir, "log", "-n", "120", "--format=%H%x1f%s"]);
+    run_git_log(cmd, timeout)
+}
+
+fn run_git_log(mut cmd: Command, timeout: Duration) -> Result<String, String> {
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("io error: {:?}", e.kind()))?;
+    let out = drain(child.stdout.take().expect("piped stdout"));
+    let err = drain(child.stderr.take().expect("piped stderr"));
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(2)),
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("git log timed out".into());
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("io error: {:?}", e.kind()));
+            }
+        }
+    };
+    let stdout = out.join().unwrap_or_default();
+    let stderr = err.join().unwrap_or_default();
+    if status.success() {
+        return Ok(String::from_utf8_lossy(&stdout).into_owned());
+    }
+    match status.code() {
+        Some(code) => {
+            let stderr = String::from_utf8_lossy(&stderr);
+            let first = stderr.lines().next().unwrap_or("").trim();
+            let err = excerpt(first, 120);
+            if err.is_empty() {
+                Err(format!("git log failed (exit {code})"))
+            } else {
+                Err(format!("git log failed (exit {code}): {err}"))
+            }
+        }
+        None => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::ExitStatusExt;
+                if let Some(sig) = status.signal() {
+                    return Err(format!("git log killed (signal {sig})"));
+                }
+            }
+            Err("git log ended with an unknown status".into())
+        }
+    }
+}
+
 pub fn collect_git(c: &mut Collected, source_dir: &str) {
     if !c.available {
         push_status(c, "git", "unavailable", "source root not found");
         return;
     }
-    let output = Command::new("git")
-        .args(["-C", source_dir, "log", "-n", "120", "--format=%H%x1f%s"])
-        .output();
-    match output {
-        Ok(out) if out.status.success() => {
-            let text = String::from_utf8_lossy(&out.stdout);
-            add_commits(c, &text);
-        }
-        Ok(out) => {
-            let err = scrub(
-                String::from_utf8_lossy(&out.stderr)
-                    .lines()
-                    .next()
-                    .unwrap_or(""),
-            );
-            let code = out.status.code().unwrap_or(-1);
-            if err.is_empty() {
-                push_status(
-                    c,
-                    "git",
-                    "unavailable",
-                    &format!("git log failed (exit {code})"),
-                );
-            } else {
-                push_status(
-                    c,
-                    "git",
-                    "unavailable",
-                    &format!("git log failed (exit {code}): {err}"),
-                );
-            }
-        }
-        Err(_) => push_status(c, "git", "unavailable", "git log failed"),
+    match git_log_text(source_dir, GIT_LOG_TIMEOUT) {
+        Ok(text) => add_commits(c, &text),
+        Err(msg) => push_status(c, "git", "unavailable", &msg),
     }
 }
 
@@ -1118,4 +1222,29 @@ pub fn collect(source_dir: &str, home: &str, with_git: bool) -> Collected {
         push_status(&mut c, "git", "unavailable", "git probe skipped");
     }
     c
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn git_log_times_out_and_truncates_errors() {
+        let mut slow = Command::new("sleep");
+        slow.arg("5");
+        let start = Instant::now();
+        assert_eq!(
+            run_git_log(slow, Duration::from_millis(50)),
+            Err("git log timed out".into())
+        );
+        assert!(start.elapsed() < Duration::from_secs(4));
+
+        let mut fail = Command::new("sh");
+        fail.args(["-c", &format!("echo {} >&2; exit 3", "x".repeat(300))]);
+        let err = run_git_log(fail, Duration::from_secs(5)).unwrap_err();
+        assert_eq!(
+            err,
+            format!("git log failed (exit 3): {}...", "x".repeat(120))
+        );
+    }
 }

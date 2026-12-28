@@ -1,10 +1,11 @@
-use crate::pack::{drip, output_is_safe, pack_json};
+use crate::output::{parse_budget, recipe_summary, write_pack_file, Written};
+use crate::pack::{drip, output_is_safe, pack_json, DripResult};
 use crate::snapshot::{build as build_snapshot, snapshot_is_safe, snapshot_json};
 use crate::textutil::expand_home;
 use serde_json::{json, Value};
-use std::fs;
 use std::io::{self, BufRead, Write};
-use std::path::Path;
+
+pub const PROTOCOL_VERSION: &str = "2025-03-26";
 
 #[derive(Clone, Debug)]
 pub struct ServeCtx {
@@ -12,10 +13,14 @@ pub struct ServeCtx {
     pub home: String,
 }
 
+fn quote(s: &str) -> String {
+    serde_json::to_string(s).unwrap_or_else(|_| "\"error\"".into())
+}
+
 fn error_response(id_raw: &str, code: i64, message: &str) -> String {
     format!(
         "{{\"jsonrpc\":\"2.0\",\"id\":{id_raw},\"error\":{{\"code\":{code},\"message\":{}}}}}",
-        serde_json::to_string(message).unwrap_or_else(|_| "\"error\"".into())
+        quote(message)
     )
 }
 
@@ -23,74 +28,40 @@ fn result_response(id_raw: &str, result: &str) -> String {
     format!("{{\"jsonrpc\":\"2.0\",\"id\":{id_raw},\"result\":{result}}}")
 }
 
-fn tool_error(id_raw: &str, message: &str) -> String {
-    let result = json!({
-        "content": [{"type": "text", "text": message}],
-        "isError": true
-    });
-    result_response(id_raw, &result.to_string())
-}
-
-fn tool_result(id_raw: &str, texts: &[String], structured: Option<Value>) -> String {
-    let content: Vec<Value> = texts
+fn tool_result(id_raw: &str, texts: &[&str], is_error: bool, structured: Option<&str>) -> String {
+    let content = texts
         .iter()
-        .map(|t| json!({"type": "text", "text": t}))
-        .collect();
-    let mut result = json!({
-        "content": content,
-        "isError": false
-    });
-    if let Some(s) = structured {
-        result
-            .as_object_mut()
-            .unwrap()
-            .insert("structuredContent".into(), s);
+        .map(|t| format!("{{\"type\":\"text\",\"text\":{}}}", quote(t)))
+        .collect::<Vec<_>>()
+        .join(",");
+    let extra = structured
+        .map(|s| format!(",\"structuredContent\":{s}"))
+        .unwrap_or_default();
+    result_response(
+        id_raw,
+        &format!("{{\"content\":[{content}],\"isError\":{is_error}{extra}}}"),
+    )
+}
+
+fn tool_error(id_raw: &str, message: &str) -> String {
+    tool_result(id_raw, &[message], true, None)
+}
+
+const DRIP_TOOL: &str = r#"{"name":"iv_drip","description":"Drip a budgeted, receipt-backed context pack for one task or question from the source root and return it: the pack markdown as text content and the pack JSON as structured content. Exactly one of task/question. A requested snapshot is returned as an additional text content item; serve never writes files for iv_drip.","inputSchema":{"type":"object","properties":{"task":{"type":"string","description":"Task id to drip (e.g. T-20261224-177)"},"question":{"type":"string","description":"Question to drip an answer pack for"},"budget":{"type":"integer","minimum":0,"description":"Token budget for the pack markdown (required)"},"explain":{"type":"boolean","default":false,"description":"Add the explain section/object to the pack"},"snapshot":{"type":"boolean","default":false,"description":"Also return the frozen source-evidence snapshot JSON as an additional text content item"},"source":{"type":"string","description":"Source root for this call (default: the --source iv serve was launched with)"}},"required":["budget"]}}"#;
+const PACK_TOOL: &str = r#"{"name":"iv_pack","description":"Write the pack markdown as one session-start recipe file at the exact out path given (e.g. an AGENTS.md or CLAUDE.md a harness reads at session start). An existing target is refused unless force is set. Returns a confirmation with pack stats, not the pack content. Exactly one of task/question.","inputSchema":{"type":"object","properties":{"task":{"type":"string","description":"Task id to drip (e.g. T-20261224-177)"},"question":{"type":"string","description":"Question to drip an answer pack for"},"budget":{"type":"integer","minimum":0,"description":"Token budget for the pack markdown (required)"},"out":{"type":"string","description":"The one recipe file to write (required)"},"force":{"type":"boolean","default":false,"description":"Overwrite the target file if it already exists (default: refuse)"},"source":{"type":"string","description":"Source root for this call (default: the --source iv serve was launched with)"}},"required":["budget","out"]}}"#;
+
+fn tools_list() -> String {
+    format!("{{\"tools\":[{DRIP_TOOL},{PACK_TOOL}]}}")
+}
+
+fn arg_str(args: &Value, key: &str) -> Result<String, String> {
+    match args.get(key) {
+        None => Ok(String::new()),
+        Some(v) => v
+            .as_str()
+            .map(str::to_string)
+            .ok_or_else(|| format!("iv: {key} must be a string")),
     }
-    result_response(id_raw, &result.to_string())
-}
-
-fn tools_list() -> Value {
-    json!({
-        "tools": [
-            {
-                "name": "iv_drip",
-                "description": "Build a receipt-backed IV context pack for one task or question within a token budget",
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "task": {"type": "string"},
-                        "question": {"type": "string"},
-                        "budget": {"type": "integer"},
-                        "source": {"type": "string"},
-                        "explain": {"type": "boolean"},
-                        "snapshot": {"type": "boolean"}
-                    }
-                }
-            },
-            {
-                "name": "iv_pack",
-                "description": "Write the pack markdown as one session-start recipe file",
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "task": {"type": "string"},
-                        "question": {"type": "string"},
-                        "budget": {"type": "integer"},
-                        "out": {"type": "string"},
-                        "source": {"type": "string"},
-                        "force": {"type": "boolean"}
-                    },
-                    "required": ["out", "budget"]
-                }
-            }
-        ]
-    })
-}
-
-fn arg_str(args: &Value, key: &str) -> Option<String> {
-    args.get(key)
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string())
 }
 
 fn arg_bool(args: &Value, key: &str) -> Result<bool, String> {
@@ -102,17 +73,17 @@ fn arg_bool(args: &Value, key: &str) -> Result<bool, String> {
     }
 }
 
-fn arg_budget(args: &Value) -> Result<u64, String> {
-    match args.get("budget") {
-        Some(v) if v.is_u64() => Ok(v.as_u64().unwrap()),
-        Some(v) if v.is_i64() && v.as_i64().unwrap() >= 0 => Ok(v.as_i64().unwrap() as u64),
-        _ => Err("iv: --budget is required and must be a non-negative integer".into()),
-    }
+struct ToolArgs {
+    task: String,
+    question: String,
+    budget: u64,
+    source: String,
 }
 
-fn validate_selector(args: &Value) -> Result<(String, String), String> {
-    let task = arg_str(args, "task").unwrap_or_default();
-    let question = arg_str(args, "question").unwrap_or_default();
+fn validate_args(args: &Value, ctx: &ServeCtx) -> Result<ToolArgs, String> {
+    let task = arg_str(args, "task")?.trim().to_string();
+    let question = arg_str(args, "question")?.trim().to_string();
+    let source = arg_str(args, "source")?;
     if !task.is_empty() && !question.is_empty() {
         return Err("iv: pass exactly one of --task or --question, not both".into());
     }
@@ -121,142 +92,102 @@ fn validate_selector(args: &Value) -> Result<(String, String), String> {
             "iv: --task is required (e.g. --task T-20261224-177) or pass --question \"...\"".into(),
         );
     }
-    Ok((task, question))
+    let budget = args
+        .get("budget")
+        .filter(|v| v.is_number())
+        .and_then(|v| parse_budget(&v.to_string()))
+        .ok_or("iv: --budget is required and must be a non-negative integer")?;
+    let source = if source.is_empty() {
+        ctx.source.clone()
+    } else {
+        expand_home(&source, &ctx.home)
+    };
+    Ok(ToolArgs {
+        task,
+        question,
+        budget,
+        source,
+    })
 }
 
-fn resolve_source(ctx: &ServeCtx, args: &Value) -> String {
-    match arg_str(args, "source") {
-        Some(s) if !s.is_empty() => expand_home(&s, &ctx.home),
-        _ => ctx.source.clone(),
+fn build_pack(ctx: &ServeCtx, ta: &ToolArgs, explain: bool) -> DripResult {
+    drip(
+        &ta.source,
+        &ctx.home,
+        &ta.task,
+        &ta.question,
+        ta.budget,
+        explain,
+        true,
+    )
+}
+
+fn structured_json(res: &DripResult) -> Result<String, serde_json::Error> {
+    let mut base = serde_json::to_string(&res.pack)?;
+    if let Some(ex) = &res.explain {
+        base.pop();
+        base.push_str(",\"explain\":");
+        base.push_str(&serde_json::to_string(ex)?);
+        base.push('}');
     }
+    Ok(base)
 }
 
-fn call_drip(id_raw: &str, args: &Value, ctx: &ServeCtx) -> String {
-    let explain = match arg_bool(args, "explain") {
-        Ok(v) => v,
-        Err(m) => return tool_error(id_raw, &m),
+/// Gate a built pack and assemble the `iv_drip` result; a refusal carries no pack content.
+pub fn drip_response(id_raw: &str, res: &DripResult, snap_text: Option<&str>) -> String {
+    let (Ok(json_text), Ok(structured)) = (pack_json(res), structured_json(res)) else {
+        return tool_error(id_raw, "iv: JSON error");
     };
-    let snapshot = match arg_bool(args, "snapshot") {
-        Ok(v) => v,
-        Err(m) => return tool_error(id_raw, &m),
-    };
-    let (task, question) = match validate_selector(args) {
-        Ok(v) => v,
-        Err(m) => return tool_error(id_raw, &m),
-    };
-    let budget = match arg_budget(args) {
-        Ok(v) => v,
-        Err(m) => return tool_error(id_raw, &m),
-    };
-    let source = resolve_source(ctx, args);
-    let res = drip(&source, &ctx.home, &task, &question, budget, explain, true);
-    let json_text = match pack_json(&res) {
-        Ok(t) => t,
-        Err(_) => return tool_error(id_raw, "iv: JSON error"),
-    };
-    if !output_is_safe(&res, &json_text) {
+    if !output_is_safe(res, &json_text) {
         return tool_error(
             id_raw,
             "iv: refusing to return pack: output failed safety check",
         );
     }
-    let mut texts = vec![res.markdown.clone()];
-    if snapshot {
-        let snap = build_snapshot(&source, &res.pack, !question.is_empty());
-        let snap_text = match snapshot_json(&snap) {
-            Ok(t) => t,
-            Err(_) => return tool_error(id_raw, "iv: JSON error"),
-        };
-        if !snapshot_is_safe(&snap, &snap_text) {
-            return tool_error(
-                id_raw,
-                "iv: refusing to return pack: snapshot failed safety check",
-            );
-        }
-        texts.push(snap_text.trim().to_string());
-    }
-    let structured = serde_json::from_str(&json_text).unwrap_or(Value::Null);
-    tool_result(id_raw, &texts, Some(structured))
+    let mut texts = vec![res.markdown.as_str()];
+    texts.extend(snap_text);
+    tool_result(id_raw, &texts, false, Some(&structured))
 }
 
-fn write_pack_file(markdown: &str, out_file: &str, force: bool) -> Result<u8, String> {
-    if !force && Path::new(out_file).exists() {
-        return Ok(2);
-    }
-    if let Some(parent) = Path::new(out_file).parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent).map_err(|e| format!("iv: io error: {e}"))?;
+fn call_drip(id_raw: &str, args: &Value, ctx: &ServeCtx) -> Result<String, String> {
+    let explain = arg_bool(args, "explain")?;
+    let snapshot = arg_bool(args, "snapshot")?;
+    let ta = validate_args(args, ctx)?;
+    let res = build_pack(ctx, &ta, explain);
+    let snap_text = if snapshot {
+        let snap = build_snapshot(&ta.source, &res.pack, !ta.question.is_empty());
+        let text = snapshot_json(&snap).map_err(|_| "iv: JSON error".to_string())?;
+        if !snapshot_is_safe(&snap, &text) {
+            return Err("iv: refusing to return pack: snapshot failed safety check".into());
         }
-    }
-    fs::write(out_file, markdown).map_err(|e| format!("iv: io error: {e}"))?;
-    Ok(0)
+        Some(text.trim().to_string())
+    } else {
+        None
+    };
+    Ok(drip_response(id_raw, &res, snap_text.as_deref()))
 }
 
-fn call_pack(id_raw: &str, args: &Value, ctx: &ServeCtx) -> String {
-    let force = match arg_bool(args, "force") {
-        Ok(v) => v,
-        Err(m) => return tool_error(id_raw, &m),
-    };
-    let out = match arg_str(args, "out") {
-        Some(s) => s,
-        None => return tool_error(id_raw, "iv: out must be a string"),
-    };
+fn call_pack(id_raw: &str, args: &Value, ctx: &ServeCtx) -> Result<String, String> {
+    let force = arg_bool(args, "force")?;
+    let out = arg_str(args, "out")?;
+    let ta = validate_args(args, ctx)?;
     if out.trim().is_empty() {
-        return tool_error(
-            id_raw,
-            "iv: --out FILE is required for pack (the one recipe file to write, e.g. --out AGENTS.md)",
-        );
-    }
-    let (task, question) = match validate_selector(args) {
-        Ok(v) => v,
-        Err(m) => return tool_error(id_raw, &m),
-    };
-    let budget = match arg_budget(args) {
-        Ok(v) => v,
-        Err(m) => return tool_error(id_raw, &m),
-    };
-    let source = resolve_source(ctx, args);
-    let res = drip(&source, &ctx.home, &task, &question, budget, false, true);
-    let json_text = match pack_json(&res) {
-        Ok(t) => t,
-        Err(_) => return tool_error(id_raw, "iv: JSON error"),
-    };
-    if !output_is_safe(&res, &json_text) {
-        return tool_error(
-            id_raw,
-            "iv: refusing to write recipe: output failed safety check",
+        return Err(
+            "iv: --out FILE is required for pack (the one recipe file to write, e.g. --out AGENTS.md)"
+                .into(),
         );
     }
     let out_file = expand_home(&out, &ctx.home);
-    match write_pack_file(&res.markdown, &out_file, force) {
-        Ok(1) => tool_error(
-            id_raw,
-            "iv: refusing to write recipe: output failed safety check",
-        ),
-        Ok(2) => tool_error(
-            id_raw,
-            &format!("iv: refusing to write recipe: {out_file} already exists (pass --force to overwrite)"),
-        ),
-        Ok(_) => {
-            let pack = &res.pack;
-            let mut msg = format!("iv: wrote {out_file} (session-start recipe)\n");
-            if !question.is_empty() {
-                msg.push_str(&format!("  question: {} (question mode)\n", pack.task));
-            } else {
-                let found = if pack.task_found { "found" } else { "not found" };
-                msg.push_str(&format!("  task: {} ({found})\n", pack.task));
-            }
-            msg.push_str(&format!(
-                "  facts: {} included, {} omitted of {}\n",
-                pack.stats.included, pack.stats.omitted, pack.stats.candidates
-            ));
-            msg.push_str(&format!(
-                "  budget: {} tokens; estimated {} tokens ({} bytes)\n",
-                pack.budget, pack.estimated_tokens, pack.pack_bytes
-            ));
-            tool_result(id_raw, &[msg], None)
+    let res = build_pack(ctx, &ta, false);
+    match write_pack_file(&res, &out_file, force)? {
+        Written::Refused => Err("iv: refusing to write recipe: output failed safety check".into()),
+        Written::Exists => Err(format!(
+            "iv: refusing to write recipe: {out_file} already exists (pass --force to overwrite)"
+        )),
+        Written::Ok => {
+            let msg = recipe_summary(&res.pack, &out_file, !ta.question.is_empty());
+            Ok(tool_result(id_raw, &[&msg], false, None))
         }
-        Err(m) => tool_error(id_raw, &m),
     }
 }
 
@@ -313,7 +244,7 @@ pub fn handle_line(line: &str, ctx: &ServeCtx) -> Option<String> {
             let negotiated = if requested == "2025-03-26" || requested == "2024-11-05" {
                 requested
             } else {
-                "2025-03-26"
+                PROTOCOL_VERSION
             };
             let result = json!({
                 "protocolVersion": negotiated,
@@ -323,7 +254,7 @@ pub fn handle_line(line: &str, ctx: &ServeCtx) -> Option<String> {
             Some(result_response(&id_raw, &result.to_string()))
         }
         "ping" => Some(result_response(&id_raw, "{}")),
-        "tools/list" => Some(result_response(&id_raw, &tools_list().to_string())),
+        "tools/list" => Some(result_response(&id_raw, &tools_list())),
         "tools/call" => {
             let params = match v.get("params") {
                 Some(p) => p,
@@ -369,25 +300,40 @@ pub fn handle_line(line: &str, ctx: &ServeCtx) -> Option<String> {
                     ))
                 }
             };
-            if name == "iv_drip" {
-                Some(call_drip(&id_raw, args, ctx))
+            let result = if name == "iv_drip" {
+                call_drip(&id_raw, args, ctx)
             } else {
-                Some(call_pack(&id_raw, args, ctx))
-            }
+                call_pack(&id_raw, args, ctx)
+            };
+            Some(result.unwrap_or_else(|m| tool_error(&id_raw, &m)))
         }
-        _ => Some(error_response(&id_raw, -32601, "Method not found")),
+        _ => Some(error_response(
+            &id_raw,
+            -32601,
+            &format!("Method not found: {method}"),
+        )),
+    }
+}
+
+/// Serve newline-delimited JSON-RPC until EOF. Lines that are not UTF-8 earn a parse error.
+pub fn serve_io(mut input: impl BufRead, mut output: impl Write, ctx: &ServeCtx) -> io::Result<()> {
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        if input.read_until(b'\n', &mut buf)? == 0 {
+            return Ok(());
+        }
+        let resp = match std::str::from_utf8(&buf) {
+            Ok(line) => handle_line(line, ctx),
+            Err(_) => Some(error_response("null", -32700, "Parse error")),
+        };
+        if let Some(resp) = resp {
+            writeln!(output, "{resp}")?;
+            output.flush()?;
+        }
     }
 }
 
 pub fn serve_stdio(ctx: ServeCtx) -> io::Result<()> {
-    let stdin = io::stdin();
-    let mut stdout = io::stdout();
-    for line in stdin.lock().lines() {
-        let line = line?;
-        if let Some(resp) = handle_line(&line, &ctx) {
-            writeln!(stdout, "{resp}")?;
-            stdout.flush()?;
-        }
-    }
-    Ok(())
+    serve_io(io::stdin().lock(), io::stdout().lock(), &ctx)
 }

@@ -1,11 +1,21 @@
-use crate::model::Pack;
-use crate::sanitize::{is_safe_output, scrub};
-use crate::textutil::{fnv1a64, hex16};
+//! Frozen source evidence written next to the pack as `snapshot.json` (opt-in `--snapshot`).
+
+use crate::fsutil::{lstat_inside, read_regular};
+use crate::model::{Pack, PackStats, Receipt, SourceInfo};
+use crate::pack::{receipt_is_safe, source_is_safe};
+use crate::sanitize::{
+    is_safe_output, is_safe_reference, is_safe_relative, mask_multiline_secrets, scrub,
+};
+use crate::textutil::{fnv1a64, hex16, limit};
 use serde::{Deserialize, Serialize};
-use std::fs;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+pub const MAX_EVIDENCE_LINES: usize = 8;
+pub const MAX_EVIDENCE_CHARS: usize = 240;
+pub const MAX_SOURCE_BYTES: u64 = 1_048_576;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SnapshotFile {
     pub path: String,
     pub available: bool,
@@ -14,149 +24,153 @@ pub struct SnapshotFile {
     pub fnv64: String,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct SnapshotEvidence {
-    pub id: String,
-    pub reference: String,
-    pub available: bool,
-    pub lines: Vec<String>,
-    pub note: String,
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnapshotCommit {
+    pub sha: String,
+    pub subject: String,
+    pub included: bool,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnapshotFact {
+    pub id: String,
+    pub kind: String,
+    pub receipt: Receipt,
+    pub score: u64,
+    pub reason: String,
+    pub excerpt: String,
+    pub included: bool,
+    pub omitted_reason: String,
+    pub evidence: Vec<String>,
+    pub evidence_note: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Snapshot {
     pub schema: u64,
+    pub generator: String,
+    pub toolchain: String,
+    pub pack_schema: u64,
+    pub mode: String,
     pub task: String,
-    pub question_mode: bool,
+    pub task_title: String,
+    pub budget: u64,
+    pub source: SourceInfo,
+    pub stats: PackStats,
     pub files: Vec<SnapshotFile>,
-    pub evidence: Vec<SnapshotEvidence>,
+    pub commits: Vec<SnapshotCommit>,
+    pub facts: Vec<SnapshotFact>,
 }
 
-pub fn build(source: &str, pack: &Pack, question_mode: bool) -> Snapshot {
+/// Read one cited file: regular files only, at most 1 MiB, no symlinks, inside the root.
+fn probe_file(source: &str, rel: &str) -> (u64, Option<String>) {
+    if !is_safe_relative(rel) {
+        return (0, None);
+    }
+    match lstat_inside(Path::new(source), rel) {
+        Some((full, meta)) => (
+            meta.len(),
+            read_regular(&full, &meta, Some(MAX_SOURCE_BYTES)),
+        ),
+        None => (0, None),
+    }
+}
+
+fn scrub_line(raw: &str) -> String {
+    limit(scrub(raw).trim(), MAX_EVIDENCE_CHARS)
+}
+
+pub fn build(source: &str, pack: &Pack, question: bool) -> Snapshot {
+    let mut cache: HashMap<String, Vec<String>> = HashMap::new();
+    let mut committed = HashSet::new();
     let mut files = Vec::new();
-    let mut seen = std::collections::BTreeSet::new();
-    let mut evidence = Vec::new();
-    for fact in &pack.facts {
-        if fact.receipt.kind == "commit" {
-            evidence.push(SnapshotEvidence {
-                id: fact.id.clone(),
-                reference: fact.receipt.reference.clone(),
-                available: true,
-                lines: vec![scrub(&fact.text)],
-                note: String::new(),
+    let mut commits = Vec::new();
+    let mut facts = Vec::new();
+    for f in &pack.facts {
+        let mut evidence = Vec::new();
+        let mut note = String::new();
+        let r = &f.receipt;
+        if r.kind == "commit" {
+            note = "commit receipt (see commits)".into();
+            if committed.insert(r.sha.clone()) {
+                commits.push(SnapshotCommit {
+                    sha: r.sha.clone(),
+                    subject: f
+                        .text
+                        .split_once(' ')
+                        .map_or(f.text.as_str(), |(_, s)| s)
+                        .to_string(),
+                    included: f.included,
+                });
+            }
+        } else {
+            let lines = cache.entry(r.path.clone()).or_insert_with(|| {
+                let (bytes, text) = probe_file(source, &r.path);
+                let lines: Vec<String> = text
+                    .as_deref()
+                    .map(|t| {
+                        mask_multiline_secrets(t)
+                            .lines()
+                            .map(str::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                files.push(SnapshotFile {
+                    path: r.path.clone(),
+                    available: text.is_some(),
+                    bytes,
+                    lines: lines.len() as u64,
+                    fnv64: text
+                        .map(|t| hex16(fnv1a64(t.as_bytes())))
+                        .unwrap_or_default(),
+                });
+                lines
             });
-            continue;
+            let n = lines.len() as u64;
+            if n == 0 || r.line_start == 0 || r.line_start > n || r.line_end < r.line_start {
+                note = "source lines unavailable at snapshot time".into();
+            } else {
+                let last = r.line_end.min(n);
+                let total = last - r.line_start + 1;
+                let start = (r.line_start - 1) as usize;
+                evidence.extend(
+                    lines[start..last as usize]
+                        .iter()
+                        .take(MAX_EVIDENCE_LINES)
+                        .map(|l| scrub_line(l)),
+                );
+                if total > MAX_EVIDENCE_LINES as u64 {
+                    note = format!("truncated to {MAX_EVIDENCE_LINES} of {total} cited lines");
+                }
+            }
         }
-        let path = fact.receipt.path.clone();
-        if seen.insert(path.clone()) {
-            files.push(file_entry(source, &path));
-        }
-        evidence.push(cite_lines(
-            source,
-            fact.id.as_str(),
-            &fact.receipt.reference,
-            &path,
-            fact.receipt.line_start,
-            fact.receipt.line_end,
-        ));
+        facts.push(SnapshotFact {
+            id: f.id.clone(),
+            kind: f.kind.clone(),
+            receipt: r.clone(),
+            score: f.score,
+            reason: f.reason.clone(),
+            excerpt: f.text.clone(),
+            included: f.included,
+            omitted_reason: f.omitted_reason.clone(),
+            evidence,
+            evidence_note: note,
+        });
     }
     Snapshot {
         schema: 1,
+        generator: pack.generator.clone(),
+        toolchain: pack.toolchain.clone(),
+        pack_schema: pack.schema,
+        mode: if question { "question" } else { "task" }.into(),
         task: pack.task.clone(),
-        question_mode,
+        task_title: pack.task_title.clone(),
+        budget: pack.budget,
+        source: pack.source.clone(),
+        stats: pack.stats.clone(),
         files,
-        evidence,
-    }
-}
-
-fn file_entry(source: &str, rel: &str) -> SnapshotFile {
-    let full = Path::new(source).join(rel);
-    match fs::symlink_metadata(&full) {
-        Ok(meta) if meta.file_type().is_file() && meta.len() <= 1_048_576 => {
-            match fs::read(&full) {
-                Ok(bytes) => SnapshotFile {
-                    path: rel.to_string(),
-                    available: true,
-                    bytes: bytes.len() as u64,
-                    lines: bytes.iter().filter(|b| **b == b'\n').count() as u64
-                        + if bytes.is_empty() { 0 } else { 1 },
-                    fnv64: hex16(fnv1a64(&bytes)),
-                },
-                Err(_) => SnapshotFile {
-                    path: rel.to_string(),
-                    available: false,
-                    bytes: meta.len(),
-                    lines: 0,
-                    fnv64: String::new(),
-                },
-            }
-        }
-        Ok(meta) => SnapshotFile {
-            path: rel.to_string(),
-            available: false,
-            bytes: meta.len(),
-            lines: 0,
-            fnv64: String::new(),
-        },
-        Err(_) => SnapshotFile {
-            path: rel.to_string(),
-            available: false,
-            bytes: 0,
-            lines: 0,
-            fnv64: String::new(),
-        },
-    }
-}
-
-fn cite_lines(
-    source: &str,
-    id: &str,
-    reference: &str,
-    path: &str,
-    start: u64,
-    end: u64,
-) -> SnapshotEvidence {
-    let full = Path::new(source).join(path);
-    let text = match fs::read_to_string(&full) {
-        Ok(t) => t,
-        Err(_) => {
-            return SnapshotEvidence {
-                id: id.to_string(),
-                reference: reference.to_string(),
-                available: false,
-                lines: Vec::new(),
-                note: "source unavailable".into(),
-            };
-        }
-    };
-    let all: Vec<&str> = text.lines().collect();
-    let mut lines = Vec::new();
-    let mut truncated = false;
-    for n in start..=end {
-        if lines.len() >= 8 {
-            truncated = true;
-            break;
-        }
-        if n == 0 || (n as usize) > all.len() {
-            continue;
-        }
-        let mut line = scrub(all[(n as usize) - 1]);
-        if line.len() > 240 {
-            line = crate::textutil::limit(&line, 240);
-            truncated = true;
-        }
-        lines.push(line);
-    }
-    SnapshotEvidence {
-        id: id.to_string(),
-        reference: reference.to_string(),
-        available: true,
-        lines,
-        note: if truncated {
-            "truncated".into()
-        } else {
-            String::new()
-        },
+        commits,
+        facts,
     }
 }
 
@@ -166,16 +180,35 @@ pub fn snapshot_json(snap: &Snapshot) -> Result<String, serde_json::Error> {
     Ok(s)
 }
 
-pub fn snapshot_is_safe(snap: &Snapshot, text: &str) -> bool {
-    if !is_safe_output(text) {
-        return false;
-    }
-    for e in &snap.evidence {
-        for line in &e.lines {
-            if !is_safe_output(line) {
-                return false;
-            }
-        }
-    }
-    true
+pub fn snapshot_is_safe(s: &Snapshot, text: &str) -> bool {
+    let header = [
+        text,
+        &s.generator,
+        &s.toolchain,
+        &s.mode,
+        &s.task,
+        &s.task_title,
+    ];
+    header.iter().all(|v| is_safe_output(v))
+        && source_is_safe(&s.source)
+        && s.files.iter().all(|f| {
+            is_safe_relative(&f.path) && is_safe_reference(&f.path) && is_safe_output(&f.fnv64)
+        })
+        && s.commits
+            .iter()
+            .all(|c| is_safe_output(&c.sha) && is_safe_output(&c.subject))
+        && s.facts.iter().all(|f| {
+            [
+                &f.id,
+                &f.kind,
+                &f.reason,
+                &f.excerpt,
+                &f.omitted_reason,
+                &f.evidence_note,
+            ]
+            .iter()
+            .all(|v| is_safe_output(v))
+                && receipt_is_safe(&f.receipt)
+                && f.evidence.iter().all(|l| is_safe_output(l))
+        })
 }

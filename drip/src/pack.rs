@@ -387,7 +387,7 @@ fn adjust_statuses(
     dropped_receipt: u64,
     dropped_empty: u64,
 ) -> Vec<SourceStatus> {
-    let dropped = dropped_receipt + dropped_empty;
+    let dropped = dropped_receipt.saturating_add(dropped_empty);
     let suffix = drop_suffix(dropped_receipt, dropped_empty);
     statuses
         .into_iter()
@@ -418,7 +418,7 @@ pub fn build(
     let ctx = ranked.ctx.clone();
     let statuses = adjust_statuses(statuses_in, ranked.dropped_receipt, ranked.dropped_empty);
     let mut base_notes = Vec::new();
-    let task_dropped = ranked.dropped_receipt + ranked.dropped_empty;
+    let task_dropped = ranked.dropped_receipt.saturating_add(ranked.dropped_empty);
     if task_dropped > 0 {
         base_notes.push(format!(
             "{task_dropped} task candidate(s) dropped ({})",
@@ -615,17 +615,25 @@ pub fn build_question(
     let ctx = ranked.ctx.clone();
     let statuses = adjust_statuses(statuses_in, ranked.dropped_receipt, ranked.dropped_empty);
     let qid = question_id(question);
-    let shown = crate::rank::normalize_question(question);
+    let shown = excerpt(&ctx.title, 200);
     let mut base_notes = vec![
         "question mode: facts ranked by keyword overlap with the question; no task file targeted"
             .to_string(),
     ];
-    let task_dropped = ranked.dropped_receipt + ranked.dropped_empty;
+    let task_dropped = ranked.dropped_receipt.saturating_add(ranked.dropped_empty);
     if task_dropped > 0 {
         base_notes.push(format!(
             "{task_dropped} task candidate(s) dropped ({})",
             drop_reason(ranked.dropped_receipt, ranked.dropped_empty)
         ));
+    }
+    if ranked.facts.is_empty() {
+        let counts = source_counts(&statuses);
+        if counts.3 == statuses.len() as u64 && !statuses.is_empty() {
+            base_notes.push("source root unavailable; no facts ingested".into());
+        } else {
+            base_notes.push("no facts ingested".into());
+        }
     }
     let facts = ranked.facts;
     let eligible: Vec<usize> = facts
@@ -634,7 +642,7 @@ pub fn build_question(
         .filter(|(_, f)| f.omitted_reason.is_empty())
         .map(|(i, _)| i)
         .collect();
-    if eligible.is_empty() {
+    if eligible.is_empty() && !facts.is_empty() {
         base_notes.push("no facts matched the question".into());
     }
     let mut included_count = 0usize;
@@ -735,31 +743,82 @@ pub fn build_question(
     })
 }
 
+#[derive(serde::Serialize)]
+struct ExplainedPack<'a> {
+    #[serde(flatten)]
+    pack: &'a Pack,
+    explain: &'a ExplainInfo,
+}
+
+/// Serialize the pack in schema field order; `explain` is appended last when present.
 pub fn pack_json(res: &DripResult) -> Result<String, serde_json::Error> {
-    let mut value = serde_json::to_value(&res.pack)?;
-    if let Some(ex) = &res.explain {
-        if let Some(obj) = value.as_object_mut() {
-            obj.insert("explain".into(), serde_json::to_value(ex)?);
-        }
-    }
-    let mut pretty = serde_json::to_string_pretty(&value)?;
+    let mut pretty = match &res.explain {
+        Some(explain) => serde_json::to_string_pretty(&ExplainedPack {
+            pack: &res.pack,
+            explain,
+        })?,
+        None => serde_json::to_string_pretty(&res.pack)?,
+    };
     pretty.push('\n');
     Ok(pretty)
 }
 
+/// Check every source field (name, display and each status).
+pub(crate) fn source_is_safe(source: &SourceInfo) -> bool {
+    is_safe_output(&source.name)
+        && is_safe_output(&source.display)
+        && source.statuses.iter().all(|st| {
+            is_safe_output(&st.source) && is_safe_output(&st.state) && is_safe_output(&st.detail)
+        })
+}
+
+/// Structural receipt check shared by the pack and snapshot gates.
+pub(crate) fn receipt_is_safe(r: &crate::model::Receipt) -> bool {
+    r.is_valid() && is_safe_reference(&r.reference) && is_safe_reference(&r.path)
+}
+
+/// The write gate: both serialized streams and every content field individually, with receipts
+/// validated structurally.
 pub fn output_is_safe(res: &DripResult, json_text: &str) -> bool {
+    let p = &res.pack;
     if !is_safe_output(&res.markdown) || !is_safe_output(json_text) {
         return false;
     }
-    for f in &res.pack.facts {
-        if !is_safe_output(&f.text) || !is_safe_output(&f.reason) {
-            return false;
-        }
-        if !f.receipt.is_valid() || !is_safe_reference(&f.receipt.reference) {
-            return false;
-        }
+    let header = [
+        &p.generator,
+        &p.toolchain,
+        &p.task,
+        &p.task_title,
+        &p.budget_scope,
+    ];
+    if !header.iter().all(|f| is_safe_output(f)) || !source_is_safe(&p.source) {
+        return false;
     }
-    true
+    if !p.notes.iter().all(|n| is_safe_output(n)) {
+        return false;
+    }
+    let facts_ok = p.facts.iter().all(|f| {
+        [&f.kind, &f.text, &f.reason, &f.id, &f.omitted_reason]
+            .iter()
+            .all(|v| is_safe_output(v))
+            && receipt_is_safe(&f.receipt)
+    });
+    let omitted_ok = p.omitted.iter().all(|o| {
+        [&o.id, &o.kind, &o.reason, &o.omitted_reason]
+            .iter()
+            .all(|v| is_safe_output(v))
+            && is_safe_reference(&o.reference)
+    });
+    let explain_ok = res.explain.as_ref().is_none_or(|ex| {
+        is_safe_output(&ex.logic)
+            && ex.omitted_shown.iter().all(|e| {
+                [&e.id, &e.kind, &e.reason, &e.omitted_reason]
+                    .iter()
+                    .all(|v| is_safe_output(v))
+                    && is_safe_reference(&e.reference)
+            })
+    });
+    facts_ok && omitted_ok && explain_ok
 }
 
 pub fn drip(

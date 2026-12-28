@@ -5,7 +5,8 @@
 `iv pack (--task <T-id> | --question <text>) --budget <tokens> --out FILE [--source DIR] [--force]`
 `iv serve [--source DIR]`
 
-The context drip is the Rust crate in `drip/`. Pack JSON records `"toolchain": "rustc"`.
+The context drip is the Rust crate `iv` in `drip/` (Rust 1.85 or newer). Pack JSON records
+`"toolchain": "rust 1.85+ (edition 2021)"`.
 
 Reads a project's real trail **read-only**, indexes receipt-backed facts, ranks them for one task,
 and emits `context-pack.md` (the budgeted, human/agent-readable pack) plus `context-pack.json`
@@ -17,7 +18,7 @@ and emits `context-pack.md` (the budgeted, human/agent-readable pack) plus `cont
 | --- | --- | --- |
 | `--task ID` | — | Task id to drip, e.g. `T-20261224-177` (task mode; exactly one of `--task` / `--question` is required) |
 | `--question TEXT` | — | Question to drip an answer pack for (question mode; exactly one of `--task` / `--question` is required) |
-| `--budget N` | required | Non-negative token budget for `context-pack.md` |
+| `--budget N` | required | Non-negative token budget for `context-pack.md` (at most 15 digits) |
 | `--out DIR` | `context-pack` | Output directory for the two pack files |
 | `--source DIR` | `$HOME/Projects/studio` | Source root (read-only, `~/` expanded) |
 | `--explain` | off | Opt-in (S2-E): add the `## explain` section to the markdown and the `explain` object to the JSON (see "Explain mode (S2-E)") |
@@ -26,7 +27,9 @@ and emits `context-pack.md` (the budgeted, human/agent-readable pack) plus `cont
 Exit codes are deterministic: **0** = pack written (including empty packs for an unknown task, a
 question with no matching facts, an unavailable source or a budget too small); **1** = runtime/write
 failure; **2** = CLI usage error (missing/invalid `--budget`, or not exactly one of `--task` /
-`--question`). A concise summary is printed to stdout.
+`--question`). A concise summary is printed to stdout: the files written, the task or question id,
+the fact counts, the budget usage, the source status counts, the snapshot line when one was
+written, and a note when the budget was too small.
 
 `iv pack` takes the same selectors and writes one recipe file (see "Recipes (S3)"):
 
@@ -47,10 +50,10 @@ For `iv pack`, exit **1** also covers a safety-gate refusal and an existing targ
 instead of a task file:
 
 - **Pack identity:** the JSON `task` field carries a stable synthetic id, `Q-` + 16 lowercase hex
-  digits of the FNV-1a 64-bit digest (`std.hash` — a plain non-crypto checksum) of the normalized
+  digits of the FNV-1a 64-bit digest (`iv::textutil::fnv1a64` — a plain non-crypto checksum) of the normalized
   question. Normalization is: scrub (the redaction rules below), collapse whitespace, trim,
   ASCII-lowercase. The same question text (modulo case/whitespace and scrubbing) always yields
-  the same id. `task_title` holds the sanitized question text (excerpted to 200 chars) and
+  the same id. `task_title` holds the sanitized question text (excerpted to 200 bytes) and
   `task_found` is `false` — no task file is targeted.
 - **Sanitization:** the question is user text and passes through the same scrubber and
   `output_is_safe` write gate as fact text before it is stored or rendered; a question containing
@@ -62,10 +65,11 @@ instead of a task file:
   alone never includes a fact. Tiebreak order, duplicate marking and zero-score exclusion
   (`excluded_unnecessary`) are unchanged; `unknown_task` never occurs in question mode.
 - **Empty packs:** a question matching no facts yields a pack with zero included facts and the
-  note `no facts matched the question` (exit 0). Every question pack carries the note
+  note `no facts matched the question` (exit 0). When nothing was ingested at all, the note is
+  `source root unavailable; no facts ingested` or `no facts ingested`, as in task mode. Every question pack carries the note
   `question mode: facts ranked by keyword overlap with the question; no task file targeted`.
 - **Markdown header:** `# IV context pack — Q-…` followed by a `Question: <sanitized question>`
-  line instead of the `Task:` line; the rest of the layout (budget line, sources line, grouped
+  line instead of the `Task:` line (the same 200-byte excerpt as `task_title`); the rest of the layout (budget line, sources line, grouped
   facts, omitted summary) is identical.
 
 ## Explain mode (S2-E)
@@ -94,7 +98,8 @@ are byte-identical to the pre-S2-E format (schema 1, no `explain` key). With it:
   `is_safe_output` / `is_safe_reference` rules as every other field before writing.
 
 Note: the pack's recorded `toolchain` field is emitted by `pack_toolchain` in `drip/src/model.rs`
-and currently records `"rustc"`.
+and records `"rust 1.85+ (edition 2021)"`. It is derived from the crate's declared `rust-version`,
+so pack bytes do not depend on which compiler built `iv`.
 
 ## Snapshot (S2-S)
 
@@ -125,7 +130,8 @@ exactly like a pack gate failure.
   capped at **240 chars**, at most **8 lines** per fact; `evidence_note` is `""` when the
   full cited range was captured, `"truncated to 8 of N cited lines"` when the cap cut it,
   or `"source lines unavailable at snapshot time"` when the file could not be read
-  (missing, over the 1 MiB read cap, or invalid UTF-8) — never a silent gap. For commit
+  (missing, over the 1 MiB read cap, invalid UTF-8, a symlink or other non-regular file, or a
+  path that leaves the source root) — never a silent gap. For commit
   receipts the evidence is the `commits[]` entry (`evidence_note` says so).
 - **`commits[]`:** one entry per distinct commit SHA cited by any candidate, in
   first-citation order: `sha`, `subject` (from the commit fact's text) and `included`
@@ -135,13 +141,14 @@ exactly like a pack gate failure.
   actually read), `bytes` (the file's size on disk when it could be stat'ed, else 0),
   `lines` (line count of the content as read, 0 when unavailable) and `fnv64` (16
   lowercase hex digits of the FNV-1a 64-bit checksum of the content as read — a plain
-  non-crypto checksum from `std.hash`, the same one used for `Q-…` question ids; empty
+  non-crypto checksum from `iv::textutil::fnv1a64`, the same one used for `Q-…` question ids; empty
   when unavailable). A changed source file therefore shows up as a changed `fnv64`/`bytes`
   when snapshots of two runs are compared.
 - **Privacy:** snapshot content inherits the pack's redaction boundary. Evidence lines are
-  scrubbed with the same scrubber as fact text before capture; the whole snapshot (the
+  scrubbed with the same scrubber as fact text before capture, after multiline PEM bodies and
+  YAML block-scalar values are masked across the whole file; the whole snapshot (the
   serialized JSON stream and every content field, with receipts and cited paths validated
-  structurally) must pass `iv.snapshot.snapshot_is_safe` before writing. Snapshots copy
+  structurally) must pass `iv::snapshot::snapshot_is_safe` before writing. Snapshots copy
   source content — treat a snapshot directory with the same care as a pack, and never
   publish one.
 
@@ -163,12 +170,14 @@ do not apply) and writes the resulting pack markdown to the one file `--out` nam
   harness reads, with worked examples) live in `docs/recipes/`:
   OpenCode → `AGENTS.md` (`docs/recipes/opencode.md`), Claude Code → `CLAUDE.md`
   (`docs/recipes/claude-code.md`), Codex → `AGENTS.md` (`docs/recipes/codex.md`).
-  Worked examples generated from the fixture records are under `examples/recipes/`.
+  Worked examples generated from the fixture records are under `examples/recipes/`. They are
+  regenerated from a copy of `fixtures/studio` placed outside any git repository, so the enclosing
+  repository's history is not ingested and the fixture tree gets no cache file.
 - **Overwrite policy:** if the target already exists, `iv pack` refuses (exit 1, nothing
   written) unless `--force` is passed. Regenerating a harness's session-start file is
   therefore always an explicit act, never a side effect. The target must be a file path;
   pointing `--out` at an existing directory fails as a write error (exit 1).
-- **Safety:** the recipe passes the same write gate as a pack (`iv.pack.output_is_safe`
+- **Safety:** the recipe passes the same write gate as a pack (`iv::pack::output_is_safe`
   over both serialized streams, every content field and every receipt) before anything
   is written; a refusal writes nothing. Recipes carry scrubbed pack content — treat a
   recipe file with the same care as a pack, and review it before committing it to a repo.
@@ -185,7 +194,8 @@ do not apply) and writes the resulting pack markdown to the one file `--out` nam
 `iv serve [--source DIR]` runs IV as a **Model Context Protocol server on stdio**, so a
 coding-agent harness that launches IV as a subprocess can call the drip/pack pipeline live
 in its own session. This is a local subprocess speaking over its own stdin/stdout pipes —
-there is no listener, no network, no HTTP; IV's caps and zero-dependency rule are unchanged.
+there is no listener, no network, no HTTP. The crate depends only on `clap`, `serde` and
+`serde_json`.
 
 - **Transport:** JSON-RPC 2.0, one JSON object per line (newline-delimited) on stdin/stdout.
   **Stdout carries only protocol messages** — one response per line, with no literal
@@ -205,24 +215,26 @@ there is no listener, no network, no HTTP; IV's caps and zero-dependency rule ar
   receive a response. Request ids are echoed back: string ids exactly; numeric ids as the
   same numeric value (the JSON encoder may normalize an exponent form such as `1e3` to
   `1000.0`).
-- **Errors:** malformed JSON earns `-32700` (parse error, `id: null`) and the server keeps
+- **Errors:** malformed JSON or invalid UTF-8 earns `-32700` (parse error, `id: null`) and the server keeps
   serving — a bad line never stops the loop; a non-object payload, a missing/non-string
   `method`, or a `jsonrpc` string other than `"2.0"` earns `-32600` (a missing `jsonrpc`
   field is accepted, and a non-string `jsonrpc` value is not rejected — dispatch keys on
   `method` and `params`); an unknown method earns
-  `-32601`; a `tools/call` with a missing/unknown tool name, a missing `arguments` object,
+  `-32601` (`Method not found: <method>`); a `tools/call` with a missing/unknown tool name, a missing `arguments` object,
   or a non-object `arguments` earns `-32602`. Failures *inside* a tool (argument validation,
   gate refusals, write refusals) are tool results with `isError: true`, per MCP convention —
   never JSON-RPC errors.
 - **Tool `iv_drip`:** arguments mirror `iv drip` — exactly one of `task` / `question`
   (validated, trimmed and worded exactly like the CLI), a required `budget` that must be a
-  non-negative integer JSON number (a string, fraction or negative is a validation error),
+  non-negative integer JSON number of at most 15 digits (a string, fraction, negative or longer
+  number is a validation error),
   optional `explain` and `snapshot` booleans, and an optional per-call `source` overriding
   the launch `--source`. On success the result's `content` holds the pack markdown as its
   first text item — byte-identical to the `context-pack.md` the same inputs would drip —
   and `structuredContent` holds the pack JSON object (the same data as `context-pack.json`,
   serialized compactly, with the `explain` object included when `explain` was requested).
-  `iv_drip` writes no files.
+  Non-string `task`, `question` or `source` values are validation errors. `iv_drip` writes no
+  pack files (the ingest cache described below is still maintained).
 - **Snapshot over MCP is returned, never written.** When `snapshot: true`, the snapshot
   JSON (the same artifact `--snapshot` would write as `snapshot.json`, behind the same
   snapshot gate) is returned as an **additional text content item** after the pack markdown.
@@ -234,10 +246,10 @@ there is no listener, no network, no HTTP; IV's caps and zero-dependency rule ar
   `force` boolean and an optional per-call `source`. It runs the same gated writer as
   `iv pack`: an existing target is refused unless `force` is set, and the result on success
   is a confirmation text with the pack stats (the same summary lines the CLI prints) —
-  **not** the pack content. `out` is the only file serve ever writes, and only because the
-  call named it exactly.
+  **not** the pack content. Apart from the ingest cache, `out` is the only file serve ever
+  writes, and only because the call named it exactly.
 - **Safety and atomicity:** both tools build through the same pipeline as the CLI and pass
-  the same all-or-nothing gate (`iv.pack.output_is_safe`, plus the snapshot gate when a
+  the same all-or-nothing gate (`iv::pack::output_is_safe`, plus the snapshot gate when a
   snapshot is requested) **before** anything is returned or written. A gate refusal is a
   tool error (`isError: true`, a generic message) carrying **no pack content at all** — a
   caller never receives a partial pack, exactly as a refused CLI run writes no files.
@@ -281,37 +293,55 @@ Repo files and git:
   `<short7> <subject>`, receipt `commit:<full sha>`). Note: `git -C` uses git's normal discovery, so
   if `--source` has no `.git` of its own but sits inside an enclosing repository, that enclosing
   repository's history is what gets read; point `--source` at a repo root for repo-local history.
+  The probe is killed after 15 seconds (`git log timed out`); failure text keeps the first stderr
+  line, excerpted to 120 bytes. Lines without the `\x1f` separator are ignored.
 
-Excluded from every walk: `.git`, `node_modules`, `target`, `build`, `dist`, `out`, `.next`,
-`.venv`, `venv`, `vendor`, `.cache`, `coverage`, `blood-build`, `.blood`, `.blood-db`, `.tmp`,
+Excluded from every walk: `.git`, `.iv`, `node_modules`, `target`, `build`, `dist`, `out`, `.next`,
+`.venv`, `venv`, `vendor`, `.cache`, `coverage`, `.tmp`,
 `logs`, `approvals`, `tools`; at the root also `work`, `examples`, `fixtures`. Files are skipped if
 named like secrets/transcripts (`.env*`, `*secret*`, `*credential*`, `*transcript*`, `*.bak`) or
 carrying an excluded/binary extension (`.key`, `.pem`, `.log`, `.db`, `.sqlite*`, `.jsonl`,
-images, archives, binaries, `.map`, `.lock`, …). The 128 KiB size cap applies to the bounded
-`read_small` reader used for notes, docs and repo files; the structured Studio records (`ledger.md`,
-`decisions.md`, `tasks/*.md`, `features/*.md`, `knowledge/*.md`) are read with `read_text` and are
-not size-capped. Receipts never contain absolute paths.
+images, archives, binaries, `.map`, `.lock`, …). The 128 KiB size cap (`SMALL_FILE_CAP` in
+`drip/src/collect.rs`) applies to notes, docs and repo files; the structured records (`ledger.md`,
+`decisions.md`, `tasks/*.md`, `features/*.md`, `knowledge/*.md`) are not size-capped. Ingest reads
+only regular files and does not follow symlinks below the source root. Receipts never contain absolute paths.
 
 Missing/unreadable inputs are recorded as `SourceStatus` entries with state `ok`, `empty`,
 `partial` or `unavailable`; they never produce invented facts.
 
 ## Incremental index (cache)
 
-`collect_local` keeps a per-file cache in `.iv-index.json` at the source root: for each
-ingested file it stores the relative path, mtime (from `lstat`), size and the parsed
-facts. On a run, a file whose mtime and size match its cache entry reuses the cached
+`iv::collect::collect_local` keeps a per-file cache in `.iv-index.json` at the source root
+(`drip/src/index.rs`): for each ingested file other than task files it stores the relative path,
+mtime (from `lstat`), size, drop counters, reader metadata, chunk limit and the parsed facts. On a run, a file whose mtime and size match its cache entry reuses the cached
 facts instead of being re-read/re-parsed; changed files are re-parsed and the cache is
 updated; entries for deleted files are dropped. A missing or corrupt cache triggers a
-full rebuild with no error. The cache file is excluded from ingest. Two runs on
+full rebuild with no error. A cached entry is reused only if its reader could have produced it:
+matching path and kind, valid receipts for that file, bounded counters, and fact text that is
+already scrubbed. Otherwise the file is re-parsed. The cache is written atomically through a
+sibling temporary file and is never written through a symlink. The cache file is excluded from
+ingest. Two runs on
 unchanged inputs produce byte-identical output. A reader candidate that cannot be
 kept (invalid receipt or empty excerpt) is **never dropped silently**: drops are counted per
 source, reported in the source status detail as `, N dropped (invalid receipt | empty excerpt)`
 with state `partial` (and for task candidates as a pack `notes` entry). `--task` not found in the
 source yields an empty pack with a note.
 
+### Keeping IV files out of git
+
+IV never edits a project's tracked `.gitignore`.
+
+- **`.iv-index.json`:** when the source root is inside a git repository and the cache is not
+  already ignored, `iv` appends `.iv-index.json` and `.iv-index.json.tmp-*` to the repository's
+  local `info/exclude` file (shared by all worktrees of that repository). If the cache still would
+  not be ignored, for example because a `.gitignore` re-includes it, the cache is not written.
+- **`.iv/`:** the cockpit stores each thread's context packs under `<worktree>/.iv/packs/<run-id>/`
+  and creates `.iv/.gitignore` containing `*`, which ignores that directory's contents including
+  itself. If git would still see the packs, the cockpit refuses to store them.
+
 ## Receipts
 
-Every fact owns a receipt (`iv.model.Receipt`, validated structurally by `Receipt.is_valid`:
+Every fact owns a receipt (`iv::model::Receipt`, validated structurally by `Receipt::is_valid`:
 source-relative path, no home paths/session ids/emails/control chars/credential prefixes,
 well-formed line range, exact `path:line` or `path:start-end` reference, or `commit:<40-hex>`;
 the sensitive-key assignment heuristic is deliberately NOT run on receipt references, so paths such
@@ -381,7 +411,7 @@ with `budget_too_small: true` and all eligible facts omitted as `budget`. The pr
 {
   "schema": 1,
   "generator": "iv 0.1.0",
-  "toolchain": "rustc",
+  "toolchain": "rust 1.85+ (edition 2021)",
   "task": "T-20261224-177",
   "task_title": "T-20261224-177 — …",
   "task_found": true,
@@ -504,10 +534,12 @@ All emitted text (fact excerpts, reasons, notes, status details, JSON) is scrubb
 or Windows, drive-letter or UNC, including the JSON-escaped doubled-backslash form —
 session-id shapes, JWT
 shapes, email addresses, phone-like numbers, token prefixes or sensitive assignments). The write
-gate (`iv.pack.output_is_safe`, used by `iv` before writing) checks both serialized streams
-(`context-pack.md` and the JSON text) **and** every content field (fact text/reason/kind/id, notes,
-statuses, task title) with `is_safe_output`, while every receipt is validated structurally with
-`is_safe_reference` + `Receipt.is_valid` (receipt `path:line` references are never passed through
+gate (`iv::pack::output_is_safe`, used by `iv` before writing) checks both serialized streams
+(`context-pack.md` and the JSON text) **and** every content field individually (generator,
+toolchain, task, task title, budget scope, source name and display, each status field, notes, each
+fact's id/kind/text/reason/omitted reason, each omitted entry and the explain payload) with
+`is_safe_output`, while every receipt is validated structurally with
+`is_safe_reference` + `Receipt::is_valid` (receipt `path:line` references are never passed through
 the assignment heuristic). A pack that fails the gate is not written and `iv` exits 1. Tests cover
 both the positive paths (token-named receipt files, JSON-escaped counter keys) and a negative
 leaked-secret case, end to end. Receipts are source-relative. No network, TLS or crypto code exists

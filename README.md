@@ -53,7 +53,7 @@ See `AGENTS.md`.
 ## Slice 1 — context drip (current)
 
 ```sh
-cargo run --manifest-path drip/Cargo.toml -- drip --task T-20261224-177 --budget 4000 --out examples/T-20261224-177
+cargo run --manifest-path drip/Cargo.toml -- drip --task T-20261224-177 --budget 4000 --out context-pack
 ```
 
 Reads the source root (`--source`, default `~/Projects/studio`) read-only, indexes receipt-backed
@@ -81,9 +81,13 @@ Layout:
 - `io-lens/` — Rust I/O lens.
 - `fixtures/` — synthetic Studio records + `gitlog.txt` for deterministic tests.
 - `examples/T-20261224-177/` — real demo pack built from live Studio records (redacted, committed).
+  It was produced by the earlier implementation and is kept as is, because regenerating it needs
+  the original `~/Projects/studio` records.
+- `examples/recipes/` — recipe examples, regenerated from a copy of `fixtures/studio` outside any
+  git repository.
 - `docs/` — `FORMAT.md`, `ROADMAP.md`.
 
-Checks: `cargo fmt`, `cargo clippy --all-targets -- -D warnings`, `cargo test` in `drip/`.
+Requires Rust 1.85 or newer. Checks: `cargo fmt`, `cargo clippy --all-targets -- -D warnings`, `cargo test` in `drip/`.
 
 ## Status
 

@@ -2,8 +2,6 @@
 target/
 build/
 *.out
-.blood/
-.blood-db/
 
 # compiled binary
 /iv
@@ -22,3 +20,4 @@ tmp/
 
 .DS_Store
 .iv-index.json
+.iv-index.json.tmp-*

@@ -44,7 +44,10 @@ fn drip_helpers_find_binary_and_infuse_prompt() {
     let prompt = infuse_prompt("# IV context pack — T-1\n", "do the task");
     assert!(prompt.contains("IV context pack"));
     assert!(prompt.contains("do the task"));
-    let _ = find_iv_bin();
+    match find_iv_bin() {
+        Ok(bin) => assert!(bin.is_absolute() && bin.is_file()),
+        Err(e) => assert!(e.to_string().contains("IV_BIN"), "{e}"),
+    }
 }
 
 #[test]

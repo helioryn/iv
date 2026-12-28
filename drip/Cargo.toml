@@ -2,6 +2,7 @@
 name = "iv"
 version = "0.1.0"
 edition = "2021"
+rust-version = "1.85"
 description = "IV — the context drip: receipt-backed context packs within a token budget"
 license = "MIT"
 
