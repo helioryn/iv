@@ -329,7 +329,12 @@ pub fn upsert_ledger_task(
 ) -> String {
     let mut text = existing.map(|s| s.to_string()).unwrap_or_else(empty_ledger);
     if !text.contains("## Active") {
-        text = empty_ledger();
+        if !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str(
+            "\n## Active\n\n| ID | Task | Projects | Owner | Status | Next step / link |\n| --- | --- | --- | --- | --- | --- |\n",
+        );
     }
     let new_row = ledger_row_line(id, title, project, owner, status);
     let mut lines: Vec<String> = text.lines().map(|l| l.to_string()).collect();
@@ -677,6 +682,18 @@ Build the fixture context drip: ingest real records, index facts with receipts, 
                 .count(),
             1
         );
+        let kept = upsert_ledger_task(
+            Some("# Notes\n\nKeep this paragraph.\n"),
+            "T-20261228-009",
+            "Later",
+            "iv",
+            "engineer",
+            "in progress",
+            "2026-12-28",
+        );
+        assert!(kept.contains("Keep this paragraph."), "{kept}");
+        assert!(kept.contains("## Active"), "{kept}");
+        assert!(kept.contains("T-20261228-009"), "{kept}");
 
         let decisions = append_decision(
             None,

@@ -180,10 +180,11 @@ pub fn redact_text(input: &str) -> String {
 
 /// True when text contains credential material that must never be committed or logged.
 pub fn contains_secret(input: &str) -> bool {
-    let mut probe = redact_pem_blocks(input);
+    let normalized = input.replace("\r\n", "\n").replace('\r', "\n");
+    let mut probe = redact_pem_blocks(&normalized);
     probe = redact_token_prefixes(&probe);
     probe = redact_assignments(&probe);
-    probe != input
+    probe != normalized
 }
 
 fn redact_home_paths(input: &str) -> String {
@@ -219,22 +220,25 @@ fn redact_pem_blocks(input: &str) -> String {
     if !upper[start..].contains("PRIVATE KEY") {
         return input.to_string();
     }
-    let end_marker = "END ";
-    if let Some(end_rel) = upper[start..].find(end_marker) {
-        let end = start + end_rel;
-        if let Some(line_end) = input[end..].find('\n') {
-            let mut out = String::new();
-            out.push_str(&input[..start]);
-            out.push_str("[redacted]");
-            out.push_str(&input[end + line_end..]);
-            return redact_pem_blocks(&out);
-        }
-        let mut out = String::new();
-        out.push_str(&input[..start]);
-        out.push_str("[redacted]");
-        return out;
+    let after = &upper[start..];
+    let end = after
+        .find("END ")
+        .and_then(|rel| {
+            let at = start + rel;
+            input[at..]
+                .find('\n')
+                .map(|line_end| at + line_end)
+                .or(Some(input.len()))
+        })
+        .unwrap_or(input.len());
+    let mut out = String::new();
+    out.push_str(&input[..start]);
+    out.push_str("[redacted]");
+    if end < input.len() {
+        out.push_str(&input[end..]);
+        return redact_pem_blocks(&out);
     }
-    input.to_string()
+    out
 }
 
 fn redact_token_prefixes(input: &str) -> String {
@@ -317,8 +321,11 @@ fn redact_assignments(input: &str) -> String {
         for key in KEYS {
             if let Some(pos) = lower.find(key) {
                 let before_ok = pos == 0
-                    || !lower.as_bytes()[pos - 1].is_ascii_alphanumeric()
-                        && lower.as_bytes()[pos - 1] != b'_';
+                    || matches!(
+                        lower.as_bytes()[pos - 1],
+                        b'_' | b'-' | b'.' | b'/' | b'\\' | b' ' | b'\t'
+                    )
+                    || !lower.as_bytes()[pos - 1].is_ascii_alphanumeric();
                 let after_key = lower.get(pos + key.len()..).unwrap_or("");
                 let ident_continues = after_key
                     .chars()
@@ -332,10 +339,21 @@ fn redact_assignments(input: &str) -> String {
                 let trimmed = after.trim_start();
                 if trimmed.starts_with('=') || trimmed.starts_with(':') {
                     let sep_off = after.find(['=', ':']).unwrap_or(0);
-                    let value = after[sep_off + 1..].trim();
+                    let value = after[sep_off + 1..]
+                        .trim()
+                        .trim_matches(|c: char| c == ';' || c == ',' || c == '"' || c == '\'');
+                    let value_low = value.to_ascii_lowercase();
+                    if value_low == "string"
+                        || value_low.starts_with("string ")
+                        || value_low.starts_with("string<")
+                        || value_low.starts_with("&str")
+                        || value_low.starts_with("option<")
+                    {
+                        continue;
+                    }
                     if !value.is_empty()
                         && !matches!(
-                            value.to_ascii_lowercase().as_str(),
+                            value_low.as_str(),
                             "ok" | "none" | "true" | "false" | "null" | "unset" | "empty"
                         )
                     {
@@ -352,6 +370,18 @@ fn redact_assignments(input: &str) -> String {
         out.push('\n');
     }
     out
+}
+
+/// Flags a harness CLI can take for a cockpit permission mode. `None` means IV cannot
+/// enforce that mode in the subprocess and must rely on its own policy engine.
+pub fn permission_cli_args(mode: PermissionMode) -> Option<&'static [&'static str]> {
+    match mode {
+        PermissionMode::Supervised => Some(&["--permission-mode", "default"]),
+        PermissionMode::AutoAccept => Some(&["--permission-mode", "acceptEdits"]),
+        PermissionMode::Auto => Some(&["--permission-mode", "auto"]),
+        PermissionMode::PlanOnly => Some(&["--permission-mode", "plan"]),
+        PermissionMode::FullAccess => Some(&["--permission-mode", "bypassPermissions"]),
+    }
 }
 
 pub fn seq_events(events: &mut [NormalizedEvent]) {

@@ -85,29 +85,7 @@ impl WorktreeManager {
     }
 
     pub fn repo_default_branch(repo: &Path) -> Result<String> {
-        let out = Command::new("git")
-            .arg("-C")
-            .arg(repo)
-            .arg("symbolic-ref")
-            .arg("--short")
-            .arg("HEAD")
-            .output()?;
-        if out.status.success() {
-            Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
-        } else {
-            // try origin HEAD
-            let out2 = Command::new("git")
-                .arg("-C")
-                .arg(repo)
-                .arg("symbolic-ref")
-                .arg("refs/remotes/origin/HEAD")
-                .output()?;
-            if out2.status.success() {
-                let s = String::from_utf8_lossy(&out2.stdout).trim().to_string();
-                return Ok(s.trim_start_matches("refs/remotes/origin/").to_string());
-            }
-            Ok("main".to_string())
-        }
+        Self::default_branch(repo)
     }
 
     pub fn is_git_repo(path: &Path) -> bool {
@@ -174,6 +152,7 @@ impl WorktreeManager {
             .arg("status")
             .arg("--porcelain=v1")
             .arg("-z")
+            .arg("--untracked-files=all")
             .output()?;
         if !out.status.success() {
             bail!(
@@ -259,10 +238,25 @@ impl WorktreeManager {
         )))
     }
 
-    pub fn diff_untracked(wt: &Path) -> Result<String> {
+    pub fn diff_untracked(wt: &Path, path: Option<&str>) -> Result<String> {
         let st = Self::status(wt)?;
         let mut out = String::new();
-        for path in st.untracked {
+        for p in st.untracked {
+            if let Some(filter) = path {
+                if is_iv_path(filter) {
+                    return Ok(String::new());
+                }
+                if p != filter && !p.starts_with(&format!("{filter}/")) {
+                    continue;
+                }
+            }
+            if is_iv_path(&p) {
+                continue;
+            }
+            let full = wt.join(&p);
+            if full.is_dir() {
+                continue;
+            }
             let diff = Command::new("git")
                 .arg("-C")
                 .arg(wt)
@@ -270,7 +264,7 @@ impl WorktreeManager {
                 .arg("--no-index")
                 .arg("--")
                 .arg("/dev/null")
-                .arg(&path)
+                .arg(&p)
                 .output()?;
             // --no-index returns 1 when files differ, which is expected.
             out.push_str(&String::from_utf8_lossy(&diff.stdout));
@@ -348,10 +342,13 @@ impl WorktreeManager {
         if branch == default_branch {
             bail!("refusing to commit to default branch ({})", default_branch);
         }
-        if worktree_contains_secret(wt)? {
-            bail!("refusing to commit: secret material in worktree changes");
+        // Refuse already-staged .iv files before `git add`, which would otherwise drop
+        // them from the index because they are excluded.
+        if staged_names_include_iv(wt)? {
+            bail!("refusing to commit: .iv/ files are staged");
         }
-        // stage all except IV's own files
+        // stage all except IV's own files, then scan the index so untracked directories
+        // and already-staged files are both covered.
         let add = Command::new("git")
             .arg("-C")
             .arg(wt)
@@ -379,6 +376,9 @@ impl WorktreeManager {
             .any(is_iv_path)
         {
             bail!("refusing to commit: .iv/ files are staged");
+        }
+        if staged_index_contains_secret(wt)? {
+            bail!("refusing to commit: secret material in worktree changes");
         }
         let out = Command::new("git")
             .arg("-C")
@@ -425,11 +425,11 @@ impl WorktreeManager {
         if let Some(b) = branch {
             reject_unsafe_push_ref(b, &cur_branch, &default_branch)?;
         }
-        let remote = remote.unwrap_or("origin");
-        if remote.starts_with('-') || remote.contains("force") {
-            bail!("refusing unsafe remote name");
-        }
         refuse_iv_commits(wt, &default_branch)?;
+        let remote = remote.unwrap_or("origin");
+        if !configured_remote(wt, remote)? {
+            bail!("refusing unknown remote name");
+        }
         let mut cmd = Command::new("git");
         cmd.arg("-C").arg(wt).arg("push").arg(remote).arg("HEAD");
         // never force flags; always push current HEAD, never an arbitrary dest ref
@@ -509,6 +509,10 @@ impl WorktreeManager {
 
     /// Isolated detached checkout for independent review. Files are marked read-only.
     pub fn create_readonly_checkout(repo: &Path, dest: &Path, sha: &str) -> Result<()> {
+        if dest.exists() {
+            Self::restore_writable_checkout(dest)?;
+            Self::remove(repo, dest, true)?;
+        }
         if let Some(parent) = dest.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -571,8 +575,14 @@ impl WorktreeManager {
         Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
     }
 
+    /// Restore write permission on a review checkout without following symlinks.
+    pub fn restore_writable_checkout(root: &Path) -> Result<()> {
+        set_tree_mode(root, false)
+    }
+
     /// Read GitHub check rollup for the current branch PR. Never trusts a client-supplied status.
-    pub fn pr_checks_status(wt: &Path) -> Result<String> {
+    /// `expected_sha` must match `headRefOid`; otherwise the status is `unknown`.
+    pub fn pr_checks_status(wt: &Path, expected_sha: &str) -> Result<String> {
         let pf = Self::gh_preflight();
         if !pf.available {
             bail!("gh not available: {}", pf.error.unwrap_or_default());
@@ -591,10 +601,26 @@ impl WorktreeManager {
             );
         }
         let parsed: serde_json::Value = serde_json::from_slice(&out.stdout)?;
+        let oid = parsed
+            .get("headRefOid")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if expected_sha.is_empty() || oid != expected_sha {
+            return Ok("unknown".into());
+        }
         Ok(classify_check_rollup(parsed.get("statusCheckRollup")))
     }
 
     pub fn create_pr(wt: &Path, title: &str, body: &str) -> Result<String> {
+        Self::create_pr_on(wt, title, body, None)
+    }
+
+    pub fn create_pr_on(
+        wt: &Path,
+        title: &str,
+        body: &str,
+        project_default: Option<&str>,
+    ) -> Result<String> {
         let pf = Self::gh_preflight();
         if !pf.available {
             bail!("gh not available: {}", pf.error.unwrap_or_default());
@@ -609,7 +635,7 @@ impl WorktreeManager {
             bail!("refusing to create PR: secret material in title or body");
         }
         let branch = Self::current_branch(wt)?;
-        let default_branch = Self::default_branch(wt)?;
+        let default_branch = resolve_default_branch(wt, project_default)?;
         if branch == default_branch {
             bail!(
                 "refusing to create PR from default branch ({})",
@@ -621,6 +647,8 @@ impl WorktreeManager {
         let out = Command::new("gh")
             .arg("pr")
             .arg("create")
+            .arg("--base")
+            .arg(&default_branch)
             .arg("--title")
             .arg(title)
             .arg("--body")
@@ -677,23 +705,31 @@ fn reject_unsafe_push_ref(spec: &str, cur_branch: &str, default_branch: &str) ->
 }
 
 fn make_tree_readonly(root: &Path) -> Result<()> {
-    fn walk(path: &Path) -> Result<()> {
-        if path.is_dir() {
+    set_tree_mode(root, true)
+}
+
+fn set_tree_mode(root: &Path, readonly: bool) -> Result<()> {
+    fn walk(path: &Path, readonly: bool) -> Result<()> {
+        let meta = std::fs::symlink_metadata(path)?;
+        if meta.file_type().is_symlink() {
+            return Ok(());
+        }
+        if meta.is_dir() {
             for entry in std::fs::read_dir(path)? {
                 let entry = entry?;
                 let p = entry.path();
                 if p.file_name().and_then(|n| n.to_str()) == Some(".git") {
                     continue;
                 }
-                walk(&p)?;
+                walk(&p, readonly)?;
             }
         }
-        let mut perms = std::fs::metadata(path)?.permissions();
-        perms.set_readonly(true);
+        let mut perms = meta.permissions();
+        perms.set_readonly(readonly);
         std::fs::set_permissions(path, perms)?;
         Ok(())
     }
-    walk(root)
+    walk(root, readonly)
 }
 
 fn classify_check_rollup(rollup: Option<&serde_json::Value>) -> String {
@@ -750,28 +786,76 @@ fn classify_check_rollup(rollup: Option<&serde_json::Value>) -> String {
     }
 }
 
-fn worktree_contains_secret(wt: &Path) -> Result<bool> {
+fn configured_remote(wt: &Path, remote: &str) -> Result<bool> {
+    if remote.is_empty()
+        || remote.starts_with('-')
+        || remote.contains(['/', '\\', ':', '\n', '\r', '\0'])
+    {
+        return Ok(false);
+    }
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(wt)
+        .args(["remote"])
+        .output()?;
+    if !out.status.success() {
+        bail!(
+            "git remote failed: {}",
+            iv_adapter::redact_text(&String::from_utf8_lossy(&out.stderr))
+        );
+    }
+    Ok(String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .any(|name| name == remote))
+}
+
+fn staged_names_include_iv(wt: &Path) -> Result<bool> {
+    let staged = Command::new("git")
+        .arg("-C")
+        .arg(wt)
+        .args(["diff", "--cached", "--name-only", "-z"])
+        .output()?;
+    if !staged.status.success() {
+        bail!(
+            "git diff failed: {}",
+            String::from_utf8_lossy(&staged.stderr)
+        );
+    }
+    Ok(String::from_utf8_lossy(&staged.stdout)
+        .split('\0')
+        .any(is_iv_path))
+}
+
+fn staged_index_contains_secret(wt: &Path) -> Result<bool> {
     let diff = Command::new("git")
         .arg("-C")
         .arg(wt)
-        .arg("diff")
-        .arg("HEAD")
-        .args(["--", ":/"])
+        .args(["diff", "--cached", "-U0", "--", ":/"])
         .args(EXCLUDE_IV)
         .output()?;
-    if iv_adapter::contains_secret(&String::from_utf8_lossy(&diff.stdout)) {
-        return Ok(true);
+    if !diff.status.success() {
+        bail!(
+            "git diff --cached failed: {}",
+            String::from_utf8_lossy(&diff.stderr)
+        );
     }
-    let st = WorktreeManager::status(wt)?;
-    for path in st.untracked {
-        let full = wt.join(&path);
-        if let Ok(text) = std::fs::read_to_string(&full) {
-            if iv_adapter::contains_secret(&text) {
-                return Ok(true);
-            }
+    Ok(iv_adapter::contains_secret(&added_diff_text(
+        &String::from_utf8_lossy(&diff.stdout),
+    )))
+}
+
+fn added_diff_text(diff: &str) -> String {
+    let mut out = String::new();
+    for line in diff.lines() {
+        if line.starts_with("+++") || line.starts_with("---") {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix('+') {
+            out.push_str(rest);
+            out.push('\n');
         }
     }
-    Ok(false)
+    out
 }
 
 const IV_PATHS: [&str; 4] = [

@@ -386,3 +386,81 @@ fn unchanged_checks_status_logs_once() {
     inst.refresh_checks_status("t-checks").unwrap();
     assert_eq!(inst.replay("t-checks").unwrap().len(), logged);
 }
+
+#[test]
+fn repeated_review_checkout_replaces_the_previous_one() {
+    let (repo, db, pid) = setup_project();
+    let dest = repo.path().parent().unwrap().join("wt-review-again");
+    WorktreeManager::create(repo.path(), &dest, "iv/review-again", "HEAD").unwrap();
+    std::fs::write(dest.join("change.txt"), "work").unwrap();
+    WorktreeManager::commit(&dest, "author change").unwrap();
+    db.conn
+        .execute(
+            "INSERT INTO thread (id,project_id,title,status,worktree_path,branch,base_ref,permission_mode,role,author,created_at,updated_at) VALUES ('t-again',?1,'again','active',?2,'iv/review-again','main','supervised','engineer','alice','2020-01-01','2020-01-01')",
+            rusqlite::params![pid, dest.to_string_lossy().to_string()],
+        )
+        .unwrap();
+    let inst = Institution::new(&db.conn);
+    let home = TempDir::new().unwrap();
+    let first = inst
+        .start_review_checkout("t-again", home.path(), "rita")
+        .unwrap();
+    let second = inst
+        .start_review_checkout("t-again", home.path(), "rita")
+        .unwrap();
+    assert_eq!(first, second);
+    assert!(WorktreeManager::is_readonly_checkout(&second));
+    WorktreeManager::restore_writable_checkout(&second).unwrap();
+    let _ = WorktreeManager::remove(repo.path(), &dest, true);
+    let _ = WorktreeManager::remove(repo.path(), &second, true);
+}
+
+#[test]
+fn readonly_checkout_does_not_follow_symlinks() {
+    let repo = TempDir::new().unwrap();
+    init_repo(repo.path());
+    let outside = repo.path().parent().unwrap().join("outside-target.txt");
+    std::fs::write(&outside, "keep writable").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&outside, repo.path().join("link.txt")).unwrap();
+    Command::new("git")
+        .arg("-C")
+        .arg(repo.path())
+        .args(["add", "link.txt"])
+        .status()
+        .unwrap();
+    Command::new("git")
+        .arg("-C")
+        .arg(repo.path())
+        .args(["commit", "-qm", "link"])
+        .status()
+        .unwrap();
+    let dest = repo.path().parent().unwrap().join("wt-symlink-review");
+    let sha = WorktreeManager::head_sha(repo.path()).unwrap();
+    WorktreeManager::create_readonly_checkout(repo.path(), &dest, &sha).unwrap();
+    let meta = std::fs::metadata(&outside).unwrap();
+    assert!(!meta.permissions().readonly());
+    WorktreeManager::restore_writable_checkout(&dest).unwrap();
+    let _ = WorktreeManager::remove(repo.path(), &dest, true);
+    let _ = std::fs::remove_file(&outside);
+}
+
+#[test]
+fn same_task_id_can_exist_in_two_projects() {
+    let (_repo, db, pid) = setup_project();
+    let repo2 = TempDir::new().unwrap();
+    init_repo(repo2.path());
+    let p2 = Project::add(&db.conn, "other", repo2.path().to_str().unwrap(), "main").unwrap();
+    let inst = Institution::new(&db.conn);
+    let a = inst
+        .create_task(&pid, "One", "engineer", "amber", "first", "user")
+        .unwrap();
+    db.conn
+        .execute(
+            "INSERT INTO task (id,project_id,title,status,created_at,updated_at) VALUES (?1,?2,'Two','in progress','2020-01-01','2020-01-01')",
+            rusqlite::params![a.id, p2.id],
+        )
+        .unwrap();
+    let err = inst.get_task(&a.id).unwrap_err();
+    assert!(err.to_string().contains("more than one project"), "{err}");
+}
