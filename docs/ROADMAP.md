@@ -17,8 +17,8 @@ Status as of 2026-12-28 (`main` at `75fe691`). Merge dates are in AKST.
 - **IV family modules:** I/O lens, Identity vault, Intent visualizer, Interactive visualizer.
 - Local-first; single binary later.
 
-**Languages (owner 2026-12-26):** the context drip stays in Blood. Every other component uses its
-best-fit language: Rust for the I/O lens and the cockpit daemon, TypeScript/React for the cockpit UI.
+**Languages (owner 2026-12-28):** IV is Rust, including the context drip. TypeScript/React remains
+the cockpit UI.
 
 Each slice below is separately owner-gated.
 
@@ -42,12 +42,12 @@ The context drip is built, but the cockpit does not use it yet. `iv-cockpit cont
 it calls `iv pack --out` without a task, question, budget or source, and sessions start without a
 context pack. The core needs to be running and connected before more of the cockpit depends on it.
 
-- **Runnable core:** a documented setup that installs the pinned Blood toolchain (0.0.22), builds
-  `iv`, and makes the binary discoverable by the cockpit.
-- **Cockpit integration:** replace the stub with a real call to the existing `iv` CLI or `iv serve`,
-  using the project's source root and a task or question within a token budget. Ingest, ranking,
-  redaction and receipts stay in Blood.
-- **Session infusion:** give each cockpit session its context pack, and record the pack reference in
+- **Runnable core:** build the Rust `iv` binary from `drip/` and make it discoverable by the cockpit
+  (`IV_BIN`, `PATH`, or `drip/target/{debug,release}/iv`).
+- **Cockpit integration:** `iv-cockpit context-drip` calls the Rust `iv drip` CLI with the project's
+  source root and a task or question within a token budget.
+- **Session infusion:** each cockpit session gets its context pack under the worktree `.iv/`
+  directory, the pack is prepended to the harness prompt, and the pack reference is recorded in
   the event log.
 - **Cockpit wiring gaps:** connect the Claude Code and Codex adapters to the CLI and daemon (only
   OpenCode is launched today), and hand the per-launch token to the UI so the browser can call the

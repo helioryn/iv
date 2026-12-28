@@ -45,4 +45,4 @@ npm run build
 npm run test
 ```
 
-No TCP listener beyond loopback; no external assets/CDN in the UI bundle. Context drip is invoked via existing `iv` CLI (stub), not reimplemented.
+No TCP listener beyond loopback; no external assets/CDN in the UI bundle. Context drip is invoked via the Rust `iv` CLI (`drip/`), discovered through `IV_BIN`, `PATH`, or `drip/target/{debug,release}/iv`.

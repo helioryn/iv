@@ -10,6 +10,13 @@ fn fixture_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../fixtures/studio")
 }
 
+fn fixture_copy() -> (tempfile::TempDir, PathBuf) {
+    let tmp = tempfile::tempdir().unwrap();
+    let dest = tmp.path().join("studio");
+    copy_dir(&fixture_root(), &dest);
+    (tmp, dest)
+}
+
 #[test]
 fn scrub_redacts_home_email_and_session() {
     let raw = "see /home/alice/Projects/x and alice@example.com and ses_abcdef12";
@@ -31,7 +38,7 @@ fn question_id_is_stable() {
 
 #[test]
 fn fixture_drip_writes_receipts_and_stays_in_budget() {
-    let source = fixture_root();
+    let (_tmp, source) = fixture_copy();
     let res = drip(
         source.to_str().unwrap(),
         "",
@@ -59,7 +66,7 @@ fn fixture_drip_writes_receipts_and_stays_in_budget() {
 
 #[test]
 fn unknown_task_emits_empty_pack() {
-    let source = fixture_root();
+    let (_tmp, source) = fixture_copy();
     let res = drip(
         source.to_str().unwrap(),
         "",
@@ -76,7 +83,7 @@ fn unknown_task_emits_empty_pack() {
 
 #[test]
 fn question_mode_uses_q_id() {
-    let source = fixture_root();
+    let (_tmp, source) = fixture_copy();
     let res = drip(
         source.to_str().unwrap(),
         "",
@@ -95,7 +102,7 @@ fn question_mode_uses_q_id() {
 #[test]
 fn cli_drip_and_pack_and_usage_errors() {
     let bin = env!("CARGO_BIN_EXE_iv");
-    let source = fixture_root();
+    let (_src_tmp, source) = fixture_copy();
     let tmp = tempfile::tempdir().unwrap();
     let out = tmp.path().join("pack");
     let status = Command::new(bin)
@@ -144,8 +151,67 @@ fn cli_drip_and_pack_and_usage_errors() {
 }
 
 #[test]
-fn mcp_initialize_and_drip() {
+fn snapshot_and_index_cache_are_written() {
+    let bin = env!("CARGO_BIN_EXE_iv");
     let source = fixture_root();
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("src");
+    copy_dir(&source, &src);
+    let out = tmp.path().join("pack");
+    let status = Command::new(bin)
+        .args([
+            "drip",
+            "--task",
+            "T-20260115-001",
+            "--budget",
+            "1200",
+            "--source",
+            src.to_str().unwrap(),
+            "--out",
+            out.to_str().unwrap(),
+            "--snapshot",
+        ])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    assert!(out.join("snapshot.json").exists());
+    assert!(src.join(".iv-index.json").exists());
+    let first = fs::read_to_string(out.join("context-pack.json")).unwrap();
+    let status = Command::new(bin)
+        .args([
+            "drip",
+            "--task",
+            "T-20260115-001",
+            "--budget",
+            "1200",
+            "--source",
+            src.to_str().unwrap(),
+            "--out",
+            out.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let second = fs::read_to_string(out.join("context-pack.json")).unwrap();
+    assert_eq!(first, second);
+}
+
+fn copy_dir(from: &std::path::Path, to: &std::path::Path) {
+    fs::create_dir_all(to).unwrap();
+    for entry in fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let dest = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_dir(&entry.path(), &dest);
+        } else {
+            fs::copy(entry.path(), dest).unwrap();
+        }
+    }
+}
+
+#[test]
+fn mcp_initialize_and_drip() {
+    let (_tmp, source) = fixture_copy();
     let ctx = ServeCtx {
         source: source.to_string_lossy().to_string(),
         home: String::new(),

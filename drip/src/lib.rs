@@ -1,4 +1,5 @@
 pub mod collect;
+pub mod index;
 pub mod model;
 pub mod pack;
 pub mod rank;

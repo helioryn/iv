@@ -161,16 +161,15 @@ filesystem rights. Document that limit honestly; never label worktree isolation 
   design (auth, TLS terminated in a best-fit component — never in Blood — or an SSH/Tailscale
   private-network path, no public exposure), IV is local-only. No cloud relay or accounts.
 
-### Integration boundary with the Blood context drip
+### Integration boundary with the Rust context drip
 
-- `iv` (Blood) remains the memory service: `iv drip --source <project>` for on-demand packs,
+- `iv` (Rust, `drip/`) remains the memory service: `iv drip --source <project>` for on-demand packs,
   `iv pack --out <explicit path>` for session-start recipes, `iv serve` (MCP stdio) launched per
   session or wired in harness configs. The cockpit stores references to packs/receipts, not a
   second memory implementation.
 - Do not port ingest/rank/sanitize/receipts into the daemon or UI. If a cockpit need appears,
-  prefer calling the existing CLI/MCP contract; extending Blood itself is a separate, separately
-  gated IV slice with `blood test`/`check`/`lint`/`build`.
-- `.iv-index.json` ownership stays with the Blood service (per-source-root cache, excluded from
+  prefer calling the existing CLI/MCP contract.
+- `.iv-index.json` ownership stays with the drip service (per-source-root cache, excluded from
   ingest). Cockpit features must never break the deterministic pack/recipe outputs.
 
 ## 3. Data model sketch (proposal; SQLite + markdown)

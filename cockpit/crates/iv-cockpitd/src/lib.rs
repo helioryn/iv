@@ -12,7 +12,9 @@ use axum::{
     Json, Router,
 };
 use futures::Stream;
-use iv_cockpit_core::{Database, EventLog, Thread, WorktreeManager};
+use iv_cockpit_core::{
+    default_out_dir, run_drip, Database, DripRequest, EventLog, Thread, WorktreeManager,
+};
 use rusqlite::params;
 use serde::Deserialize;
 use serde_json::json;
@@ -225,6 +227,13 @@ async fn api_threads_create(
             "INSERT INTO thread (id,project_id,title,status,worktree_path,branch,base_ref,permission_mode,created_at,updated_at) VALUES (?1,?2,?3,'active',?4,?5,?6,'supervised',?7,?7)",
             params![tid, pid, req.title, dest.to_string_lossy().to_string(), branch, base_ref, now],
         );
+        let _ = run_drip(&DripRequest {
+            source: PathBuf::from(&ppath),
+            out_dir: default_out_dir(&dest),
+            task: None,
+            question: Some(req.title.clone()),
+            budget: 4000,
+        });
     }
     let resp = json!({"ok":true,"thread":{"id":tid,"title":req.title}});
     (StatusCode::OK, Json(resp)).into_response()

@@ -381,7 +381,7 @@ with `budget_too_small: true` and all eligible facts omitted as `budget`. The pr
 {
   "schema": 1,
   "generator": "iv 0.1.0",
-  "toolchain": "blood 0.0.22",
+  "toolchain": "rustc",
   "task": "T-20261224-177",
   "task_title": "T-20261224-177 — …",
   "task_found": true,

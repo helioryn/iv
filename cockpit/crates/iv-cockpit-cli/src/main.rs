@@ -1,7 +1,10 @@
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use iv_adapter::Adapter;
-use iv_cockpit_core::{Database, EventLog, Project, Thread, WorktreeManager};
+use iv_cockpit_core::{
+    default_out_dir, infuse_prompt, run_drip, Database, DripRequest, EventLog, Project, Thread,
+    WorktreeManager,
+};
 use std::path::PathBuf;
 
 #[derive(Parser)]
@@ -32,6 +35,12 @@ enum Commands {
         project: String,
         #[arg(long)]
         out: String,
+        #[arg(long)]
+        task: Option<String>,
+        #[arg(long)]
+        question: Option<String>,
+        #[arg(long, default_value_t = 4000)]
+        budget: u64,
     },
 }
 
@@ -197,6 +206,41 @@ fn main() -> Result<()> {
                     )
                     .context("thread not found")?;
                 let cwd = wpath.clone().unwrap_or_else(|| ".".to_string());
+                let source: String = db.conn.query_row(
+                    "SELECT p.path FROM thread t JOIN project p ON p.id = t.project_id WHERE t.id=?1",
+                    [&tid],
+                    |r| r.get(0),
+                )?;
+                let out_dir = default_out_dir(std::path::Path::new(&cwd));
+                let infused = match run_drip(&DripRequest {
+                    source: PathBuf::from(&source),
+                    out_dir: out_dir.clone(),
+                    task: None,
+                    question: Some(prompt.clone()),
+                    budget: 4000,
+                }) {
+                    Ok(pack) => {
+                        let log = EventLog { conn: &db.conn };
+                        let ev = iv_adapter::NormalizedEvent {
+                            seq: 0,
+                            ts: chrono::Utc::now(),
+                            event_type: iv_adapter::EventType::System,
+                            actor: "iv".to_string(),
+                            payload: serde_json::json!({
+                                "kind": "context.drip",
+                                "markdown": pack.markdown_path,
+                                "json": pack.json_path
+                            }),
+                            parent_id: None,
+                        };
+                        log.append(&tid, None, &ev)?;
+                        infuse_prompt(&pack.markdown, prompt)
+                    }
+                    Err(e) => {
+                        eprintln!("iv context drip skipped: {e}");
+                        prompt.clone()
+                    }
+                };
                 let adapter = iv_adapter_opencode::OpenCodeAdapter::new("opencode");
                 // session record
                 let sid = uuid::Uuid::new_v4().to_string();
@@ -206,7 +250,7 @@ fn main() -> Result<()> {
                     rusqlite::params![sid, tid, now, cwd],
                 )?;
                 let run = adapter.start(
-                    prompt,
+                    &infused,
                     std::path::Path::new(&cwd),
                     iv_adapter::PermissionMode::Supervised,
                 )?;
@@ -253,18 +297,30 @@ fn main() -> Result<()> {
                 println!("stopped {}", session);
             }
         },
-        Commands::ContextDrip { project, out } => {
-            // stub: invoke iv pack via subprocess if available
-            let status = std::process::Command::new("iv")
-                .arg("pack")
-                .arg("--out")
-                .arg(out)
-                .status();
-            match status {
-                Ok(s) if s.success() => println!("context drip invoked for project {}", project),
-                Ok(s) => println!("iv pack exited with {}", s),
-                Err(e) => println!("iv not available ({}); stub only", e),
-            }
+        Commands::ContextDrip {
+            project,
+            out,
+            task,
+            question,
+            budget,
+        } => {
+            let db = open_db(&cli)?;
+            let pid = find_project(&db.conn, project)?;
+            let source: String =
+                db.conn
+                    .query_row("SELECT path FROM project WHERE id=?1", [&pid], |r| r.get(0))?;
+            let pack = run_drip(&DripRequest {
+                source: PathBuf::from(source),
+                out_dir: PathBuf::from(out),
+                task: task.clone(),
+                question: question.clone(),
+                budget: *budget,
+            })?;
+            println!(
+                "context drip wrote {} and {}",
+                pack.markdown_path.display(),
+                pack.json_path.display()
+            );
         }
     }
     Ok(())

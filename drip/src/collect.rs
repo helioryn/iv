@@ -1,3 +1,4 @@
+use crate::index::Index;
 use crate::model::{drop_suffix, Batch, Candidate, Receipt, SourceStatus};
 use crate::sanitize::scrub;
 use crate::textutil::{basename, basename_no_md};
@@ -210,6 +211,28 @@ fn push_status(c: &mut Collected, source: &str, state: &str, detail: &str) {
 
 fn add_batch(dst: &mut Vec<Candidate>, batch: &Batch) {
     dst.extend(batch.facts.iter().cloned());
+}
+
+fn cached_or_build<F>(index: &mut Index, source: &Path, rel: &str, build: F) -> Batch
+where
+    F: FnOnce() -> Batch,
+{
+    if let Some(entry) = index.hit(source, rel) {
+        return Batch {
+            facts: entry.facts.clone(),
+            dropped_receipt: entry.dropped_receipt,
+            dropped_empty: entry.dropped_empty,
+        };
+    }
+    let batch = build();
+    index.store(
+        source,
+        rel,
+        batch.facts.clone(),
+        batch.dropped_receipt,
+        batch.dropped_empty,
+    );
+    batch
 }
 
 #[derive(Clone, Debug)]
@@ -666,10 +689,13 @@ pub fn collect_local(source_dir: &str, home: &str) -> Collected {
         return c;
     }
     c.available = true;
+    let mut index = Index::load(&source);
 
     match read_text(&source, "work/ledger.md") {
         Some(text) => {
-            let batch = ledger_facts(&text, "work/ledger.md");
+            let batch = cached_or_build(&mut index, &source, "work/ledger.md", || {
+                ledger_facts(&text, "work/ledger.md")
+            });
             let n = batch.facts.len() as u64;
             let dropped = batch.dropped_receipt + batch.dropped_empty;
             add_batch(&mut c.source_facts, &batch);
@@ -693,7 +719,9 @@ pub fn collect_local(source_dir: &str, home: &str) -> Collected {
 
     match read_text(&source, "work/decisions.md") {
         Some(text) => {
-            let (sections, batch) = decision_facts(&text, "work/decisions.md");
+            let parsed = decision_facts(&text, "work/decisions.md");
+            let sections = parsed.0;
+            let batch = cached_or_build(&mut index, &source, "work/decisions.md", || parsed.1);
             let n = batch.facts.len() as u64;
             let dropped = batch.dropped_receipt + batch.dropped_empty;
             add_batch(&mut c.source_facts, &batch);
@@ -760,7 +788,9 @@ pub fn collect_local(source_dir: &str, home: &str) -> Collected {
                 }
                 match read_text(&source, &rel) {
                     Some(text) => {
-                        facts_all.merge(feature_facts(&rel, &text));
+                        facts_all.merge(cached_or_build(&mut index, &source, &rel, || {
+                            feature_facts(&rel, &text)
+                        }));
                         loaded += 1;
                     }
                     None => failed += 1,
@@ -799,7 +829,9 @@ pub fn collect_local(source_dir: &str, home: &str) -> Collected {
                 }
                 match read_text(&source, &rel) {
                     Some(text) => {
-                        facts_all.merge(markdown_facts(&rel, &text, "knowledge", 10, false));
+                        facts_all.merge(cached_or_build(&mut index, &source, &rel, || {
+                            markdown_facts(&rel, &text, "knowledge", 10, false)
+                        }));
                         loaded += 1;
                     }
                     None => failed += 1,
@@ -853,7 +885,9 @@ pub fn collect_local(source_dir: &str, home: &str) -> Collected {
                 Some(text) => {
                     let left = 240 - chunks;
                     let per_file = left.min(8) as usize;
-                    let batch = markdown_facts(&rel, &text, "note", per_file, false);
+                    let batch = cached_or_build(&mut index, &source, &rel, || {
+                        markdown_facts(&rel, &text, "note", per_file, false)
+                    });
                     dropped_receipt += batch.dropped_receipt;
                     dropped_empty += batch.dropped_empty;
                     chunks += batch.facts.len() as u64;
@@ -910,7 +944,9 @@ pub fn collect_local(source_dir: &str, home: &str) -> Collected {
                 Some(text) => {
                     let left = 120 - docs_chunks;
                     let per_file = left.min(8) as usize;
-                    let batch = markdown_facts(&rel, &text, "doc", per_file, false);
+                    let batch = cached_or_build(&mut index, &source, &rel, || {
+                        markdown_facts(&rel, &text, "doc", per_file, false)
+                    });
                     docs_dr += batch.dropped_receipt;
                     docs_de += batch.dropped_empty;
                     docs_chunks += batch.facts.len() as u64;
@@ -922,7 +958,8 @@ pub fn collect_local(source_dir: &str, home: &str) -> Collected {
         } else if repo_files < 80 {
             match read_text(&source, &rel) {
                 Some(text) => {
-                    let batch = repo_file_facts(&rel, &text);
+                    let batch =
+                        cached_or_build(&mut index, &source, &rel, || repo_file_facts(&rel, &text));
                     repo_dr += batch.dropped_receipt;
                     repo_de += batch.dropped_empty;
                     repo_facts += batch.facts.len() as u64;
@@ -973,6 +1010,7 @@ pub fn collect_local(source_dir: &str, home: &str) -> Collected {
         state_of(repo_files, repo_failed, repo_dropped),
         &repo_detail,
     );
+    index.save(&source);
     c
 }
 
