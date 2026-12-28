@@ -3,7 +3,7 @@
 Charter: T-20261224-177 (owner go 2026-12-24: name **IV**; start with **context drip**; all listed
 IV ideas live under the IV umbrella).
 
-Status as of 2026-12-28 (`main` at `75fe691`).
+Status as of 2026-12-28 (`main` at `75fe691`). Merge dates are in AKST.
 
 ## Vision — standalone IV workspace (owner 2026-12-24)
 
@@ -31,7 +31,7 @@ Each slice below is separately owner-gated.
 | Phase 2 — I/O lens (slices 1–3) | Merged |
 | Phase 3 — cockpit (P3-S1–S3) | Merged |
 | Phase 3 — P3-S4 | In review (#25) |
-| Phase 3 — P3-S5 | In progress |
+| Phase 3 — P3-S5 | In review (#27) |
 | Phase 3 — P3-S6 | Planned, owner-gated |
 | Context drip wired into the cockpit | Next priority |
 | Identity vault, Intent visualizer, Interactive visualizer | Ideas |
@@ -59,11 +59,11 @@ Existing pack and recipe output stays byte-identical.
 
 ## v1 slices — context drip (local-only)
 
-- **S1 (first): merged** (2026-12-24, #1, #2) — Blood scaffold + ingest readers
+- **S1 (first): merged** (2026-12-23 to 2026-12-24, #1, #2) — Blood scaffold + ingest readers
   (markdown/ledger/decisions/tasks/git log) + receipt model + deterministic rank +
   `iv drip --task <id> --budget <n>` → Markdown/JSON context pack + tests.
 - **S2: merged** — prompt/question mode, explain/why output and source snapshot.
-  - **S2-Q question mode** (2026-12-25, #4) — `--question` with exactly-one-of
+  - **S2-Q question mode** (2026-12-24, #4) — `--question` with exactly-one-of
     `--task`/`--question` validation, keyword ranking against the sanitized question, stable `Q-…`
     pack ids, e2e + property tests. See `docs/FORMAT.md` "Question mode (S2-Q)".
   - **S2-E explain/why output** (2026-12-25, #5) — opt-in `--explain` flag:
@@ -123,7 +123,7 @@ Architecture and full slice specs are in [`docs/PHASE3.md`](PHASE3.md). Code liv
 - **P3-S3 harness breadth: merged** (2026-12-27, #24) — Claude Code and Codex adapters with a
   capability matrix and version detection. They are not yet selectable from the CLI or daemon.
 - **P3-S4 diff review, git actions, permission modes and policy engine: in review** (#25).
-- **P3-S5 institution layer: in progress** — roles, records, review gate, receipts/replay and the
+- **P3-S5 institution layer: in review** (#27, stacked on #25) — roles, records, review gate, receipts/replay and the
   live IV / The Drip view.
 - **P3-S6 desktop client + remote-access proposal: planned** — needs owner decisions on the
   packaging platform and remote access. Remote access stays a design proposal.
