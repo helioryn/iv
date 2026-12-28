@@ -88,6 +88,16 @@ fn non_loopback_bind_rejected() {
 
 #[test]
 fn loopback_bind_only() {
-    // unit-level check via binary help? just ensure is_loopback logic by running daemon and ss? skip
-    assert!(true);
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut child, token) = start_daemon(tmp.path(), 18793);
+    // daemon should be reachable on loopback
+    let mut stream = std::net::TcpStream::connect("127.0.0.1:18793").unwrap();
+    stream
+        .write_all(format!("GET /api/health HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Cockpit-Token: {}\r\nConnection: close\r\n\r\n", token.trim()).as_bytes())
+        .unwrap();
+    let mut resp = String::new();
+    use std::io::Read;
+    stream.read_to_string(&mut resp).unwrap();
+    assert!(resp.contains("200"), "expected 200 on loopback, got: {}", resp);
+    let _ = child.kill();
 }
