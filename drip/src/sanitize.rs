@@ -282,7 +282,8 @@ fn prefix_match_ok(s: &[u8], pos: usize, prefix: &str) -> bool {
 }
 
 /// End of a PEM private-key block: through the matching `END ... PRIVATE KEY` marker line, or
-/// through the key material that follows when that marker is missing.
+/// through the rest of the text when that marker is missing. Quoted, commented, spaced and
+/// truncated bodies are too easy to miss, so an unterminated block fails closed.
 fn pem_end(s: &[u8], low: &str, pos: usize, prefix: &str) -> usize {
     let needle = format!("end {}", &prefix[6..]);
     match find_from(low, &needle, pos + prefix.len()) {
@@ -293,61 +294,8 @@ fn pem_end(s: &[u8], low: &str, pos: usize, prefix: &str) -> usize {
             }
             i
         }
-        None => unterminated_pem_end(s, pos + prefix.len()),
+        None => s.len(),
     }
-}
-
-fn is_base64(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=')
-}
-
-/// Whether `line` could hold part of a PEM body, allowing for quoting and comment prefixes.
-fn pem_material(line: &[u8]) -> bool {
-    let text = String::from_utf8_lossy(line);
-    let body = text.trim_matches(|c: char| {
-        c.is_whitespace() || matches!(c, '"' | '\'' | '`' | '>' | '#' | '*' | '|' | ',' | ';')
-    });
-    let body = body.strip_prefix("//").unwrap_or(body).trim();
-    let body = body.strip_prefix("- ").unwrap_or(body).trim();
-    let body = body.strip_suffix("\\n").unwrap_or(body);
-    if body.is_empty() {
-        return false;
-    }
-    let low = body.to_ascii_lowercase();
-    if [
-        "proc-type:",
-        "dek-info:",
-        "comment:",
-        "version:",
-        "charset:",
-        "hash:",
-    ]
-    .iter()
-    .any(|h| low.starts_with(h))
-    {
-        return true;
-    }
-    if body.bytes().all(is_base64) {
-        return true;
-    }
-    // Wrapped or decorated key material still shows up as a long base64 run.
-    line.split(|&b| !is_base64(b)).any(|run| run.len() >= 20)
-}
-
-fn unterminated_pem_end(s: &[u8], from: usize) -> usize {
-    let mut end = line_end(s, from);
-    let mut lp = next_line_start(s, end);
-    while lp < s.len() {
-        let le = line_end(s, lp);
-        let line = &s[lp..le];
-        if pem_material(line) {
-            end = le;
-        } else if !line.iter().all(u8::is_ascii_whitespace) {
-            break;
-        }
-        lp = next_line_start(s, le);
-    }
-    end
 }
 
 fn redact_prefix_ci(text: &str, prefix: &str) -> String {
@@ -899,6 +847,60 @@ pub fn contains_sensitive_assignment(text: &str) -> bool {
     })
 }
 
+fn is_noise_char(c: char) -> bool {
+    is_control(c)
+}
+
+fn remainder_is_pem_prefix(rest: &str) -> bool {
+    let low = ascii_lower(rest);
+    PREFIXES
+        .iter()
+        .filter(|p| p.starts_with("begin "))
+        .any(|p| low.starts_with(p))
+}
+
+/// Drop control bytes and CSI sequences. Join a split `password=value`, but keep a
+/// delimiter when the text after the noise is a PEM marker (`x<ctrl>BEGIN ...`).
+fn strip_noise(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.char_indices().peekable();
+    while let Some((i, c)) = chars.next() {
+        if c == '\u{1b}' {
+            let mut idx = chars.peek().map(|(j, _)| *j);
+            if chars.next_if(|&(_, n)| n == '[').is_some() {
+                while chars
+                    .next_if(|&(_, n)| n.is_ascii_digit() || matches!(n, ';' | '?' | ':'))
+                    .is_some()
+                {}
+                chars.next_if(|&(_, n)| n.is_ascii_alphabetic());
+                idx = chars.peek().map(|(j, _)| *j);
+            }
+            let rest = idx.map_or("", |j| &text[j..]);
+            let left_wordish = out
+                .chars()
+                .last()
+                .is_some_and(|p| p.is_ascii_alphanumeric() || p == '_');
+            if left_wordish && remainder_is_pem_prefix(rest) {
+                out.push(' ');
+            }
+            continue;
+        }
+        if is_noise_char(c) {
+            let rest = &text[i + c.len_utf8()..];
+            let left_wordish = out
+                .chars()
+                .last()
+                .is_some_and(|p| p.is_ascii_alphanumeric() || p == '_');
+            if left_wordish && remainder_is_pem_prefix(rest) {
+                out.push(' ');
+            }
+            continue;
+        }
+        out.push(c);
+    }
+    out
+}
+
 fn strip_control_bytes(text: &str) -> String {
     text.chars()
         .filter(|&c| {
@@ -947,8 +949,10 @@ fn multiline_spans(text: &str) -> Vec<(usize, usize)> {
             });
             let bold = bold_block_end(text, i, &mut blocks);
             for (start, end) in [found, bold].into_iter().flatten() {
-                if end > blocks.line_end && s[start..end].contains(&b'\n') {
-                    covered = covered.max(end);
+                if s[start..end].contains(&b'\n') {
+                    if end > blocks.line_end {
+                        covered = covered.max(end);
+                    }
                     spans.push((start, end));
                 }
             }
@@ -1076,7 +1080,7 @@ impl RedactedTail {
     }
 
     fn keep(&mut self, raw: &str) {
-        let raw = strip_ansi(raw);
+        let raw = strip_noise(raw);
         self.tail.push_str(&scrub(&mask_multiline_secrets(&raw)));
         if self.tail.len() > self.limit {
             let mut cut = self.tail.len() - self.limit;
@@ -1098,7 +1102,7 @@ impl RedactedTail {
             self.skipping = true;
             return;
         };
-        let head = strip_ansi(&String::from_utf8_lossy(&self.pending[..=nl]));
+        let head = strip_noise(&String::from_utf8_lossy(&self.pending[..=nl]));
         let rest = self.pending[nl + 1..].to_vec();
         let cut = open_secret_start(&head);
         self.keep(&head[..cut]);
@@ -1111,27 +1115,41 @@ impl RedactedTail {
     }
 }
 
-/// Replace terminal color and cursor sequences with a space.
-fn strip_ansi(text: &str) -> String {
-    if !text.contains('\u{1b}') {
-        return text.to_string();
-    }
-    let mut out = String::with_capacity(text.len());
-    let mut chars = text.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '\u{1b}' && chars.peek() == Some(&'[') {
-            chars.next();
-            while chars
-                .next_if(|c| c.is_ascii_digit() || matches!(c, ';' | '?' | ':'))
-                .is_some()
-            {}
-            chars.next_if(|c| c.is_ascii_alphabetic());
-            out.push(' ');
-        } else {
-            out.push(c);
+fn earliest_open_secret(text: &str) -> Option<usize> {
+    let body_end = text.trim_end().len();
+    let mut start = multiline_spans(text)
+        .into_iter()
+        .filter(|&(_, end)| end >= body_end)
+        .map(|(start, _)| start)
+        .min();
+    // An unterminated PEM covers the rest of the text, which would hide a later YAML
+    // opener. Keep the earliest unfinished assignment as well.
+    let s = text.as_bytes();
+    let mut i = 0;
+    while i < s.len() {
+        if s[i] == b'=' || s[i] == b':' {
+            if let Some((at, end)) = assignment_end(text, i) {
+                if end >= body_end && s[at..end].contains(&b'\n') {
+                    start = Some(start.map_or(at, |cur| cur.min(at)));
+                }
+            }
         }
+        i += 1;
     }
-    out
+    start
+}
+
+fn looks_like_pem_body_line(line: &str) -> bool {
+    let body = line.trim();
+    if body.is_empty() {
+        return false;
+    }
+    let compact: String = body.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+    let bytes = compact.as_bytes();
+    bytes.len() >= 20
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
 }
 
 /// Start of the line holding the earliest multiline secret that may continue past `text`.
@@ -1140,12 +1158,7 @@ fn open_secret_start(text: &str) -> usize {
         .chars()
         .map(|c| if is_control(c) { ' ' } else { c })
         .collect();
-    let body_end = text.trim_end().len();
-    let mut start = multiline_spans(&spaced)
-        .into_iter()
-        .filter(|&(_, end)| end >= body_end)
-        .map(|(start, _)| start)
-        .min();
+    let mut start = earliest_open_secret(&spaced);
     // Control bytes inside a marker are only visible once stripped.
     if text.chars().any(is_control) {
         let mut map = Vec::with_capacity(text.len() + 1);
@@ -1157,12 +1170,7 @@ fn open_secret_start(text: &str) -> usize {
             }
         }
         map.push(text.len());
-        let end_at = stripped.trim_end().len();
-        let other = multiline_spans(&stripped)
-            .into_iter()
-            .filter(|&(_, end)| end >= end_at)
-            .map(|(s, _)| map[s])
-            .min();
+        let other = earliest_open_secret(&stripped).map(|s| map[s.min(map.len() - 1)]);
         start = match (start, other) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
@@ -1171,40 +1179,70 @@ fn open_secret_start(text: &str) -> usize {
     // A key at the very end may open a block on the next line.
     let last = text.trim_end();
     let last_start = last.rfind('\n').map_or(0, |i| i + 1);
-    let start = start.map_or(last_start, |s| s.min(last_start));
+    let mut start = start.map_or(last_start, |s| s.min(last_start));
+    // A flush can land in the middle of a PEM body whose BEGIN was already emitted.
+    // Treat leftover key material as still open so the next chunk stays masked.
+    if looks_like_pem_body_line(&text[last_start..]) {
+        start = 0;
+    }
     text[..start].rfind('\n').map_or(0, |i| i + 1)
 }
 
-/// Keep the opening line of a long open secret and the shape of its last line.
+/// Keep every opener that still has an unfinished secret, so shrinking cannot drop a nested
+/// PEM BEGIN and leak the rest of the key.
 fn shrink_open_secret(carry: &str, limit: usize) -> String {
-    let (first, rest) = carry.split_once('\n').unwrap_or((carry, ""));
-    if first.len() > limit {
-        // Too long to carry: keep a redacted stand-in that still opens the same kind of block.
-        let low = strip_control_bytes(first).to_ascii_lowercase();
-        let pem = PREFIXES
-            .iter()
-            .filter(|p| p.starts_with("begin "))
-            .filter_map(|p| low.rfind(p).map(|at| (at, *p)))
-            .max();
-        let opener = match pem {
-            Some((_, p)) => p.to_string(),
-            None => "password: |".to_string(),
-        };
-        return format!("{opener}\n AAAA\n");
+    let low = ascii_lower(carry);
+    let s = carry.as_bytes();
+    let mut openers: Vec<(usize, &str)> = Vec::new();
+    for p in PREFIXES.iter().filter(|p| p.starts_with("begin ")) {
+        let mut from = 0;
+        while let Some(pos) = find_from(&low, p, from) {
+            if prefix_match_ok(s, pos, p) {
+                openers.push((pos, *p));
+                from = pos + p.len();
+            } else {
+                from = pos + 1;
+            }
+        }
     }
-    if rest.trim().is_empty() {
-        return format!("{first}\n");
+    let mut i = 0;
+    while i < s.len() {
+        if s[i] == b'=' || s[i] == b':' {
+            if let Some((start, _)) = assignment_end(carry, i) {
+                if !openers.iter().any(|&(at, _)| at == start) {
+                    openers.push((start, "password: |"));
+                }
+            }
+        }
+        i += 1;
     }
-    let last = rest
-        .lines()
-        .rev()
-        .find(|l| !l.trim().is_empty())
-        .unwrap_or("");
-    let indent: String = last
-        .chars()
-        .take_while(|c| *c == ' ' || *c == '\t')
-        .collect();
-    format!("{first}\n{indent}AAAA\n")
+    openers.sort_unstable_by_key(|(at, _)| *at);
+    openers.dedup_by_key(|(at, _)| *at);
+    if openers.is_empty() {
+        if carry.lines().any(looks_like_pem_body_line) {
+            return "begin private key\n AAAA\n".into();
+        }
+        return "password: |\n AAAA\n".into();
+    }
+    let mut out = String::new();
+    for (at, opener) in &openers {
+        let line_start = carry[..*at].rfind('\n').map_or(0, |i| i + 1);
+        let line = carry[line_start..].lines().next().unwrap_or(opener);
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        if line.len() <= limit {
+            out.push_str(line);
+        } else {
+            out.push_str(opener);
+        }
+    }
+    out.push_str("\n AAAA\n");
+    if out.len() > limit {
+        let last = openers.last().map(|(_, p)| *p).unwrap_or("password: |");
+        return format!("{last}\n AAAA\n");
+    }
+    out
 }
 
 pub fn scrub(text: &str) -> String {

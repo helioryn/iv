@@ -453,16 +453,31 @@ fn later_key_on_the_same_line_extends_the_block() {
 }
 
 #[test]
-fn unterminated_pem_masks_only_key_material() {
-    let raw = "-----BEGIN RSA PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,ABCD\n\nMIIEowIBAAKCAQEA\n  \"QUJD\"\nThis is ordinary prose.\n";
+fn unterminated_pem_masks_the_rest_of_the_file() {
+    let cases = [
+        "-----BEGIN RSA PRIVATE KEY-----\n> MIIEowIBAAKCAQEA\nThis is ordinary prose.\n",
+        "-----BEGIN RSA PRIVATE KEY-----\n# MIIEowIBAAKCAQEA\nThis is ordinary prose.\n",
+        "-----BEGIN RSA PRIVATE KEY-----\n// MIIEowIBAAKCAQEA\nThis is ordinary prose.\n",
+        "-----BEGIN RSA PRIVATE KEY-----\n...\nMIIEowIBAAKCAQEA\nThis is ordinary prose.\n",
+        "-----BEGIN RSA PRIVATE KEY-----\nMIIE owIB AAKA CQEA\nThis is ordinary prose.\n",
+    ];
+    for raw in cases {
+        let out = iv::sanitize::mask_multiline_secrets(raw);
+        assert!(!out.contains("MIIE"), "{raw} -> {out}");
+        assert!(!out.contains("ordinary prose"), "{raw} -> {out}");
+        assert_eq!(out.lines().count(), raw.lines().count());
+        let scrubbed = scrub(raw);
+        assert!(!scrubbed.contains("MIIE"), "{raw} -> {scrubbed}");
+        assert!(!scrubbed.contains("ordinary prose"), "{raw} -> {scrubbed}");
+    }
+}
+
+#[test]
+fn quoted_multiline_keys_stay_masked() {
+    let raw = "\"password\": |\n  hunter2value\nnext: fine\n";
     let out = iv::sanitize::mask_multiline_secrets(raw);
-    assert!(
-        !out.contains("MIIEow") && !out.contains("QUJD") && !out.contains("ABCD"),
-        "{out}"
-    );
-    assert!(out.ends_with("This is ordinary prose.\n"), "{out}");
-    assert_eq!(out.lines().count(), raw.lines().count());
-    assert!(scrub(raw).ends_with("This is ordinary prose.\n"));
+    assert!(!out.contains("hunter2value"), "{out}");
+    assert!(out.ends_with("next: fine\n"), "{out}");
 }
 
 fn streamed(raw: &str) -> String {
@@ -487,8 +502,8 @@ fn redacted_tail_masks_secrets_across_chunks() {
             "END PRIVATE KEY"
         };
         let out = streamed(&format!("{head}\n{body}-----{end}-----\nafter\n"));
-        assert!(!out.contains("keymaterial"), "{out}");
-        assert!(out.ends_with("after\n"), "{out}");
+        assert!(!out.contains("keymaterial"), "head={head:?} out={out}");
+        assert!(out.ends_with("after\n"), "head={head:?} out={out}");
         assert!(!streamed(&format!("{head}\n{body}")).contains("keymaterial"));
     }
     let yaml = format!("password: |\n{}\nafter\n", "  hunter2value\n".repeat(4000));
@@ -511,8 +526,23 @@ fn redacted_tail_masks_secrets_across_chunks() {
 fn redacted_tail_strips_terminal_colors() {
     assert_eq!(
         streamed("\u{1b}[91m\u{1b}[1mError:\u{1b}[0m bad\n").trim(),
-        "Error:  bad"
+        "Error: bad"
     );
     let out = streamed("x\u{1b}[1mBEGIN PRIVATE KEY\u{1b}[0m\nMIIEkeymaterial\nEND PRIVATE KEY\n");
+    assert!(!out.contains("keymaterial"), "ansi-pem {out}");
+    let split = streamed("pass\u{1b}[31mword=hunter2value\u{1b}[0m\n");
+    assert!(!split.contains("hunter2value"), "{split}");
+    assert!(!split.contains("pass word"), "{split}");
+}
+
+#[test]
+fn redacted_tail_keeps_nested_pem_closed_when_shrinking() {
+    let nested = format!(
+        "password: |\n{}\n-----BEGIN RSA PRIVATE KEY-----\n{}\n",
+        "  hunter2value\n".repeat(80),
+        "MIIEowIBAAKCAQEAkeymaterialkeymaterial\n".repeat(400)
+    );
+    let out = streamed(&nested);
     assert!(!out.contains("keymaterial"), "{out}");
+    assert!(!out.contains("hunter2value"), "{out}");
 }
