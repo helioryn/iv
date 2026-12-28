@@ -8,6 +8,7 @@ members = [
     "crates/iv-cockpit-core",
     "crates/iv-cockpitd",
     "crates/iv-cockpit-cli",
+    "crates/iv-cockpit-desktop",
 ]
 
 [workspace.package]
