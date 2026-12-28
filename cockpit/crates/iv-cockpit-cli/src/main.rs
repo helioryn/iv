@@ -1,9 +1,9 @@
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use iv_adapter::Adapter;
 use iv_cockpit_core::drip::{drip_and_record, project_source};
+use iv_cockpit_core::session::Session;
 use iv_cockpit_core::{
-    infuse_prompt, run_drip, Database, DripRequest, EventLog, Project, Thread, WorktreeManager,
+    run_drip, Database, DripRequest, EventLog, Project, Thread, WorktreeManager,
 };
 use std::path::PathBuf;
 
@@ -207,51 +207,16 @@ fn main() -> Result<()> {
             }
             ThreadCmd::Run { thread, prompt } => {
                 let db = open_db(&cli)?;
-                let (tid, wpath): (String, Option<String>) = db
-                    .conn
-                    .query_row(
-                        "SELECT id, worktree_path FROM thread WHERE id=?1",
-                        [thread],
-                        |r| Ok((r.get(0)?, r.get(1)?)),
-                    )
-                    .context("thread not found")?;
-                let cwd = wpath.clone().unwrap_or_else(|| ".".to_string());
-                let infused = match drip_and_record(&db.conn, &tid, prompt)? {
-                    Some(pack) => infuse_prompt(&pack.markdown, prompt),
-                    None => prompt.clone(),
-                };
                 let adapter = iv_adapter_opencode::OpenCodeAdapter::new("opencode");
-                // session record
-                let sid = uuid::Uuid::new_v4().to_string();
-                let now = chrono::Utc::now().to_rfc3339();
-                db.conn.execute(
-                    "INSERT INTO session (id,thread_id,adapter_id,status,started_at,cwd) VALUES (?1,?2,'opencode','running',?3,?4)",
-                    rusqlite::params![sid, tid, now, cwd],
-                )?;
-                let run = adapter.start(
-                    &infused,
-                    std::path::Path::new(&cwd),
-                    iv_adapter::PermissionMode::Supervised,
-                )?;
-                let log = EventLog { conn: &db.conn };
-                for ev in &run.events {
-                    log.append(&tid, Some(&sid), ev)?;
+                let session = Session::create(&db.conn, thread, prompt, &adapter)?;
+                let outcome = session.run(&db.conn, &adapter)?;
+                println!(
+                    "session {} {}; {} events",
+                    session.id, outcome.status, outcome.events
+                );
+                if outcome.status == "failed" {
+                    anyhow::bail!("session {} failed", session.id);
                 }
-                // exit event
-                let ts = chrono::Utc::now();
-                let exit_ev = iv_adapter::NormalizedEvent {
-                    seq: 0,
-                    ts,
-                    event_type: iv_adapter::EventType::Exit,
-                    actor: "opencode".to_string(),
-                    payload: serde_json::json!({"code": run.exit_code}),
-                    parent_id: None,
-                };
-                log.append(&tid, Some(&sid), &exit_ev)?;
-                // update session
-                db.conn.execute("UPDATE session SET status='completed', ended_at=?1, external_session_ref=?2 WHERE id=?3",
-                    rusqlite::params![chrono::Utc::now().to_rfc3339(), run.external_session_ref, sid])?;
-                println!("session {} completed; {} events", sid, run.events.len() + 1);
             }
             ThreadCmd::Events { thread } => {
                 let db = open_db(&cli)?;

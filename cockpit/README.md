@@ -45,9 +45,13 @@ cd cockpit
 cargo run -p iv-cockpitd -- --port 8787
 # prints: iv-cockpitd token: <token>
 #         iv-cockpitd listening on http://127.0.0.1:8787
+#         iv-cockpitd launch: http://127.0.0.1:8787/#token=<token>
 ```
 
-Open http://127.0.0.1:8787 in a browser. The UI reads the per-launch token from the `window.__IV_TOKEN__` global or the `<meta name="iv-token">` tag. Only `127.0.0.1` binds (verified via `ss -ltnp`).
+Open the printed launch URL in a browser. The UI reads the per-launch token from the URL fragment,
+removes it from the address bar and keeps it for that tab. A `window.__IV_TOKEN__` set by a host
+takes precedence. Select a thread and use **Run** to start a session through
+`POST /api/threads/{id}/sessions`, which shares the `iv-cockpit thread run` path. Only `127.0.0.1` binds (verified via `ss -ltnp`).
 
 ## Checks
 

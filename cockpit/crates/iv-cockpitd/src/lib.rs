@@ -24,6 +24,8 @@ use std::sync::Arc;
 use tokio::net::TcpListener;
 use tokio::sync::Mutex;
 
+mod sessions;
+
 #[derive(Clone)]
 pub struct AppState {
     pub db: Arc<Mutex<Database>>,
@@ -54,6 +56,15 @@ pub async fn run_server(state: Arc<AppState>) -> Result<()> {
     let host = "127.0.0.1";
     let addr: SocketAddr = format!("{}:{}", host, state.port).parse().unwrap();
     let listener = TcpListener::bind(addr).await?;
+    {
+        use std::io::Write;
+        let _ = writeln!(
+            std::io::stdout(),
+            "iv-cockpitd launch: http://{host}:{}/#token={}",
+            state.port,
+            state.token
+        );
+    }
     axum::serve(listener, app).await?;
     Ok(())
 }
@@ -69,6 +80,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         )
         .route("/api/threads/{id}/events", get(api_thread_events_sse))
         .route("/api/sessions/{id}/stop", post(api_session_stop))
+        .route("/api/threads/{id}/sessions", post(sessions::start))
+        .layer(axum::Extension(sessions::Sessions::default_adapter()))
         .layer(middleware::from_fn_with_state(state.clone(), token_check))
         .with_state(state.clone());
 

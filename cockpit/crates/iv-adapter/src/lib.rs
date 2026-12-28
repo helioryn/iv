@@ -66,7 +66,20 @@ pub trait Adapter: Send + Sync {
         cwd: &std::path::Path,
         permission_mode: PermissionMode,
     ) -> anyhow::Result<AdapterRun>;
+    /// Run a session that streams events through `control` and stops when it is cancelled.
+    /// Events returned in `AdapterRun` are recorded after the streamed ones.
+    fn start_controlled(
+        &self,
+        prompt: &str,
+        cwd: &std::path::Path,
+        permission_mode: PermissionMode,
+        _control: &control::SessionControl,
+    ) -> anyhow::Result<AdapterRun> {
+        self.start(prompt, cwd, permission_mode)
+    }
 }
+
+pub mod control;
 
 pub struct AdapterRun {
     pub external_session_ref: String,

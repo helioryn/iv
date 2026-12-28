@@ -48,9 +48,10 @@ The context drip is now the Rust crate in `drip/`, and the cockpit calls it.
 - **Session infusion:** each new thread and each session gets its own context pack under the
   worktree `.iv/packs/<run-id>/` directory, the pack is prepended to the harness prompt, and a
   `context.drip` event records the pack reference or the failure.
+- **Browser sessions:** the daemon prints a launch URL carrying the per-launch token, and the UI
+  can run a prompt on a thread.
 - **Cockpit wiring gaps:** connect the Claude Code and Codex adapters to the CLI and daemon (only
-  OpenCode is launched today), and hand the per-launch token to the UI so the browser can call the
-  API.
+  OpenCode is launched today).
 - **I/O lens:** decide whether and how `iv-io-lens` output feeds the cockpit. It currently runs on
   its own.
 

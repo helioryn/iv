@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from "react";
+import { RunPrompt, eventSummary } from "./RunPrompt";
 
 type Thread = {
   id: string;
@@ -138,10 +139,11 @@ export function App() {
         </section>
       </aside>
       <main style={{ flex: 1, padding: 12, overflow: "auto" }}>
+        {selected && <RunPrompt key={selected} threadId={selected} token={token} onStarted={setSessionId} />}
         <h3>Thread events</h3>
         <ul>
           {events.map((ev, i) => (
-            <li key={i}>{ev.type} {ev.actor}</li>
+            <li key={i}>{ev.type} {ev.actor} <span style={{ color: "#666" }}>{eventSummary(ev.payload)}</span></li>
           ))}
         </ul>
       </main>
