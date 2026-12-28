@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { takeLaunchToken } from "./launch";
+import { initLaunch, watchLaunch } from "./launch";
+import { parseSse } from "./stream";
 import { RunPrompt, eventSummary } from "./RunPrompt";
 
 afterEach(() => {
@@ -10,29 +11,64 @@ afterEach(() => {
   window.history.replaceState(null, "", "/");
 });
 
-describe("takeLaunchToken", () => {
-  it("reads the fragment token and strips it from the address bar", () => {
-    window.history.replaceState(null, "", "/?a=1#token=abc");
-    takeLaunchToken();
+function exchange(token: string) {
+  const fetchMock = vi.fn().mockResolvedValue({ ok: true, json: async () => ({ ok: true, token }) });
+  (globalThis as any).fetch = fetchMock;
+  return fetchMock;
+}
+
+describe("launch", () => {
+  it("exchanges the fragment code and strips it from the address bar", async () => {
+    const fetchMock = exchange("abc");
+    window.history.replaceState(null, "", "/?a=1#launch=c0de");
+    expect(await initLaunch()).toBe(true);
+    expect(fetchMock.mock.calls[0][0]).toBe("/api/launch");
+    expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toEqual({ code: "c0de" });
     expect(window.__IV_TOKEN__).toBe("abc");
     expect(window.location.hash).toBe("");
     expect(window.location.search).toBe("?a=1");
     delete window.__IV_TOKEN__;
-    takeLaunchToken();
+    await initLaunch();
     expect(window.__IV_TOKEN__).toBe("abc");
+    expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
-  it("keeps a token set by the desktop host", () => {
+  it("keeps a token set by the desktop host", async () => {
     window.__IV_TOKEN__ = "host";
-    takeLaunchToken();
+    window.sessionStorage.setItem("iv-token", "old");
+    await initLaunch();
     expect(window.__IV_TOKEN__).toBe("host");
   });
 
-  it("leaves other fragments alone", () => {
+  it("leaves other fragments alone", async () => {
     window.history.replaceState(null, "", "/#section");
-    takeLaunchToken();
+    await initLaunch();
     expect(window.__IV_TOKEN__).toBeUndefined();
     expect(window.location.hash).toBe("#section");
+  });
+
+  it("reports a rejected code", async () => {
+    (globalThis as any).fetch = vi.fn().mockResolvedValue({ ok: false });
+    window.history.replaceState(null, "", "/#launch=used");
+    expect(await initLaunch()).toBe(false);
+    expect(window.__IV_TOKEN__).toBeUndefined();
+  });
+
+  it("handles a launch fragment pasted into an open tab", async () => {
+    exchange("fresh");
+    const onChange = vi.fn();
+    const unwatch = watchLaunch(onChange);
+    window.location.hash = "#launch=next";
+    await waitFor(() => expect(onChange).toHaveBeenCalledWith(true));
+    expect(window.__IV_TOKEN__).toBe("fresh");
+    expect(window.location.hash).toBe("");
+    unwatch();
+  });
+});
+
+describe("parseSse", () => {
+  it("splits complete events and keeps the remainder", () => {
+    expect(parseSse(": keep-alive\n\ndata: one\n\ndata: tw")).toEqual({ events: ["one"], rest: "data: tw" });
   });
 });
 
@@ -63,5 +99,6 @@ describe("RunPrompt", () => {
     expect(eventSummary('{"kind":"context.drip","status":"ok"}')).toBe("context.drip · ok");
     expect(eventSummary('{"n":1}')).toBe('{"n":1}');
     expect(eventSummary(undefined)).toBe("");
+    expect(eventSummary({ status: "failed", code: 2, stderr: "boom" })).toBe("failed · code 2 · boom");
   });
 });

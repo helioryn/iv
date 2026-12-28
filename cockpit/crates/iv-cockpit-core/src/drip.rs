@@ -152,6 +152,14 @@ pub fn run_drip(req: &DripRequest) -> Result<DripOutcome> {
 }
 
 pub fn run_drip_with(runner: &DripRunner, req: &DripRequest) -> Result<DripOutcome> {
+    run_drip_cancellable(runner, req, &|| false)
+}
+
+fn run_drip_cancellable(
+    runner: &DripRunner,
+    req: &DripRequest,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<DripOutcome> {
     let task = req.task.as_deref().unwrap_or("").trim();
     let question = req.question.as_deref().unwrap_or("").trim();
     if task.is_empty() == question.is_empty() {
@@ -171,7 +179,7 @@ pub fn run_drip_with(runner: &DripRunner, req: &DripRequest) -> Result<DripOutco
         }
         fs::create_dir_all(&req.out_dir)?;
     }
-    let result = execute(runner, req, task, question);
+    let result = execute(runner, req, task, question, cancelled);
     if result.is_err() && !existed {
         for name in OUTPUTS {
             let _ = fs::remove_file(req.out_dir.join(name));
@@ -188,6 +196,7 @@ fn execute(
     req: &DripRequest,
     task: &str,
     question: &str,
+    cancelled: &dyn Fn() -> bool,
 ) -> Result<DripOutcome> {
     let selector = if task.is_empty() {
         flag("question", OsStr::new(question))
@@ -217,6 +226,11 @@ fn execute(
     let status = loop {
         if let Some(status) = child.try_wait()? {
             break status;
+        }
+        if cancelled() {
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!("iv drip cancelled");
         }
         if Instant::now() >= deadline {
             let _ = child.kill();
@@ -317,7 +331,15 @@ impl ThreadDrip {
         self.run_with(&DripRunner::from_env()?)
     }
 
+    pub fn run_cancellable(&self, cancelled: &dyn Fn() -> bool) -> Result<DripOutcome> {
+        self.run_inner(&DripRunner::from_env()?, cancelled)
+    }
+
     pub fn run_with(&self, runner: &DripRunner) -> Result<DripOutcome> {
+        self.run_inner(runner, &|| false)
+    }
+
+    fn run_inner(&self, runner: &DripRunner, cancelled: &dyn Fn() -> bool) -> Result<DripOutcome> {
         let iv_dir = default_out_dir(&self.worktree);
         let packs = iv_dir.join("packs");
         let iv_existed = check_dir(&iv_dir)?;
@@ -341,7 +363,7 @@ impl ThreadDrip {
                 }
             }
             ensure_ignored(&self.worktree, &self.rel_dir())?;
-            run_drip_with(
+            run_drip_cancellable(
                 runner,
                 &DripRequest {
                     source: self.source.clone(),
@@ -350,6 +372,7 @@ impl ThreadDrip {
                     question: Some(self.question.clone()),
                     budget: DEFAULT_BUDGET,
                 },
+                cancelled,
             )
         })();
         if result.is_ok() {

@@ -45,13 +45,36 @@ cd cockpit
 cargo run -p iv-cockpitd -- --port 8787
 # prints: iv-cockpitd token: <token>
 #         iv-cockpitd listening on http://127.0.0.1:8787
-#         iv-cockpitd launch: http://127.0.0.1:8787/#token=<token>
+#         iv-cockpitd launch: http://127.0.0.1:8787/#launch=<code>
 ```
 
-Open the printed launch URL in a browser. The UI reads the per-launch token from the URL fragment,
-removes it from the address bar and keeps it for that tab. A `window.__IV_TOKEN__` set by a host
-takes precedence. Select a thread and use **Run** to start a session through
-`POST /api/threads/{id}/sessions`, which shares the `iv-cockpit thread run` path. Only `127.0.0.1` binds (verified via `ss -ltnp`).
+Open the printed launch URL in a browser. The URL carries a one-time code that expires after two
+minutes. The UI removes it from the address bar and exchanges it for the per-launch token through
+`POST /api/launch`, then keeps the token for that tab. A `window.__IV_TOKEN__` set by a host is
+still used.
+
+To get a new launch link, send `SIGUSR1` to the daemon, for example `kill -USR1 <pid>`. The daemon
+prints a fresh link and invalidates any unused one. Pasting the new link into an already-open tab
+also works.
+
+Select a thread and use **Run** to start a session through `POST /api/threads/{id}/sessions`, which
+shares the `iv-cockpit thread run` path. `GET` on the same route returns the running session, so
+**Stop** works after a reload. `POST /api/sessions/{id}/stop` returns 404 for an unknown session and
+409 for one that already ended.
+
+Sessions:
+
+- One session runs per thread at a time, across the daemon and the CLI.
+- Prompts are limited to 32 KiB.
+- A nonzero harness exit is recorded as `failed` with a redacted tail of its stderr, and
+  `iv-cockpit thread run` exits nonzero.
+- The harness runs in its own process group. `SIGINT` and `SIGTERM` are forwarded to it, and the
+  group ends when the harness or its parent exits. On startup the daemon marks sessions left
+  running by a dead process as `interrupted`.
+
+The daemon accepts only its own origin (`http://127.0.0.1:<port>` or `http://localhost:<port>`),
+sends CSP and frame-protection headers, and takes the token only from request headers. Only
+`127.0.0.1` binds (verified via `ss -ltnp`).
 
 ## Checks
 

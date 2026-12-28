@@ -24,6 +24,7 @@ use std::sync::Arc;
 use tokio::net::TcpListener;
 use tokio::sync::Mutex;
 
+mod launch;
 mod sessions;
 
 #[derive(Clone)]
@@ -51,25 +52,63 @@ pub fn generate_token() -> String {
 }
 
 pub async fn run_server(state: Arc<AppState>) -> Result<()> {
-    let app = build_router(state.clone());
+    let codes = launch::LaunchCodes::default();
+    let sessions = sessions::Sessions::default_adapter();
+    let app = router_with(state.clone(), codes.clone(), sessions.clone());
 
     let host = "127.0.0.1";
     let addr: SocketAddr = format!("{}:{}", host, state.port).parse().unwrap();
     let listener = TcpListener::bind(addr).await?;
     {
-        use std::io::Write;
-        let _ = writeln!(
-            std::io::stdout(),
-            "iv-cockpitd launch: http://{host}:{}/#token={}",
-            state.port,
-            state.token
-        );
+        let db = state.db.lock().await;
+        iv_cockpit_core::session::end_stale_sessions(&db.conn)?;
     }
-    axum::serve(listener, app).await?;
+    iv_adapter::process::install_signal_handlers();
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let mut usr1 = signal(SignalKind::user_defined1())?;
+        let codes = codes.clone();
+        let port = state.port;
+        tokio::spawn(async move {
+            while usr1.recv().await.is_some() {
+                codes.print(port);
+            }
+        });
+    }
+    codes.print(state.port);
+    let shutdown = async move {
+        while iv_adapter::process::shutdown_signal().is_none() {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        // Running sessions see the signal and stop their harness groups.
+        for _ in 0..200 {
+            if sessions.active() == 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    };
+    tokio::select! {
+        res = axum::serve(listener, app) => res?,
+        () = shutdown => {}
+    }
     Ok(())
 }
 
 pub fn build_router(state: Arc<AppState>) -> Router {
+    router_with(
+        state,
+        launch::LaunchCodes::default(),
+        sessions::Sessions::default_adapter(),
+    )
+}
+
+fn router_with(
+    state: Arc<AppState>,
+    codes: launch::LaunchCodes,
+    sessions: sessions::Sessions,
+) -> Router {
     let ui_dir = state.ui_dir.clone();
 
     let api = Router::new()
@@ -79,10 +118,17 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             get(api_threads_list).post(api_threads_create),
         )
         .route("/api/threads/{id}/events", get(api_thread_events_sse))
-        .route("/api/sessions/{id}/stop", post(api_session_stop))
-        .route("/api/threads/{id}/sessions", post(sessions::start))
-        .layer(axum::Extension(sessions::Sessions::default_adapter()))
+        .route("/api/sessions/{id}/stop", post(sessions::stop))
+        .route(
+            "/api/threads/{id}/sessions",
+            get(sessions::current).post(sessions::start),
+        )
+        .layer(axum::Extension(sessions))
         .layer(middleware::from_fn_with_state(state.clone(), token_check))
+        .route(
+            "/api/launch",
+            post(launch::exchange).layer(axum::Extension(codes)),
+        )
         .with_state(state.clone());
 
     let mut router = api;
@@ -93,17 +139,43 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         router = router.fallback_service(svc);
     }
 
-    router.layer(middleware::from_fn(origin_check))
+    router
+        .layer(middleware::from_fn_with_state(state, origin_check))
+        .layer(middleware::from_fn(security_headers))
 }
 
-async fn origin_check(req: axum::extract::Request, next: middleware::Next) -> Response {
+async fn security_headers(req: axum::extract::Request, next: middleware::Next) -> Response {
+    use axum::http::{header, HeaderValue};
+    let mut res = next.run(req).await;
+    let h = res.headers_mut();
+    h.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(
+            "default-src 'self'; connect-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'",
+        ),
+    );
+    h.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    h.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    h.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    res
+}
+
+async fn origin_check(
+    State(state): State<Arc<AppState>>,
+    req: axum::extract::Request,
+    next: middleware::Next,
+) -> Response {
     if let Some(origin) = req.headers().get("origin") {
         let origin = origin.to_str().unwrap_or("");
-        // allow any loopback origin
-        let allowed = origin.starts_with("http://127.0.0.1:")
-            || origin.starts_with("http://localhost:")
-            || origin == "http://127.0.0.1"
-            || origin == "http://localhost";
+        let port = state.port;
+        let allowed = origin == format!("http://127.0.0.1:{port}")
+            || origin == format!("http://localhost:{port}");
         if !allowed {
             return (StatusCode::FORBIDDEN, "bad origin").into_response();
         }
@@ -145,16 +217,6 @@ fn check_token_request(req: &axum::extract::Request, expected: &str) -> bool {
         if let Ok(s) = t.to_str() {
             if s == expected {
                 return true;
-            }
-        }
-    }
-    // query
-    if let Some(q) = req.uri().query() {
-        for pair in q.split('&') {
-            if let Some((k, v)) = pair.split_once('=') {
-                if k == "token" && url_decode(v) == expected {
-                    return true;
-                }
             }
         }
     }
@@ -276,7 +338,7 @@ async fn api_thread_events_sse(
             };
             for ev in evs {
                 if ev.seq > last_seq {
-                    let data = json!({"seq":ev.seq,"ts":ev.ts,"type":ev.event_type,"actor":ev.actor,"payload":ev.payload_json});
+                    let data = json!({"seq":ev.seq,"ts":ev.ts,"type":ev.event_type,"actor":ev.actor,"payload":ev.payload_json,"session_id":ev.session_id});
                     yield Ok(Event::default().data(data.to_string()));
                     last_seq = ev.seq;
                 }
@@ -285,19 +347,6 @@ async fn api_thread_events_sse(
         }
     };
     Sse::new(stream).keep_alive(KeepAlive::default())
-}
-
-async fn api_session_stop(
-    State(state): State<Arc<AppState>>,
-    AxumPath(id): AxumPath<String>,
-) -> Json<serde_json::Value> {
-    let db = state.db.lock().await;
-    let _ = db.conn.execute(
-        "UPDATE session SET status='stopped', ended_at=?1 WHERE id=?2",
-        params![chrono::Utc::now().to_rfc3339(), id],
-    );
-    drop(db);
-    Json(json!({"ok":true}))
 }
 
 // helpers
@@ -328,10 +377,6 @@ fn slug(s: &str) -> String {
         .collect::<String>()
         .trim_matches('-')
         .to_string()
-}
-
-fn url_decode(s: &str) -> String {
-    s.replace("%20", " ")
 }
 
 #[cfg(test)]

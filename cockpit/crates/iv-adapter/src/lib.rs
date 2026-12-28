@@ -80,6 +80,7 @@ pub trait Adapter: Send + Sync {
 }
 
 pub mod control;
+pub mod process;
 
 pub struct AdapterRun {
     pub external_session_ref: String,

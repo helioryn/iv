@@ -1,18 +1,47 @@
 const KEY = "iv-token";
 
-/** Move the per-launch token from the URL fragment into `window.__IV_TOKEN__`. */
-export function takeLaunchToken(win: Window = window): void {
-  const params = new URLSearchParams(win.location.hash.slice(1));
-  const fromHash = params.get("token");
-  if (fromHash) {
-    const { pathname, search } = win.location;
-    win.history.replaceState(win.history.state, "", pathname + search);
-  }
+function setToken(token: string) {
+  sessionStorage.setItem(KEY, token);
+  window.__IV_TOKEN__ = token;
+}
+
+/**
+ * Exchange a one-time `#launch=` code for the per-launch token. The fragment is removed from
+ * the address bar right away. Returns false when a code was present but could not be used.
+ */
+export async function takeLaunchCode(): Promise<boolean> {
+  const match = /^#launch=([\w-]+)$/.exec(window.location.hash);
+  if (!match) return true;
+  window.history.replaceState(null, "", window.location.pathname + window.location.search);
   try {
-    if (fromHash) win.sessionStorage.setItem(KEY, fromHash);
-    const stored = fromHash || win.sessionStorage.getItem(KEY);
-    if (stored && !win.__IV_TOKEN__) win.__IV_TOKEN__ = stored;
+    const res = await fetch("/api/launch", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ code: match[1] }),
+    });
+    if (!res.ok) return false;
+    const data = await res.json();
+    if (typeof data.token !== "string" || !data.token) return false;
+    setToken(data.token);
+    return true;
   } catch {
-    if (fromHash && !win.__IV_TOKEN__) win.__IV_TOKEN__ = fromHash;
+    return false;
   }
+}
+
+/** Restore the token for this tab, keeping a token the host already injected. */
+export async function initLaunch(): Promise<boolean> {
+  const saved = sessionStorage.getItem(KEY);
+  if (!window.__IV_TOKEN__ && saved) window.__IV_TOKEN__ = saved;
+  return takeLaunchCode();
+}
+
+/** Handle a launch link pasted into a tab that is already open. */
+export function watchLaunch(onChange: (ok: boolean) => void): () => void {
+  const handler = () => {
+    if (!window.location.hash.startsWith("#launch=")) return;
+    void takeLaunchCode().then(onChange);
+  };
+  window.addEventListener("hashchange", handler);
+  return () => window.removeEventListener("hashchange", handler);
 }

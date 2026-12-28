@@ -20,6 +20,7 @@ struct Daemon {
     launch: String,
     root: PathBuf,
     tid: String,
+    out: std::io::Lines<BufReader<std::process::ChildStdout>>,
 }
 
 impl Drop for Daemon {
@@ -102,6 +103,7 @@ echo PACK > "$out/context-pack.md"; echo '{}' > "$out/context-pack.json""#,
             launch,
             root: root.to_path_buf(),
             tid: t.id,
+            out: lines,
         }
     }
 
@@ -169,10 +171,17 @@ fn launch_url_and_session_run() {
         t.path(),
         &format!("printf '%s' \"$2\" > '{}'\necho hello", seen.display()),
     );
-    assert_eq!(
-        d.launch,
-        format!("http://127.0.0.1:{}/#token={}", d.port, d.token)
-    );
+    assert!(!d.launch.contains(&d.token));
+    let code = d
+        .launch
+        .strip_prefix(&format!("http://127.0.0.1:{}/#launch=", d.port))
+        .unwrap();
+    let body = format!(r#"{{"code":"{code}"}}"#);
+    let (status, reply) = d.request("POST", "/api/launch", "", &body);
+    assert_eq!(status, 200);
+    let reply: Value = serde_json::from_str(&reply).unwrap();
+    assert_eq!(reply["token"], d.token.as_str());
+    assert_eq!(d.request("POST", "/api/launch", "", &body).0, 401);
     let (code, page) = d.request("GET", "/", "", "");
     assert_eq!(code, 200);
     assert!(!page.contains(&d.token));
@@ -195,6 +204,9 @@ fn launch_url_and_session_run() {
     assert!(events[2].contains("hello"));
     assert!(events[3].contains("\"status\":\"completed\""));
     assert_eq!(d.status(&sid), "completed");
+    assert_eq!(d.post(&format!("/api/sessions/{sid}/stop"), "").0, 409);
+    assert_eq!(d.status(&sid), "completed");
+    assert_eq!(d.post("/api/sessions/unknown/stop", "").0, 404);
     let prompt = fs::read_to_string(seen).unwrap();
     assert!(prompt.contains("PACK") && prompt.ends_with("go"));
 }
@@ -206,6 +218,13 @@ fn stop_ends_a_running_session() {
     let d = Daemon::start(t.path(), "echo working\nsleep 30");
     let sid = d.run();
     d.wait_for("working");
+    let (_, current) = d.request(
+        "GET",
+        &format!("/api/threads/{}/sessions", d.tid),
+        &d.token,
+        "",
+    );
+    assert!(current.contains(&sid));
     assert_eq!(
         d.post(
             &format!("/api/threads/{}/sessions", d.tid),
@@ -218,4 +237,234 @@ fn stop_ends_a_running_session() {
     assert_eq!(d.post(&format!("/api/sessions/{sid}/stop"), "").0, 200);
     d.wait_for("\"status\":\"stopped\"");
     assert_eq!(d.status(&sid), "stopped");
+}
+
+fn signal(pid: u32, sig: &str) {
+    assert!(Command::new("kill")
+        .args([sig, &pid.to_string()])
+        .status()
+        .unwrap()
+        .success());
+}
+
+fn alive(pid: u32) -> bool {
+    let out = Command::new("ps")
+        .args(["-o", "stat=", "-p", &pid.to_string()])
+        .output()
+        .unwrap();
+    let stat = String::from_utf8_lossy(&out.stdout);
+    let stat = stat.trim();
+    !stat.is_empty() && !stat.starts_with('Z')
+}
+
+fn wait_gone(pid: u32) {
+    for _ in 0..200 {
+        if !alive(pid) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    panic!("process {pid} is still alive");
+}
+
+fn read_pid(path: &Path) -> u32 {
+    for _ in 0..300 {
+        if let Ok(pid) = fs::read_to_string(path).unwrap_or_default().trim().parse() {
+            return pid;
+        }
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    panic!("no pid in {}", path.display());
+}
+
+fn with_child(pidfile: &Path, rest: &str) -> String {
+    format!(
+        "sleep 60 &\necho $! > '{}'\necho working\n{rest}",
+        pidfile.display()
+    )
+}
+
+#[test]
+fn new_launch_code_on_sigusr1() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let t = tempfile::tempdir().unwrap();
+    let mut d = Daemon::start(t.path(), "true");
+    signal(d.child.id(), "-USR1");
+    let next = d.out.next().unwrap().unwrap();
+    let code = next.split_once("#launch=").unwrap().1;
+    let body = format!(r#"{{"code":"{code}"}}"#);
+    assert_eq!(d.request("POST", "/api/launch", "", &body).0, 200);
+}
+
+#[test]
+fn headers_origin_and_query_token() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let t = tempfile::tempdir().unwrap();
+    let d = Daemon::start(t.path(), "true");
+    let raw = |origin: &str| {
+        let mut s = TcpStream::connect(("127.0.0.1", d.port)).unwrap();
+        write!(
+            s,
+            "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: {origin}\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        let mut out = String::new();
+        s.read_to_string(&mut out).unwrap();
+        out.to_lowercase()
+    };
+    let ok = raw(&format!("http://127.0.0.1:{}", d.port));
+    assert!(ok.starts_with("http/1.1 200"));
+    assert!(ok.contains("frame-ancestors 'none'"));
+    assert!(ok.contains("x-frame-options: deny"));
+    assert!(raw("http://127.0.0.1:1").starts_with("http/1.1 403"));
+    assert_eq!(
+        d.request("GET", &format!("/api/health?token={}", d.token), "", "")
+            .0,
+        401
+    );
+}
+
+#[test]
+fn leftover_children_end_with_the_harness() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let t = tempfile::tempdir().unwrap();
+    let pidfile = t.path().join("pid");
+    let d = Daemon::start(t.path(), &with_child(&pidfile, "exit 0"));
+    d.run();
+    d.wait_for("\"status\":\"completed\"");
+    wait_gone(read_pid(&pidfile));
+}
+
+#[test]
+fn daemon_termination_ends_the_harness_group() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    for sig in ["-TERM", "-INT", "-KILL"] {
+        let t = tempfile::tempdir().unwrap();
+        let pidfile = t.path().join("pid");
+        let mut d = Daemon::start(t.path(), &with_child(&pidfile, "wait"));
+        let sid = d.run();
+        d.wait_for("working");
+        let child = read_pid(&pidfile);
+        signal(d.child.id(), sig);
+        d.child.wait().unwrap();
+        wait_gone(child);
+        if sig == "-KILL" {
+            assert_eq!(d.status(&sid), "running");
+            let db = d.db();
+            assert_eq!(
+                iv_cockpit_core::session::end_stale_sessions(&db.conn).unwrap(),
+                1
+            );
+            assert_eq!(d.status(&sid), "interrupted");
+        } else {
+            assert_eq!(d.status(&sid), "stopped");
+        }
+    }
+}
+
+#[test]
+fn startup_ends_stale_sessions_and_keeps_live_ones() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let t = tempfile::tempdir().unwrap();
+    let mut d = Daemon::start(t.path(), "true");
+    d.child.kill().unwrap();
+    d.child.wait().unwrap();
+    let db = d.db();
+    let pid = std::process::id();
+    db.conn
+        .execute_batch(&format!(
+            "INSERT INTO session (id,thread_id,adapter_id,status,started_at) VALUES ('stale','{0}','x','running','t'),('live','{0}','x','running','t');
+             INSERT INTO session_owner (session_id,pid,pid_start) VALUES ('stale',{1},'gone'),('live',{1},'{2}');",
+            d.tid,
+            pid,
+            iv_adapter::process::pid_start(pid)
+        ))
+        .unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_iv-cockpitd"))
+        .arg("--iv-home")
+        .arg(t.path().join("home"))
+        .args(["--port", &d.port.to_string()])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    lines
+        .by_ref()
+        .find(|l| l.as_ref().unwrap().contains("launch:"))
+        .unwrap();
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert_eq!(d.status("stale"), "interrupted");
+    assert_eq!(d.status("live"), "running");
+}
+
+#[test]
+fn nonzero_exit_fails_with_redacted_stderr() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let t = tempfile::tempdir().unwrap();
+    let d = Daemon::start(
+        t.path(),
+        "echo 'boom in /home/alice/project' >&2\necho 'password=hunter2hunter2' >&2\nexit 3",
+    );
+    let sid = d.run();
+    let events = d.wait_for("exit ");
+    let exit = events.last().unwrap();
+    assert_eq!(d.status(&sid), "failed");
+    assert!(exit.contains("\"code\":3"), "{exit}");
+    assert!(exit.contains("boom"), "{exit}");
+    assert!(
+        !exit.contains("alice") && !exit.contains("hunter2"),
+        "{exit}"
+    );
+}
+
+#[test]
+fn long_prompt_is_rejected_and_stop_cancels_the_drip() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let t = tempfile::tempdir().unwrap();
+    let d = Daemon::start(t.path(), "echo harness-ran");
+    let long = format!(r#"{{"prompt":"{}"}}"#, "a".repeat(40 * 1024));
+    let (code, v) = d.post(&format!("/api/threads/{}/sessions", d.tid), &long);
+    assert_eq!(code, 400);
+    assert!(v["error"].as_str().unwrap().contains("longer"));
+
+    let pidfile = t.path().join("drip");
+    script(
+        &t.path().join("bin/iv"),
+        &format!("echo $$ > '{}'\nexec sleep 30", pidfile.display()),
+    );
+    let sid = d.run();
+    let drip = read_pid(&pidfile);
+    assert_eq!(d.post(&format!("/api/sessions/{sid}/stop"), "").0, 200);
+    let events = d.wait_for("\"status\":\"stopped\"");
+    assert!(!events.iter().any(|e| e.contains("harness-ran")));
+    wait_gone(drip);
+}
+
+#[test]
+fn database_error_during_a_run_fails_the_session() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let t = tempfile::tempdir().unwrap();
+    let pidfile = t.path().join("pid");
+    let d = Daemon::start(
+        t.path(),
+        &with_child(&pidfile, "sleep 0.5\necho later\nwait"),
+    );
+    let sid = d.run();
+    d.wait_for("working");
+    d.db()
+        .conn
+        .execute_batch(
+            "CREATE TRIGGER no_events BEFORE INSERT ON event BEGIN SELECT RAISE(ABORT, 'no'); END;",
+        )
+        .unwrap();
+    for _ in 0..200 {
+        if d.status(&sid) != "running" {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    assert_eq!(d.status(&sid), "failed");
+    wait_gone(read_pid(&pidfile));
 }

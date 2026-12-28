@@ -1,7 +1,8 @@
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
+use iv_adapter::process::{install_signal_handlers, shutdown_signal};
 use iv_cockpit_core::drip::{drip_and_record, project_source};
-use iv_cockpit_core::session::Session;
+use iv_cockpit_core::session::{self, Session, StopResult};
 use iv_cockpit_core::{
     run_drip, Database, DripRequest, EventLog, Project, Thread, WorktreeManager,
 };
@@ -208,13 +209,20 @@ fn main() -> Result<()> {
             ThreadCmd::Run { thread, prompt } => {
                 let db = open_db(&cli)?;
                 let adapter = iv_adapter_opencode::OpenCodeAdapter::new("opencode");
+                install_signal_handlers();
                 let session = Session::create(&db.conn, thread, prompt, &adapter)?;
                 let outcome = session.run(&db.conn, &adapter)?;
                 println!(
                     "session {} {}; {} events",
                     session.id, outcome.status, outcome.events
                 );
+                if let Some(sig) = shutdown_signal() {
+                    std::process::exit(128 + sig);
+                }
                 if outcome.status == "failed" {
+                    if !outcome.stderr.is_empty() {
+                        eprintln!("{}", outcome.stderr);
+                    }
                     anyhow::bail!("session {} failed", session.id);
                 }
             }
@@ -234,11 +242,13 @@ fn main() -> Result<()> {
         Commands::Session { c } => match c {
             SessionCmd::Stop { session } => {
                 let db = open_db(&cli)?;
-                db.conn.execute(
-                    "UPDATE session SET status='stopped', ended_at=?1 WHERE id=?2",
-                    rusqlite::params![chrono::Utc::now().to_rfc3339(), session],
-                )?;
-                println!("stopped {}", session);
+                match session::stop(&db.conn, session)? {
+                    StopResult::Stopped => println!("stopped {}", session),
+                    StopResult::AlreadyEnded(status) => {
+                        anyhow::bail!("session {session} already ended ({status})")
+                    }
+                    StopResult::NotFound => anyhow::bail!("session {session} not found"),
+                }
             }
         },
         Commands::ContextDrip {

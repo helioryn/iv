@@ -1,5 +1,7 @@
 import React, { useState } from "react";
 
+const MAX_PROMPT_BYTES = 32 * 1024;
+
 type Props = {
   threadId: string;
   token: () => string;
@@ -14,6 +16,10 @@ export function RunPrompt({ threadId, token, onStarted }: Props) {
   async function run(e: React.FormEvent) {
     e.preventDefault();
     if (!prompt.trim() || busy) return;
+    if (new TextEncoder().encode(prompt).length > MAX_PROMPT_BYTES) {
+      setStatus(`prompt is longer than ${MAX_PROMPT_BYTES} bytes`);
+      return;
+    }
     setBusy(true);
     try {
       const res = await fetch(`/api/threads/${encodeURIComponent(threadId)}/sessions`, {
@@ -40,7 +46,7 @@ export function RunPrompt({ threadId, token, onStarted }: Props) {
     <section>
       <h3>Infuse a prompt</h3>
       <form onSubmit={run} style={{ display: "flex", flexDirection: "column", gap: 4, maxWidth: 640 }}>
-        <textarea placeholder="prompt" rows={3} value={prompt} onChange={(e) => setPrompt(e.target.value)} />
+        <textarea placeholder="prompt" rows={3} maxLength={MAX_PROMPT_BYTES} value={prompt} onChange={(e) => setPrompt(e.target.value)} />
         <button type="submit" disabled={busy || !prompt.trim()}>Run</button>
         {status && <span style={{ fontSize: 12 }}>{status}</span>}
       </form>
@@ -62,6 +68,7 @@ export function eventSummary(payload: unknown): string {
   const v = value as Record<string, unknown>;
   const parts = [v.kind, v.status, v.text, v.error].filter((x) => typeof x === "string");
   if (typeof v.code === "number") parts.push(`code ${v.code}`);
+  if (typeof v.stderr === "string") parts.push(v.stderr.slice(-150));
   const text = parts.length ? parts.join(" · ") : JSON.stringify(value);
   return text.length > 200 ? `${text.slice(0, 200)}…` : text;
 }
