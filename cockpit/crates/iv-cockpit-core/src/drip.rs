@@ -515,7 +515,17 @@ pub fn record(
     drip: &ThreadDrip,
     result: Result<DripOutcome>,
 ) -> Result<Option<DripOutcome>> {
-    crate::EventLog { conn }.append(thread_id, None, &drip.event(&result))?;
+    record_for(conn, thread_id, None, drip, result)
+}
+
+pub(crate) fn record_for(
+    conn: &Connection,
+    thread_id: &str,
+    session_id: Option<&str>,
+    drip: &ThreadDrip,
+    result: Result<DripOutcome>,
+) -> Result<Option<DripOutcome>> {
+    crate::EventLog { conn }.append(thread_id, session_id, &drip.event(&result))?;
     match result {
         Ok(pack) => Ok(Some(pack)),
         Err(e) => {

@@ -1,6 +1,6 @@
 //! The session path shared by `iv-cockpit thread run` and the daemon.
 
-use crate::drip::{infuse_prompt, record, ThreadDrip};
+use crate::drip::{infuse_prompt, record_for, ThreadDrip};
 use crate::EventLog;
 use anyhow::{bail, Context, Result};
 use iv_adapter::control::SessionControl;
@@ -276,7 +276,8 @@ impl Session {
         if db.with_conn(|c| self.stopped(c)) {
             return self.finish(db, "stopped", None, None, "", 0);
         }
-        let pack = db.with_conn(|c| record(c, &self.thread_id, &self.drip, dripped))?;
+        let pack =
+            db.with_conn(|c| record_for(c, &self.thread_id, Some(&self.id), &self.drip, dripped))?;
         let prompt = match pack {
             Some(p) => infuse_prompt(&p.markdown, &self.prompt),
             None => self.prompt.clone(),
