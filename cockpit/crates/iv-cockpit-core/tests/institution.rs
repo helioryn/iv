@@ -103,7 +103,7 @@ fn markdown_records_round_trip_and_project() {
     task_text.push_str("\n## Notes\n\nkeep this extra section\n");
     std::fs::write(&task_path, &task_text).unwrap();
 
-    inst.update_task_status(&task.id, "review-ready", "engineer")
+    inst.update_task_status(&pid, &task.id, "review-ready", "engineer")
         .unwrap();
     let updated_task = std::fs::read_to_string(&task_path).unwrap();
     assert!(updated_task.contains("- **Status:** review-ready"));
@@ -461,6 +461,9 @@ fn same_task_id_can_exist_in_two_projects() {
             rusqlite::params![a.id, p2.id],
         )
         .unwrap();
-    let err = inst.get_task(&a.id).unwrap_err();
-    assert!(err.to_string().contains("more than one project"), "{err}");
+    let one = inst.get_task(&pid, &a.id).unwrap();
+    let two = inst.get_task(&p2.id, &a.id).unwrap();
+    assert_eq!(one.title, "One");
+    assert_eq!(two.title, "Two");
+    assert!(inst.get_task(&pid, "T-missing").is_err());
 }

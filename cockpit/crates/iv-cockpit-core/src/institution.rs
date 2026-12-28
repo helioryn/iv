@@ -385,36 +385,31 @@ impl<'a> Institution<'a> {
             json!({"task": id, "status": "in progress", "title": title}),
             &[rec.reference],
         )?;
-        self.get_task(&id)
+        self.get_task(project_id, &id)
     }
 
-    pub fn get_task(&self, id: &str) -> Result<TaskRecord> {
-        let mut stmt = self.conn.prepare(
-            "SELECT id,project_id,title,status,owner_role,risk_tier,thread_ids,brief_path,links,created_at,updated_at FROM task WHERE id=?1",
-        )?;
-        let mut rows = stmt.query_map([id], |r| {
-            Ok(TaskRecord {
-                id: r.get(0)?,
-                project_id: r.get(1)?,
-                title: r.get(2)?,
-                status: r.get(3)?,
-                owner_role: r.get(4)?,
-                risk_tier: r.get(5)?,
-                thread_ids: r.get(6)?,
-                brief_path: r.get(7)?,
-                links: r.get(8)?,
-                created_at: r.get(9)?,
-                updated_at: r.get(10)?,
-            })
-        })?;
-        let first = rows
-            .next()
-            .transpose()?
-            .ok_or_else(|| anyhow::anyhow!("task not found"))?;
-        if rows.next().is_some() {
-            bail!("task id {id} exists in more than one project");
-        }
-        Ok(first)
+    pub fn get_task(&self, project_id: &str, id: &str) -> Result<TaskRecord> {
+        self.conn
+            .query_row(
+                "SELECT id,project_id,title,status,owner_role,risk_tier,thread_ids,brief_path,links,created_at,updated_at FROM task WHERE project_id=?1 AND id=?2",
+                params![project_id, id],
+                |r| {
+                    Ok(TaskRecord {
+                        id: r.get(0)?,
+                        project_id: r.get(1)?,
+                        title: r.get(2)?,
+                        status: r.get(3)?,
+                        owner_role: r.get(4)?,
+                        risk_tier: r.get(5)?,
+                        thread_ids: r.get(6)?,
+                        brief_path: r.get(7)?,
+                        links: r.get(8)?,
+                        created_at: r.get(9)?,
+                        updated_at: r.get(10)?,
+                    })
+                },
+            )
+            .map_err(|_| anyhow::anyhow!("task not found"))
     }
 
     pub fn list_tasks(&self, project_id: Option<&str>) -> Result<Vec<TaskRecord>> {
@@ -454,8 +449,14 @@ impl<'a> Institution<'a> {
         Ok(out)
     }
 
-    pub fn update_task_status(&self, id: &str, status: &str, actor: &str) -> Result<TaskRecord> {
-        let task = self.get_task(id)?;
+    pub fn update_task_status(
+        &self,
+        project_id: &str,
+        id: &str,
+        status: &str,
+        actor: &str,
+    ) -> Result<TaskRecord> {
+        let task = self.get_task(project_id, id)?;
         let path = self.project_path(&task.project_id)?;
         let project_name = self.project_name(&task.project_id)?;
         let root = PathBuf::from(&path);
@@ -492,7 +493,7 @@ impl<'a> Institution<'a> {
             json!({"task": id, "status": status}),
             &[format!("task:{}", id)],
         )?;
-        self.get_task(id)
+        self.get_task(project_id, id)
     }
 
     pub fn create_decision(

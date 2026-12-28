@@ -102,6 +102,7 @@ No TCP listener beyond loopback; no external assets/CDN in the UI bundle.
 - Merge stays an explicit confirmed action. The daemon blocks merge until an independent `approve` or `approve_with_notes` exists for the current `head_sha` and checks are green. There is no auto-merge path.
 - Live view reads `/api/live` and SSE `/api/live/events`; empty state is shown when no events exist.
 
+
 ## Permission modes and adapters
 
 The cockpit policy engine always applies. Harness CLIs get extra flags only when they
