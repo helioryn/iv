@@ -11,6 +11,10 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
         "0002_policy_approval",
         include_str!("../../../migrations/0002_policy_approval.sql"),
     ),
+    (
+        "0004_session_owner",
+        include_str!("../../../migrations/0004_session_owner.sql"),
+    ),
 ];
 
 pub struct Database {

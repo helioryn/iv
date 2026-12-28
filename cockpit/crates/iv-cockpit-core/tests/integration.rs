@@ -1,5 +1,7 @@
 use iv_adapter::{seq_events, EventType, NormalizedEvent};
-use iv_cockpit_core::{Database, EventLog, PolicyEngine, WorktreeManager};
+use iv_cockpit_core::{
+    find_iv_bin, infuse_prompt, Database, EventLog, PolicyEngine, WorktreeManager,
+};
 use std::process::Command;
 use tempfile::TempDir;
 
@@ -35,6 +37,17 @@ fn init_repo(dir: &std::path::Path) {
         .args(["commit", "-m", "init"])
         .status()
         .unwrap();
+}
+
+#[test]
+fn drip_helpers_find_binary_and_infuse_prompt() {
+    let prompt = infuse_prompt("# IV context pack — T-1\n", "do the task");
+    assert!(prompt.contains("IV context pack"));
+    assert!(prompt.contains("do the task"));
+    match find_iv_bin() {
+        Ok(bin) => assert!(bin.is_absolute() && bin.is_file()),
+        Err(e) => assert!(e.to_string().contains("IV_BIN"), "{e}"),
+    }
 }
 
 #[test]
