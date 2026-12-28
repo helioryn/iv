@@ -546,3 +546,58 @@ fn redacted_tail_keeps_nested_pem_closed_when_shrinking() {
     assert!(!out.contains("keymaterial"), "{out}");
     assert!(!out.contains("hunter2value"), "{out}");
 }
+
+#[test]
+fn block_and_bold_keys_on_one_line_do_not_panic() {
+    for raw in [
+        "token: | **token:** |\n",
+        "token: | **token:** |\n  secretvalue\nnext: fine\n",
+        "xx token: | **password:** |\n a\n hunter2value\nnext: fine\n",
+    ] {
+        let out = iv::sanitize::mask_multiline_secrets(raw);
+        assert!(!out.contains("secretvalue"), "{out}");
+        assert!(!out.contains("hunter2value"), "{out}");
+    }
+}
+
+#[test]
+fn overlapping_keys_never_panic() {
+    let keys = ["token", "password", "secret", "api_key"];
+    let mut state = 0xC0FFEE_u64;
+    let mut next = || {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+        state
+    };
+    for _ in 0..400 {
+        let mut raw = String::new();
+        let lines = 1 + (next() % 6) as usize;
+        for _ in 0..lines {
+            let parts = 1 + (next() % 4) as usize;
+            for p in 0..parts {
+                if p > 0 {
+                    raw.push(' ');
+                }
+                let key = keys[(next() as usize) % keys.len()];
+                if next() % 2 == 0 {
+                    raw.push_str("**");
+                    raw.push_str(key);
+                    raw.push_str(":**");
+                } else {
+                    raw.push_str(key);
+                    raw.push(':');
+                }
+                match next() % 3 {
+                    0 => raw.push_str(" |"),
+                    1 => raw.push_str(" value"),
+                    _ => raw.push_str(" |"),
+                }
+            }
+            raw.push('\n');
+            if next() % 2 == 0 {
+                raw.push_str("  bodyvalue\n");
+            }
+        }
+        let masked = std::panic::catch_unwind(|| iv::sanitize::mask_multiline_secrets(&raw));
+        assert!(masked.is_ok(), "panic on {raw:?}");
+    }
+}

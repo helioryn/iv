@@ -718,7 +718,8 @@ impl Blocks<'_> {
 
     fn end(&mut self, v: usize, indent: usize) -> usize {
         if let Some((best, end)) = self.best {
-            if indent >= best {
+            // A later key on the same line may sit past a block that already ended.
+            if indent >= best && end >= v {
                 return end;
             }
         }
@@ -949,7 +950,7 @@ fn multiline_spans(text: &str) -> Vec<(usize, usize)> {
             });
             let bold = bold_block_end(text, i, &mut blocks);
             for (start, end) in [found, bold].into_iter().flatten() {
-                if s[start..end].contains(&b'\n') {
+                if start < end && end <= s.len() && s[start..end].contains(&b'\n') {
                     if end > blocks.line_end {
                         covered = covered.max(end);
                     }
