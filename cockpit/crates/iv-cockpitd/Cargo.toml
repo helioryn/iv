@@ -9,6 +9,7 @@ path = "src/main.rs"
 
 [dependencies]
 iv-cockpit-core = { path = "../iv-cockpit-core" }
+iv-adapter = { path = "../iv-adapter" }
 anyhow = { workspace = true }
 async-stream = "0.3"
 axum = { version = "0.8", features = ["macros", "json"] }

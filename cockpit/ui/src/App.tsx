@@ -52,12 +52,12 @@ function token(): string {
 
 const API = "/api";
 
-const MODES = ["supervised", "auto_edit", "plan_only", "full_access"] as const;
+const MODES = ["supervised", "auto_accept", "auto", "full_access"] as const;
 const MODE_LABELS: Record<string, string> = {
   supervised: "Supervised",
-  auto_edit: "Auto-edit",
-  plan_only: "Plan-only",
-  full_access: "Full-access",
+  auto_accept: "Auto-accept",
+  auto: "Auto",
+  full_access: "Full access",
 };
 
 async function apiFetch(path: string, opts?: RequestInit) {
@@ -79,7 +79,7 @@ export function App() {
 
   const [status, setStatus] = useState<WorktreeStatus | null>(null);
   const [diffText, setDiffText] = useState("");
-  const [stagedDiff, setStagedDiff] = useState(false);
+  const [diffKind, setDiffKind] = useState<"unstaged" | "staged" | "untracked">("unstaged");
   const [mode, setMode] = useState<string>("supervised");
   const [showFullAccessWarning, setShowFullAccessWarning] = useState(false);
   const [pendingMode, setPendingMode] = useState<string | null>(null);
@@ -99,8 +99,10 @@ export function App() {
     if (data.ok) setStatus(data.status);
   }
 
-  async function loadDiff(tid: string, staged: boolean) {
-    const data = await apiFetch(`/threads/${tid}/worktree/diff?staged=${staged}`);
+  async function loadDiff(tid: string, kind: "unstaged" | "staged" | "untracked") {
+    const q =
+      kind === "staged" ? "staged=true" : kind === "untracked" ? "untracked=true" : "staged=false";
+    const data = await apiFetch(`/threads/${tid}/worktree/diff?${q}`);
     if (data.ok) setDiffText(data.diff || "");
   }
 
@@ -116,7 +118,7 @@ export function App() {
     const t = threads.find((x) => x.id === selected);
     if (t?.permission_mode) setMode(t.permission_mode);
     loadStatus(selected);
-    loadDiff(selected, false);
+    loadDiff(selected, "unstaged");
     const es = new EventSource(`${API}/threads/${selected}/events?token=${encodeURIComponent(token())}`);
     es.onmessage = (e) => {
       try {
@@ -168,7 +170,7 @@ export function App() {
     const data = await apiFetch(`/threads/${selected}/mode`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ mode: newMode }),
+      body: JSON.stringify({ mode: newMode, confirm: newMode === "full_access" }),
     });
     if (data.ok) {
       setMode(data.mode || newMode);
@@ -190,7 +192,7 @@ export function App() {
     setActionResult(data.ok ? `committed ${data.commit_sha}` : data.error || "commit failed");
     setConfirmAction(null);
     loadStatus(selected);
-    loadDiff(selected, stagedDiff);
+    loadDiff(selected, diffKind);
   }
 
   async function doPush() {
@@ -288,8 +290,9 @@ export function App() {
             )}
 
             <div style={{ marginTop: 8 }}>
-              <button onClick={() => { setStagedDiff(false); if (selected) loadDiff(selected, false); }} data-testid="unstaged-tab">Unstaged</button>
-              <button onClick={() => { setStagedDiff(true); if (selected) loadDiff(selected, true); }} data-testid="staged-tab">Staged</button>
+              <button onClick={() => { setDiffKind("unstaged"); if (selected) loadDiff(selected, "unstaged"); }} data-testid="unstaged-tab">Unstaged</button>
+              <button onClick={() => { setDiffKind("staged"); if (selected) loadDiff(selected, "staged"); }} data-testid="staged-tab">Staged</button>
+              <button onClick={() => { setDiffKind("untracked"); if (selected) loadDiff(selected, "untracked"); }} data-testid="untracked-tab">Untracked</button>
             </div>
             <pre style={{ background: "#f4f4f4", padding: 8, maxHeight: 200, overflow: "auto" }} data-testid="diff-view">{diffText}</pre>
 

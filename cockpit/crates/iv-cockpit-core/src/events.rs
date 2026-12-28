@@ -1,5 +1,5 @@
 use anyhow::Result;
-use iv_adapter::{scrub_payload, NormalizedEvent};
+use iv_adapter::{scrub_payload, EventType, NormalizedEvent};
 use rusqlite::{params, Connection};
 use uuid::Uuid;
 
@@ -51,6 +51,45 @@ impl<'a> EventLog<'a> {
             ts,
             event_type: et,
             actor: ev.actor.clone(),
+            payload_json: payload,
+        })
+    }
+
+    pub fn append_json(
+        &self,
+        thread_id: &str,
+        event_type: &str,
+        actor: &str,
+        payload: serde_json::Value,
+    ) -> Result<Event> {
+        let ev = NormalizedEvent {
+            seq: 0,
+            ts: chrono::Utc::now(),
+            event_type: EventType::System,
+            actor: actor.to_string(),
+            payload,
+            parent_id: None,
+        };
+        let id = Uuid::new_v4().to_string();
+        let ts = ev.ts.to_rfc3339();
+        let payload = serde_json::to_string(&scrub_payload(ev.payload.clone()))?;
+        let next_seq: i64 = self.conn.query_row(
+            "SELECT COALESCE(MAX(seq),0)+1 FROM event WHERE thread_id=?1",
+            [thread_id],
+            |r| r.get(0),
+        )?;
+        self.conn.execute(
+            "INSERT INTO event (id,thread_id,session_id,seq,ts,event_type,actor,payload_json,parent_id) VALUES (?1,?2,NULL,?3,?4,?5,?6,?7,NULL)",
+            params![id, thread_id, next_seq, ts, event_type, actor, payload],
+        )?;
+        Ok(Event {
+            id,
+            thread_id: thread_id.to_string(),
+            session_id: None,
+            seq: next_seq as u64,
+            ts,
+            event_type: event_type.to_string(),
+            actor: actor.to_string(),
             payload_json: payload,
         })
     }

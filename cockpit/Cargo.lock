@@ -641,6 +641,7 @@ dependencies = [
  "chrono",
  "clap",
  "futures",
+ "iv-adapter",
  "iv-cockpit-core",
  "rusqlite",
  "serde",

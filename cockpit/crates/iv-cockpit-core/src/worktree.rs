@@ -182,24 +182,29 @@ impl WorktreeManager {
             );
         }
         let raw = String::from_utf8_lossy(&out.stdout);
-        // parse NUL-separated records
         let mut staged = Vec::new();
         let mut unstaged = Vec::new();
         let mut untracked = Vec::new();
-        // -z output: "XY path\0" possibly with rename "XY orig\0path\0"
-        for rec in raw.split('\0') {
-            if rec.is_empty() {
-                continue;
-            }
+        // porcelain v1 -z: "XY path\0"; rename/copy is "XY orig\0path\0"
+        let recs: Vec<&str> = raw.split('\0').filter(|r| !r.is_empty()).collect();
+        let mut i = 0;
+        while i < recs.len() {
+            let rec = recs[i];
             if rec.len() < 3 {
+                i += 1;
                 continue;
             }
             let xy = &rec[0..2];
-            let path = rec[3..].to_string();
-            let x = xy.chars().nth(0).unwrap_or(' ');
+            let mut path = rec[3..].to_string();
+            let x = xy.chars().next().unwrap_or(' ');
             let y = xy.chars().nth(1).unwrap_or(' ');
+            if (x == 'R' || x == 'C' || y == 'R' || y == 'C') && i + 1 < recs.len() {
+                path = recs[i + 1].to_string();
+                i += 1;
+            }
             if xy == "??" {
                 untracked.push(path);
+                i += 1;
                 continue;
             }
             if x != ' ' && x != '?' {
@@ -214,6 +219,7 @@ impl WorktreeManager {
                     code: y.to_string(),
                 });
             }
+            i += 1;
         }
         let clean = staged.is_empty() && unstaged.is_empty() && untracked.is_empty();
         Ok(WorktreeStatus {
@@ -240,7 +246,28 @@ impl WorktreeManager {
         if !out.status.success() {
             bail!("git diff failed: {}", String::from_utf8_lossy(&out.stderr));
         }
-        Ok(String::from_utf8_lossy(&out.stdout).to_string())
+        Ok(iv_adapter::redact_text(&String::from_utf8_lossy(
+            &out.stdout,
+        )))
+    }
+
+    pub fn diff_untracked(wt: &Path) -> Result<String> {
+        let st = Self::status(wt)?;
+        let mut out = String::new();
+        for path in st.untracked {
+            let diff = Command::new("git")
+                .arg("-C")
+                .arg(wt)
+                .arg("diff")
+                .arg("--no-index")
+                .arg("--")
+                .arg("/dev/null")
+                .arg(&path)
+                .output()?;
+            // --no-index returns 1 when files differ, which is expected.
+            out.push_str(&String::from_utf8_lossy(&diff.stdout));
+        }
+        Ok(iv_adapter::redact_text(&out))
     }
 
     pub fn diff_stat(wt: &Path) -> Result<String> {
@@ -269,8 +296,24 @@ impl WorktreeManager {
             .arg("@{u}..HEAD")
             .output()?;
         if !out.status.success() {
-            // no upstream -> consider unpushed if there are commits? treat as unpushed true only if commits exist
-            return Ok(false);
+            // No upstream: treat commits not on the default branch as unpushed.
+            let default_branch = Self::default_branch(wt).unwrap_or_else(|_| "main".to_string());
+            let range = format!("{}..HEAD", default_branch);
+            let out2 = Command::new("git")
+                .arg("-C")
+                .arg(wt)
+                .arg("rev-list")
+                .arg("--count")
+                .arg(&range)
+                .output()?;
+            if !out2.status.success() {
+                return Ok(true);
+            }
+            let n: i64 = String::from_utf8_lossy(&out2.stdout)
+                .trim()
+                .parse()
+                .unwrap_or(1);
+            return Ok(n > 0);
         }
         let n: i64 = String::from_utf8_lossy(&out.stdout)
             .trim()
@@ -280,13 +323,23 @@ impl WorktreeManager {
     }
 
     pub fn commit(wt: &Path, message: &str) -> Result<String> {
+        Self::commit_on(wt, message, None)
+    }
+
+    pub fn commit_on(wt: &Path, message: &str, project_default: Option<&str>) -> Result<String> {
         if message.trim().is_empty() {
             bail!("empty commit message");
         }
+        if iv_adapter::contains_secret(message) {
+            bail!("refusing to commit: secret material in commit message");
+        }
         let branch = Self::current_branch(wt)?;
-        let default_branch = Self::default_branch(wt)?;
+        let default_branch = resolve_default_branch(wt, project_default)?;
         if branch == default_branch {
             bail!("refusing to commit to default branch ({})", default_branch);
+        }
+        if worktree_contains_secret(wt)? {
+            bail!("refusing to commit: secret material in worktree changes");
         }
         // stage all
         let add = Command::new("git")
@@ -308,7 +361,7 @@ impl WorktreeManager {
         if !out.status.success() {
             bail!(
                 "git commit failed: {}",
-                String::from_utf8_lossy(&out.stderr)
+                iv_adapter::redact_text(&String::from_utf8_lossy(&out.stderr))
             );
         }
         // return new HEAD sha
@@ -322,26 +375,40 @@ impl WorktreeManager {
     }
 
     pub fn push(wt: &Path, remote: Option<&str>, branch: Option<&str>, force: bool) -> Result<()> {
+        Self::push_on(wt, remote, branch, force, None)
+    }
+
+    pub fn push_on(
+        wt: &Path,
+        remote: Option<&str>,
+        branch: Option<&str>,
+        force: bool,
+        project_default: Option<&str>,
+    ) -> Result<()> {
         if force {
             bail!("refusing force push");
         }
         let cur_branch = Self::current_branch(wt)?;
-        let default_branch = Self::default_branch(wt)?;
+        let default_branch = resolve_default_branch(wt, project_default)?;
         if cur_branch == default_branch {
             bail!("refusing to push default branch ({})", default_branch);
         }
-        let remote = remote.unwrap_or("origin");
-        let mut cmd = Command::new("git");
-        cmd.arg("-C").arg(wt).arg("push").arg(remote);
         if let Some(b) = branch {
-            cmd.arg(b);
-        } else {
-            cmd.arg("HEAD");
+            reject_unsafe_push_ref(b, &cur_branch, &default_branch)?;
         }
-        // never force flags
+        let remote = remote.unwrap_or("origin");
+        if remote.starts_with('-') || remote.contains("force") {
+            bail!("refusing unsafe remote name");
+        }
+        let mut cmd = Command::new("git");
+        cmd.arg("-C").arg(wt).arg("push").arg(remote).arg("HEAD");
+        // never force flags; always push current HEAD, never an arbitrary dest ref
         let out = cmd.output()?;
         if !out.status.success() {
-            bail!("git push failed: {}", String::from_utf8_lossy(&out.stderr));
+            bail!(
+                "git push failed: {}",
+                iv_adapter::redact_text(&String::from_utf8_lossy(&out.stderr))
+            );
         }
         Ok(())
     }
@@ -365,13 +432,15 @@ impl WorktreeManager {
                         available: true,
                         authenticated: false,
                         version: Some(version),
-                        error: Some(String::from_utf8_lossy(&a.stderr).trim().to_string()),
+                        error: Some(iv_adapter::redact_text(
+                            String::from_utf8_lossy(&a.stderr).trim(),
+                        )),
                     },
                     Err(e) => GhPreflight {
                         available: true,
                         authenticated: false,
                         version: Some(version),
-                        error: Some(e.to_string()),
+                        error: Some(iv_adapter::redact_text(&e.to_string())),
                     },
                 }
             }
@@ -379,13 +448,15 @@ impl WorktreeManager {
                 available: false,
                 authenticated: false,
                 version: None,
-                error: Some(String::from_utf8_lossy(&o.stderr).trim().to_string()),
+                error: Some(iv_adapter::redact_text(
+                    String::from_utf8_lossy(&o.stderr).trim(),
+                )),
             },
             Err(e) => GhPreflight {
                 available: false,
                 authenticated: false,
                 version: None,
-                error: Some(e.to_string()),
+                error: Some(iv_adapter::redact_text(&e.to_string())),
             },
         }
     }
@@ -401,6 +472,18 @@ impl WorktreeManager {
         if title.trim().is_empty() {
             bail!("empty PR title");
         }
+        if iv_adapter::contains_secret(title) || iv_adapter::contains_secret(body) {
+            bail!("refusing to create PR: secret material in title or body");
+        }
+        let branch = Self::current_branch(wt)?;
+        let default_branch = Self::default_branch(wt)?;
+        if branch == default_branch {
+            bail!(
+                "refusing to create PR from default branch ({})",
+                default_branch
+            );
+        }
+        // Never pass merge/auto-merge flags. PR creation is not a merge path.
         let out = Command::new("gh")
             .arg("pr")
             .arg("create")
@@ -413,7 +496,7 @@ impl WorktreeManager {
         if !out.status.success() {
             bail!(
                 "gh pr create failed: {}",
-                String::from_utf8_lossy(&out.stderr)
+                iv_adapter::redact_text(&String::from_utf8_lossy(&out.stderr))
             );
         }
         // gh prints URL
@@ -425,4 +508,58 @@ impl WorktreeManager {
         }
         Ok(url)
     }
+}
+
+fn resolve_default_branch(wt: &Path, project_default: Option<&str>) -> Result<String> {
+    if let Some(d) = project_default {
+        if !d.trim().is_empty() {
+            return Ok(d.trim().to_string());
+        }
+    }
+    WorktreeManager::default_branch(wt)
+}
+
+fn reject_unsafe_push_ref(spec: &str, cur_branch: &str, default_branch: &str) -> Result<()> {
+    let trimmed = spec.trim();
+    if trimmed.starts_with('+')
+        || trimmed.contains("--force")
+        || trimmed.eq_ignore_ascii_case("-f")
+        || trimmed.contains("--force-with-lease")
+    {
+        bail!("refusing force push");
+    }
+    let dest = trimmed
+        .rsplit_once(':')
+        .map(|(_, d)| d)
+        .unwrap_or(trimmed)
+        .trim_start_matches("refs/heads/");
+    if dest == default_branch {
+        bail!("refusing to push default branch ({})", default_branch);
+    }
+    if dest != cur_branch && dest != "HEAD" {
+        bail!("refusing to push a branch other than the current thread branch");
+    }
+    Ok(())
+}
+
+fn worktree_contains_secret(wt: &Path) -> Result<bool> {
+    let diff = Command::new("git")
+        .arg("-C")
+        .arg(wt)
+        .arg("diff")
+        .arg("HEAD")
+        .output()?;
+    if iv_adapter::contains_secret(&String::from_utf8_lossy(&diff.stdout)) {
+        return Ok(true);
+    }
+    let st = WorktreeManager::status(wt)?;
+    for path in st.untracked {
+        let full = wt.join(&path);
+        if let Ok(text) = std::fs::read_to_string(&full) {
+            if iv_adapter::contains_secret(&text) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }

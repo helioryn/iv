@@ -12,6 +12,8 @@ pub const HARD_BLOCKS: &[&str] = &[
     "push_default_branch",
 ];
 
+pub const CANONICAL_MODES: &[&str] = &["supervised", "auto_accept", "auto", "full_access"];
+
 #[derive(Debug, Clone)]
 pub struct PolicyDecision {
     pub id: String,
@@ -50,26 +52,17 @@ impl<'a> PolicyEngine<'a> {
         mode: &str,
     ) -> Result<PolicyDecision> {
         let mode = normalize_mode(mode);
-        // Hard blocks: never allowed in any mode.
         let hard_blocked = HARD_BLOCKS.contains(&action);
-        let allowed = if hard_blocked {
+        let allowed = if hard_blocked || risk_tier == "red" {
             false
         } else {
-            match risk_tier {
-                "red" => false,
-                "amber" => mode == "full_access",
-                "green" => true,
-                _ => false,
-            }
+            decide(&mode, action, risk_tier)
         };
-        // Plan-only: deny mutating (amber) already; also deny green edits?
-        // Plan-only denies all policy-gated actions regardless.
-        let allowed = if mode == "plan_only" { false } else { allowed };
-        // Red actions never allowed.
-        let allowed = if risk_tier == "red" { false } else { allowed };
 
         let reason = if hard_blocked {
             format!("hard block: {}", action)
+        } else if risk_tier == "red" {
+            "red actions are blocked".to_string()
         } else if allowed {
             "allowed by policy".to_string()
         } else {
@@ -101,7 +94,7 @@ impl<'a> PolicyEngine<'a> {
                     |r| r.get(0),
                 )
                 .unwrap_or_else(|_| "supervised".to_string());
-            Ok(m)
+            Ok(normalize_mode(&m))
         } else {
             Ok("supervised".to_string())
         }
@@ -120,12 +113,12 @@ impl<'a> PolicyEngine<'a> {
         approver: &str,
         note: Option<&str>,
     ) -> Result<String> {
-        // Hard blocks cannot be approved.
         if HARD_BLOCKS.contains(&action) || risk_tier == "red" {
             anyhow::bail!("cannot approve hard-blocked/red action: {}", action);
         }
         let id = Uuid::new_v4().to_string();
         let now = Utc::now().to_rfc3339();
+        let note = note.map(iv_adapter::redact_text);
         self.conn.execute(
             "INSERT INTO approval (id,decision_id,thread_id,project_id,requester,action,risk_tier,status,approver,decided_at,note) VALUES (?1,?2,?3,?4,?5,?6,?7,'approved',?8,?9,?10)",
             params![id, decision_id, thread_id, project_id, requester, action, risk_tier, approver, now, note],
@@ -144,6 +137,7 @@ impl<'a> PolicyEngine<'a> {
     ) -> Result<()> {
         let id = Uuid::new_v4().to_string();
         let now = Utc::now().to_rfc3339();
+        let detail = detail.map(iv_adapter::redact_text);
         self.conn.execute(
             "INSERT INTO audit_event (id,thread_id,project_id,actor,action,outcome,detail,ts) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
             params![id, thread_id, project_id, actor, action, outcome, detail, now],
@@ -156,20 +150,39 @@ pub fn normalize_mode_pub(m: &str) -> String {
     normalize_mode(m)
 }
 
+pub fn is_canonical_mode(m: &str) -> bool {
+    CANONICAL_MODES.contains(&normalize_mode(m).as_str())
+}
+
+fn decide(mode: &str, action: &str, risk_tier: &str) -> bool {
+    match mode {
+        "full_access" => risk_tier == "green" || risk_tier == "amber",
+        "auto" => risk_tier == "green",
+        "auto_accept" => risk_tier == "green" && is_worktree_edit_action(action),
+        "plan_only" => false,
+        // Supervised (default): ask for green and amber.
+        _ => false,
+    }
+}
+
+fn is_worktree_edit_action(action: &str) -> bool {
+    matches!(
+        action,
+        "edit" | "write" | "file_edit" | "apply_patch" | "read" | "list" | "glob" | "grep"
+    )
+}
+
 fn normalize_mode(m: &str) -> String {
-    match m {
+    match m.trim().to_ascii_lowercase().replace('-', "_").as_str() {
         "supervised" => "supervised".to_string(),
-        "auto_edit" | "auto-edit" | "autoaccept" | "auto_accept" | "auto-accept" => {
-            "auto_edit".to_string()
-        }
-        "plan_only" | "plan-only" | "planonly" => "plan_only".to_string(),
-        "full_access" | "full-access" | "fullaccess" => "full_access".to_string(),
-        "auto" => "auto_edit".to_string(),
+        "auto_edit" | "autoedit" | "autoaccept" | "auto_accept" => "auto_accept".to_string(),
+        "auto" => "auto".to_string(),
+        "plan_only" | "planonly" => "plan_only".to_string(),
+        "full_access" | "fullaccess" => "full_access".to_string(),
         other => other.to_string(),
     }
 }
 
-// Keep PolicyEngine usable with mode strings from adapter PermissionMode too.
 pub fn mode_from_permission_mode(pm: &str) -> String {
     normalize_mode(pm)
 }

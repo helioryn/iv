@@ -208,8 +208,8 @@ fn policy_modes_tiers() {
         .unwrap();
     for (tid, mode) in [
         ("ts", "supervised"),
-        ("ta", "auto_edit"),
-        ("tp", "plan_only"),
+        ("ta", "auto_accept"),
+        ("tu", "auto"),
         ("tf", "full_access"),
     ] {
         db.conn.execute(
@@ -226,25 +226,31 @@ fn policy_modes_tiers() {
             .allowed
     };
 
-    // green allowed in all modes
-    for tid in ["ts", "ta", "tp", "tf"] {
-        // plan_only denies all policy-gated, so green denied in plan_only
-        if tid == "tp" {
-            assert!(
-                !check(tid, "read", "green"),
-                "plan_only should deny even green"
-            );
-        } else {
-            assert!(check(tid, "read", "green"), "green allowed in {}", tid);
-        }
-    }
+    // supervised asks even for green
+    assert!(!check("ts", "read", "green"), "supervised asks for green");
+    // auto-accept allows green worktree edits, asks for commands
+    assert!(
+        check("ta", "edit", "green"),
+        "auto_accept allows green edits"
+    );
+    assert!(
+        !check("ta", "command", "green"),
+        "auto_accept asks for commands"
+    );
+    // auto allows green, including commands
+    assert!(
+        check("tu", "command", "green"),
+        "auto allows green commands"
+    );
+    // full access allows green
+    assert!(check("tf", "read", "green"), "full_access allows green");
     // amber allowed only full_access
-    for tid in ["ts", "ta", "tp"] {
+    for tid in ["ts", "ta", "tu"] {
         assert!(!check(tid, "push", "amber"), "amber denied in {}", tid);
     }
     assert!(check("tf", "push", "amber"), "amber allowed in full_access");
     // red always denied
-    for tid in ["ts", "ta", "tp", "tf"] {
+    for tid in ["ts", "ta", "tu", "tf"] {
         assert!(!check(tid, "force_push", "red"), "red denied in {}", tid);
     }
     // hard blocks denied even full_access
@@ -275,4 +281,47 @@ fn normalize_and_approval() {
     assert!(pe
         .record_approval(None, None, None, "user", "auto_merge", "red", "owner", None)
         .is_err());
+}
+
+#[test]
+fn push_refuses_default_dest_and_force_refspec() {
+    let repo = TempDir::new().unwrap();
+    init_repo(repo.path());
+    let dest = repo.path().parent().unwrap().join("wt-push-guard");
+    WorktreeManager::create(repo.path(), &dest, "iv/push-guard", "HEAD").unwrap();
+    let default_branch = WorktreeManager::default_branch(&dest).unwrap();
+    let spec = format!("HEAD:{}", default_branch);
+    let res = WorktreeManager::push(&dest, Some("origin"), Some(&spec), false);
+    assert!(res.is_err());
+    assert!(res.unwrap_err().to_string().contains("default branch"));
+    let res2 = WorktreeManager::push(&dest, Some("origin"), Some("+HEAD"), false);
+    assert!(res2.is_err());
+    assert!(res2.unwrap_err().to_string().contains("force push"));
+    let _ = WorktreeManager::remove(repo.path(), &dest, true);
+}
+
+#[test]
+fn commit_refuses_secret_material() {
+    let repo = TempDir::new().unwrap();
+    init_repo(repo.path());
+    let dest = repo.path().parent().unwrap().join("wt-secret");
+    WorktreeManager::create(repo.path(), &dest, "iv/secret-guard", "HEAD").unwrap();
+    std::fs::write(
+        dest.join("leak.txt"),
+        "token ghp_abcdefghijklmnopqrstuvwxyz1234\n",
+    )
+    .unwrap();
+    let res = WorktreeManager::commit(&dest, "leak");
+    assert!(res.is_err());
+    assert!(res.unwrap_err().to_string().contains("secret"));
+    let _ = WorktreeManager::remove(repo.path(), &dest, true);
+}
+
+#[test]
+fn redact_text_covers_tokens_and_home_paths() {
+    let raw = "see /home/alice/proj and ghp_abcdefghijklmnopqrstuvwxyz1234";
+    let red = iv_adapter::redact_text(raw);
+    assert!(!red.contains("/home/alice"));
+    assert!(!red.contains("ghp_abcdefghijklmnopqrstuvwxyz1234"));
+    assert!(red.contains("[redacted]"));
 }

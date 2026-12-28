@@ -12,7 +12,8 @@ use axum::{
     Json, Router,
 };
 use futures::Stream;
-use iv_cockpit_core::{Database, EventLog, PolicyEngine, Thread, WorktreeManager};
+use iv_cockpit_core::policy::{is_canonical_mode, normalize_mode_pub, HARD_BLOCKS};
+use iv_cockpit_core::{Database, EventLog, PolicyDecision, PolicyEngine, Thread, WorktreeManager};
 use rusqlite::params;
 use serde::Deserialize;
 use serde_json::json;
@@ -310,6 +311,8 @@ struct PrReq {
 #[derive(Deserialize)]
 struct ModeReq {
     mode: String,
+    #[serde(default)]
+    confirm: bool,
 }
 
 #[derive(Deserialize, Default)]
@@ -317,19 +320,120 @@ struct DiffQuery {
     #[serde(default)]
     staged: Option<String>,
     #[serde(default)]
+    untracked: Option<String>,
+    #[serde(default)]
     path: Option<String>,
 }
 
-fn load_thread_context(
-    db: &rusqlite::Connection,
-    tid: &str,
-) -> Option<(String, String, String, String, String)> {
-    // returns (project_id, worktree_path, branch, permission_mode, project_path)
+struct ThreadContext {
+    project_id: String,
+    worktree_path: String,
+    permission_mode: String,
+    default_branch: String,
+}
+
+fn load_thread_context(db: &rusqlite::Connection, tid: &str) -> Option<ThreadContext> {
     db.query_row(
-        "SELECT t.project_id, t.worktree_path, t.branch, t.permission_mode, p.path FROM thread t JOIN project p ON p.id=t.project_id WHERE t.id=?1",
+        "SELECT t.project_id, t.worktree_path, t.permission_mode, p.default_branch FROM thread t JOIN project p ON p.id=t.project_id WHERE t.id=?1",
         [tid],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
-    ).ok()
+        |r| {
+            Ok(ThreadContext {
+                project_id: r.get(0)?,
+                worktree_path: r.get(1)?,
+                permission_mode: r.get(2)?,
+                default_branch: r.get(3)?,
+            })
+        },
+    )
+    .ok()
+}
+
+fn deny_hard_block(
+    conn: &rusqlite::Connection,
+    thread_id: &str,
+    project_id: &str,
+    action: &str,
+    mode: &str,
+) -> PolicyDecision {
+    let pe = PolicyEngine { conn };
+    pe.evaluate_with_mode(Some(thread_id), Some(project_id), action, "red", mode)
+        .unwrap_or(PolicyDecision {
+            id: String::new(),
+            allowed: false,
+            reason: format!("hard block: {}", action),
+            risk_tier: "red".into(),
+            mode: mode.to_string(),
+        })
+}
+
+fn authorize_confirmed_action(
+    conn: &rusqlite::Connection,
+    thread_id: &str,
+    project_id: &str,
+    action: &str,
+    mode: &str,
+) -> Result<(bool, String, String), String> {
+    let pe = PolicyEngine { conn };
+    let decision = pe
+        .evaluate_with_mode(Some(thread_id), Some(project_id), action, "amber", mode)
+        .map_err(|e| e.to_string())?;
+    if HARD_BLOCKS.contains(&action) {
+        let _ = pe.record_audit(
+            Some(thread_id),
+            Some(project_id),
+            "user",
+            action,
+            "denied",
+            Some(&decision.reason),
+        );
+        return Ok((false, decision.reason, decision.id));
+    }
+    if decision.allowed {
+        let _ = pe.record_audit(
+            Some(thread_id),
+            Some(project_id),
+            "user",
+            action,
+            "allowed",
+            None,
+        );
+        return Ok((true, decision.reason, decision.id));
+    }
+    // Amber git actions ask; explicit confirmation is the approval.
+    match pe.record_approval(
+        Some(&decision.id),
+        Some(thread_id),
+        Some(project_id),
+        "user",
+        action,
+        "amber",
+        "user",
+        Some("explicit confirmation"),
+    ) {
+        Ok(_) => {
+            let _ = pe.record_audit(
+                Some(thread_id),
+                Some(project_id),
+                "user",
+                action,
+                "approved",
+                Some("explicit confirmation"),
+            );
+            let log = EventLog { conn };
+            let _ = log.append_json(
+                thread_id,
+                "approval",
+                "user",
+                json!({"action": action, "decision_id": decision.id}),
+            );
+            Ok((
+                true,
+                "approved by explicit confirmation".into(),
+                decision.id,
+            ))
+        }
+        Err(e) => Ok((false, e.to_string(), decision.id)),
+    }
 }
 
 async fn api_worktree_status(
@@ -339,7 +443,7 @@ async fn api_worktree_status(
     let db = state.db.lock().await;
     let ctx = load_thread_context(&db.conn, &id);
     drop(db);
-    let (_pid, wpath, _branch, _mode, _ppath) = match ctx {
+    let ctx = match ctx {
         Some(c) => c,
         None => {
             return (
@@ -349,9 +453,15 @@ async fn api_worktree_status(
                 .into_response()
         }
     };
-    let wt = PathBuf::from(wpath);
+    let wt = PathBuf::from(ctx.worktree_path);
     match WorktreeManager::status(&wt) {
-        Ok(st) => (StatusCode::OK, Json(json!({"ok":true,"status":st}))).into_response(),
+        Ok(mut st) => {
+            if !ctx.default_branch.is_empty() {
+                st.default_branch = ctx.default_branch.clone();
+                st.on_default_branch = st.branch == ctx.default_branch;
+            }
+            (StatusCode::OK, Json(json!({"ok":true,"status":st}))).into_response()
+        }
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({"ok":false,"error":e.to_string()})),
@@ -368,7 +478,7 @@ async fn api_worktree_diff(
     let db = state.db.lock().await;
     let ctx = load_thread_context(&db.conn, &id);
     drop(db);
-    let (_pid, wpath, _branch, _mode, _ppath) = match ctx {
+    let ctx = match ctx {
         Some(c) => c,
         None => {
             return (
@@ -379,8 +489,14 @@ async fn api_worktree_diff(
         }
     };
     let staged = q.staged.as_deref() == Some("true") || q.staged.as_deref() == Some("1");
-    let wt = PathBuf::from(wpath);
-    match WorktreeManager::diff(&wt, staged, q.path.as_deref()) {
+    let untracked = q.untracked.as_deref() == Some("true") || q.untracked.as_deref() == Some("1");
+    let wt = PathBuf::from(ctx.worktree_path);
+    let diff_res = if untracked {
+        WorktreeManager::diff_untracked(&wt)
+    } else {
+        WorktreeManager::diff(&wt, staged, q.path.as_deref())
+    };
+    match diff_res {
         Ok(d) => (StatusCode::OK, Json(json!({"ok":true,"diff":d}))).into_response(),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -402,11 +518,9 @@ async fn api_commit(
         )
             .into_response();
     }
-    // Load thread context + policy decision without holding locks across awaits.
-    let (_pid, wpath, _mode, allowed, reason, decision_id) = {
+    let (wpath, default_branch, allowed, reason, decision_id) = {
         let db = state.db.lock().await;
-        let ctx = load_thread_context(&db.conn, &id);
-        let (pid, wpath, _branch, mode, _ppath) = match ctx {
+        let ctx = match load_thread_context(&db.conn, &id) {
             Some(c) => c,
             None => {
                 return (
@@ -416,32 +530,45 @@ async fn api_commit(
                     .into_response()
             }
         };
-        let pe = PolicyEngine { conn: &db.conn };
-        let decision = pe
-            .evaluate_with_mode(Some(&id), Some(&pid), "commit", "amber", &mode)
-            .unwrap_or_else(|_| iv_cockpit_core::PolicyDecision {
-                id: String::new(),
-                allowed: false,
-                reason: "policy error".into(),
-                risk_tier: "amber".into(),
-                mode: mode.clone(),
-            });
-        let _ = pe.record_audit(
-            Some(&id),
-            Some(&pid),
-            "user",
+        let wt = PathBuf::from(&ctx.worktree_path);
+        if let Ok(branch) = WorktreeManager::current_branch(&wt) {
+            if branch == ctx.default_branch {
+                let d = deny_hard_block(
+                    &db.conn,
+                    &id,
+                    &ctx.project_id,
+                    "commit_default_branch",
+                    &ctx.permission_mode,
+                );
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(json!({"ok":false,"error":d.reason,"policy_decision_id":d.id})),
+                )
+                    .into_response();
+            }
+        }
+        match authorize_confirmed_action(
+            &db.conn,
+            &id,
+            &ctx.project_id,
             "commit",
-            if decision.allowed {
-                "allowed"
-            } else {
-                "denied"
-            },
-            None,
-        );
-        let allowed = decision.allowed;
-        let reason = decision.reason.clone();
-        let decision_id = decision.id.clone();
-        (pid, wpath, mode, allowed, reason, decision_id)
+            &ctx.permission_mode,
+        ) {
+            Ok((allowed, reason, decision_id)) => (
+                ctx.worktree_path,
+                ctx.default_branch,
+                allowed,
+                reason,
+                decision_id,
+            ),
+            Err(e) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({"ok":false,"error":e})),
+                )
+                    .into_response()
+            }
+        }
     };
     if !allowed {
         return (
@@ -451,20 +578,27 @@ async fn api_commit(
             .into_response();
     }
     let wt = PathBuf::from(wpath);
-    match WorktreeManager::commit(&wt, &req.message) {
+    match WorktreeManager::commit_on(&wt, &req.message, Some(&default_branch)) {
         Ok(sha) => {
             let db = state.db.lock().await;
-            let _ = db.conn.execute(
-                "INSERT INTO event (id,thread_id,session_id,seq,ts,event_type,actor,payload_json) VALUES (?1,?2,NULL,(SELECT COALESCE(MAX(seq),0)+1 FROM event WHERE thread_id=?2),?3,'commit','user',?4)",
-                rusqlite::params![uuid::Uuid::new_v4().to_string(), id, chrono::Utc::now().to_rfc3339(), json!({"sha":sha,"message":req.message}).to_string()],
+            let log = EventLog { conn: &db.conn };
+            let _ = log.append_json(
+                &id,
+                "commit",
+                "user",
+                json!({"sha":sha,"message":req.message}),
             );
             (StatusCode::OK, Json(json!({"ok":true,"commit_sha":sha}))).into_response()
         }
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({"ok":false,"error":e.to_string()})),
-        )
-            .into_response(),
+        Err(e) => {
+            let msg = iv_adapter::redact_text(&e.to_string());
+            let status = if msg.contains("default branch") || msg.contains("secret") {
+                StatusCode::FORBIDDEN
+            } else {
+                StatusCode::INTERNAL_SERVER_ERROR
+            };
+            (status, Json(json!({"ok":false,"error":msg}))).into_response()
+        }
     }
 }
 
@@ -483,12 +617,18 @@ async fn api_push(
     if req.force {
         let db = state.db.lock().await;
         let ctx = load_thread_context(&db.conn, &id);
-        if let Some((pid, _, _, _, _)) = ctx {
+        if let Some(ctx) = ctx {
             let pe = PolicyEngine { conn: &db.conn };
-            let _ = pe.evaluate_with_mode(Some(&id), Some(&pid), "force_push", "red", "supervised");
+            let _ = pe.evaluate_with_mode(
+                Some(&id),
+                Some(&ctx.project_id),
+                "force_push",
+                "red",
+                "supervised",
+            );
             let _ = pe.record_audit(
                 Some(&id),
-                Some(&pid),
+                Some(&ctx.project_id),
                 "user",
                 "push",
                 "denied",
@@ -501,10 +641,9 @@ async fn api_push(
         )
             .into_response();
     }
-    let (_pid, wpath, _mode, allowed, reason, decision_id) = {
+    let (wpath, default_branch, allowed, reason, decision_id) = {
         let db = state.db.lock().await;
-        let ctx = load_thread_context(&db.conn, &id);
-        let (pid, wpath, _branch, mode, _ppath) = match ctx {
+        let ctx = match load_thread_context(&db.conn, &id) {
             Some(c) => c,
             None => {
                 return (
@@ -514,32 +653,28 @@ async fn api_push(
                     .into_response()
             }
         };
-        let pe = PolicyEngine { conn: &db.conn };
-        let decision = pe
-            .evaluate_with_mode(Some(&id), Some(&pid), "push", "amber", &mode)
-            .unwrap_or_else(|_| iv_cockpit_core::PolicyDecision {
-                id: String::new(),
-                allowed: false,
-                reason: "policy error".into(),
-                risk_tier: "amber".into(),
-                mode: mode.clone(),
-            });
-        let _ = pe.record_audit(
-            Some(&id),
-            Some(&pid),
-            "user",
+        match authorize_confirmed_action(
+            &db.conn,
+            &id,
+            &ctx.project_id,
             "push",
-            if decision.allowed {
-                "allowed"
-            } else {
-                "denied"
-            },
-            None,
-        );
-        let allowed = decision.allowed;
-        let reason = decision.reason.clone();
-        let decision_id = decision.id.clone();
-        (pid, wpath, mode, allowed, reason, decision_id)
+            &ctx.permission_mode,
+        ) {
+            Ok((allowed, reason, decision_id)) => (
+                ctx.worktree_path,
+                ctx.default_branch,
+                allowed,
+                reason,
+                decision_id,
+            ),
+            Err(e) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({"ok":false,"error":e})),
+                )
+                    .into_response()
+            }
+        }
     };
     if !allowed {
         return (
@@ -549,20 +684,33 @@ async fn api_push(
             .into_response();
     }
     let wt = PathBuf::from(wpath);
-    match WorktreeManager::push(&wt, req.remote.as_deref(), req.branch.as_deref(), false) {
+    match WorktreeManager::push_on(
+        &wt,
+        req.remote.as_deref(),
+        req.branch.as_deref(),
+        false,
+        Some(&default_branch),
+    ) {
         Ok(()) => {
             let db = state.db.lock().await;
-            let _ = db.conn.execute(
-                "INSERT INTO event (id,thread_id,session_id,seq,ts,event_type,actor,payload_json) VALUES (?1,?2,NULL,(SELECT COALESCE(MAX(seq),0)+1 FROM event WHERE thread_id=?2),?3,'push','user',?4)",
-                rusqlite::params![uuid::Uuid::new_v4().to_string(), id, chrono::Utc::now().to_rfc3339(), json!({"remote":req.remote,"branch":req.branch}).to_string()],
+            let log = EventLog { conn: &db.conn };
+            let _ = log.append_json(
+                &id,
+                "push",
+                "user",
+                json!({"remote":req.remote,"branch":req.branch}),
             );
             (StatusCode::OK, Json(json!({"ok":true}))).into_response()
         }
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({"ok":false,"error":e.to_string()})),
-        )
-            .into_response(),
+        Err(e) => {
+            let msg = iv_adapter::redact_text(&e.to_string());
+            let status = if msg.contains("force") || msg.contains("default branch") {
+                StatusCode::FORBIDDEN
+            } else {
+                StatusCode::INTERNAL_SERVER_ERROR
+            };
+            (status, Json(json!({"ok":false,"error":msg}))).into_response()
+        }
     }
 }
 
@@ -583,20 +731,22 @@ async fn api_pr(
     if !pf.available || !pf.authenticated {
         let db = state.db.lock().await;
         let ctx = load_thread_context(&db.conn, &id);
-        if let Some((pid, _, _, _, _)) = ctx {
+        if let Some(ctx) = ctx {
             let pe = PolicyEngine { conn: &db.conn };
+            let detail = pf.error.as_deref().map(iv_adapter::redact_text);
             let _ = pe.record_audit(
                 Some(&id),
-                Some(&pid),
+                Some(&ctx.project_id),
                 "user",
                 "pr",
                 "denied",
-                pf.error.as_deref(),
+                detail.as_deref(),
             );
         }
         let err = pf
             .error
             .clone()
+            .map(|e| iv_adapter::redact_text(&e))
             .unwrap_or_else(|| "gh preflight failed".to_string());
         return (
             StatusCode::PRECONDITION_FAILED,
@@ -604,10 +754,9 @@ async fn api_pr(
         )
             .into_response();
     }
-    let (_pid, wpath, _mode, allowed, reason, decision_id) = {
+    let (wpath, allowed, reason, decision_id) = {
         let db = state.db.lock().await;
-        let ctx = load_thread_context(&db.conn, &id);
-        let (pid, wpath, _branch, mode, _ppath) = match ctx {
+        let ctx = match load_thread_context(&db.conn, &id) {
             Some(c) => c,
             None => {
                 return (
@@ -617,32 +766,17 @@ async fn api_pr(
                     .into_response()
             }
         };
-        let pe = PolicyEngine { conn: &db.conn };
-        let decision = pe
-            .evaluate_with_mode(Some(&id), Some(&pid), "pr", "amber", &mode)
-            .unwrap_or_else(|_| iv_cockpit_core::PolicyDecision {
-                id: String::new(),
-                allowed: false,
-                reason: "policy error".into(),
-                risk_tier: "amber".into(),
-                mode: mode.clone(),
-            });
-        let _ = pe.record_audit(
-            Some(&id),
-            Some(&pid),
-            "user",
-            "pr",
-            if decision.allowed {
-                "allowed"
-            } else {
-                "denied"
-            },
-            None,
-        );
-        let allowed = decision.allowed;
-        let reason = decision.reason.clone();
-        let decision_id = decision.id.clone();
-        (pid, wpath, mode, allowed, reason, decision_id)
+        match authorize_confirmed_action(&db.conn, &id, &ctx.project_id, "pr", &ctx.permission_mode)
+        {
+            Ok((allowed, reason, decision_id)) => (ctx.worktree_path, allowed, reason, decision_id),
+            Err(e) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({"ok":false,"error":e})),
+                )
+                    .into_response()
+            }
+        }
     };
     if !allowed {
         return (
@@ -655,15 +789,13 @@ async fn api_pr(
     match WorktreeManager::create_pr(&wt, &req.title, &req.body) {
         Ok(url) => {
             let db = state.db.lock().await;
-            let _ = db.conn.execute(
-                "INSERT INTO event (id,thread_id,session_id,seq,ts,event_type,actor,payload_json) VALUES (?1,?2,NULL,(SELECT COALESCE(MAX(seq),0)+1 FROM event WHERE thread_id=?2),?3,'pr','user',?4)",
-                rusqlite::params![uuid::Uuid::new_v4().to_string(), id, chrono::Utc::now().to_rfc3339(), json!({"url":url,"title":req.title}).to_string()],
-            );
+            let log = EventLog { conn: &db.conn };
+            let _ = log.append_json(&id, "pr", "user", json!({"url":url,"title":req.title}));
             (StatusCode::OK, Json(json!({"ok":true,"pr_url":url}))).into_response()
         }
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({"ok":false,"error":e.to_string()})),
+            Json(json!({"ok":false,"error": iv_adapter::redact_text(&e.to_string())})),
         )
             .into_response(),
     }
@@ -674,27 +806,26 @@ async fn api_set_mode(
     AxumPath(id): AxumPath<String>,
     Json(req): Json<ModeReq>,
 ) -> Response {
-    // validate mode
-    let norm = iv_cockpit_core::policy::normalize_mode_pub(&req.mode);
-    // Actually call normalize via PolicyEngine? We'll just validate by from_str on PermissionMode.
-    let valid = matches!(
-        norm.as_str(),
-        "supervised" | "auto_edit" | "plan_only" | "full_access"
-    );
-    if !valid {
+    let norm = normalize_mode_pub(&req.mode);
+    if !is_canonical_mode(&norm) {
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({"ok":false,"error":"invalid mode"})),
         )
             .into_response();
     }
+    if norm == "full_access" && !req.confirm {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"ok":false,"error":"full-access confirmation required"})),
+        )
+            .into_response();
+    }
     let db = state.db.lock().await;
     match Thread::set_permission_mode(&db.conn, &id, &norm) {
         Ok(()) => {
-            let _ = db.conn.execute(
-                "INSERT INTO event (id,thread_id,session_id,seq,ts,event_type,actor,payload_json) VALUES (?1,?2,NULL,(SELECT COALESCE(MAX(seq),0)+1 FROM event WHERE thread_id=?2),?3,'system','user',?4)",
-                rusqlite::params![uuid::Uuid::new_v4().to_string(), id, chrono::Utc::now().to_rfc3339(), json!({"mode":norm}).to_string()],
-            );
+            let log = EventLog { conn: &db.conn };
+            let _ = log.append_json(&id, "system", "user", json!({"mode":norm}));
             (StatusCode::OK, Json(json!({"ok":true,"mode":norm}))).into_response()
         }
         Err(e) => (
@@ -706,7 +837,10 @@ async fn api_set_mode(
 }
 
 async fn api_gh_preflight(State(_state): State<Arc<AppState>>) -> Json<serde_json::Value> {
-    let pf = WorktreeManager::gh_preflight();
+    let mut pf = WorktreeManager::gh_preflight();
+    if let Some(err) = pf.error.as_mut() {
+        *err = iv_adapter::redact_text(err);
+    }
     Json(json!({"ok": pf.available && pf.authenticated, "preflight": pf}))
 }
 
