@@ -47,81 +47,9 @@ fn start_daemon(home: &std::path::Path, port: u16) -> (Child, String) {
         }
         thread::sleep(Duration::from_millis(50));
     }
-    // Keep draining stdout so a later daemon print cannot SIGPIPE the child.
-    thread::spawn(move || {
-        let mut line = String::new();
-        while reader.read_line(&mut line).unwrap_or(0) > 0 {
-            line.clear();
-        }
-    });
+    // keep reader alive? drop; daemon continues
+    drop(reader);
     (child, token)
-}
-
-#[test]
-fn reject_missing_token() {
-    let tmp = tempfile::tempdir().unwrap();
-    let port = free_port();
-    let (mut child, _token) = start_daemon(tmp.path(), port);
-    // request without token
-    let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
-    stream
-        .write_all(b"GET /api/threads HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
-        .unwrap();
-    let mut resp = String::new();
-    use std::io::Read;
-    stream.read_to_string(&mut resp).unwrap();
-    assert!(resp.contains("401"), "expected 401, got: {}", resp);
-    let _ = child.kill();
-    let _ = child.wait();
-}
-
-#[test]
-fn non_loopback_bind_rejected() {
-    let bin = env!("CARGO_BIN_EXE_iv-cockpitd");
-    let tmp = tempfile::tempdir().unwrap();
-    let out = Command::new(bin)
-        .arg("--iv-home")
-        .arg(tmp.path())
-        .arg("--bind")
-        .arg("0.0.0.0")
-        .arg("--port")
-        .arg("18792")
-        .output()
-        .expect("run");
-    assert!(
-        !out.status.success(),
-        "expected failure for non-loopback bind"
-    );
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(
-        stderr.contains("non-loopback") || stdout.contains("non-loopback"),
-        "expected non-loopback message: {} {}",
-        stdout,
-        stderr
-    );
-}
-
-#[test]
-fn loopback_bind_only() {
-    let tmp = tempfile::tempdir().unwrap();
-    let port = free_port();
-    let (mut child, token) = start_daemon(tmp.path(), port);
-    // daemon should be reachable on loopback
-    let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
-    stream
-        .write_all(format!("GET /api/health HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Cockpit-Token: {}\r\nConnection: close\r\n\r\n", token.trim()).as_bytes())
-        .unwrap();
-    let mut resp = String::new();
-    use std::io::Read;
-    stream.read_to_string(&mut resp).unwrap();
-    assert!(
-        resp.contains("200"),
-        "expected 200 on loopback, got: {}",
-        resp
-    );
-    let _ = child.kill();
-    let _ = child.wait();
 }
 
 #[test]
@@ -245,6 +173,73 @@ fn institution_roles_and_merge_gate() {
         merge.contains("403") || merge.contains("ok\":false"),
         "merge should be blocked: {}",
         merge
+    );
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+#[test]
+fn reject_missing_token() {
+    let tmp = tempfile::tempdir().unwrap();
+    let port = free_port();
+    let (mut child, _token) = start_daemon(tmp.path(), port);
+    // request without token
+    let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    stream
+        .write_all(b"GET /api/threads HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+        .unwrap();
+    let mut resp = String::new();
+    use std::io::Read;
+    stream.read_to_string(&mut resp).unwrap();
+    assert!(resp.contains("401"), "expected 401, got: {}", resp);
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+#[test]
+fn non_loopback_bind_rejected() {
+    let bin = env!("CARGO_BIN_EXE_iv-cockpitd");
+    let tmp = tempfile::tempdir().unwrap();
+    let out = Command::new(bin)
+        .arg("--iv-home")
+        .arg(tmp.path())
+        .arg("--bind")
+        .arg("0.0.0.0")
+        .arg("--port")
+        .arg("18792")
+        .output()
+        .expect("run");
+    assert!(
+        !out.status.success(),
+        "expected failure for non-loopback bind"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stderr.contains("non-loopback") || stdout.contains("non-loopback"),
+        "expected non-loopback message: {} {}",
+        stdout,
+        stderr
+    );
+}
+
+#[test]
+fn loopback_bind_only() {
+    let tmp = tempfile::tempdir().unwrap();
+    let port = free_port();
+    let (mut child, token) = start_daemon(tmp.path(), port);
+    // daemon should be reachable on loopback
+    let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    stream
+        .write_all(format!("GET /api/health HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Cockpit-Token: {}\r\nConnection: close\r\n\r\n", token.trim()).as_bytes())
+        .unwrap();
+    let mut resp = String::new();
+    use std::io::Read;
+    stream.read_to_string(&mut resp).unwrap();
+    assert!(
+        resp.contains("200"),
+        "expected 200 on loopback, got: {}",
+        resp
     );
     let _ = child.kill();
     let _ = child.wait();
