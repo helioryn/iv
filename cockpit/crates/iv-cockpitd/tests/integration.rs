@@ -52,6 +52,63 @@ fn start_daemon(home: &std::path::Path, port: u16) -> (Child, String) {
     (child, token)
 }
 
+fn http_json(port: u16, token: &str, method: &str, path: &str, body: Option<&str>) -> String {
+    let mut stream = std::net::TcpStream::connect(format!("127.0.0.1:{}", port)).unwrap();
+    let payload = body.unwrap_or("");
+    let req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Cockpit-Token: {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+        payload.len()
+    );
+    stream.write_all(req.as_bytes()).unwrap();
+    let mut resp = String::new();
+    use std::io::Read;
+    stream.read_to_string(&mut resp).unwrap();
+    resp
+}
+
+#[test]
+fn institution_roles_and_merge_gate() {
+    let tmp = tempfile::tempdir().unwrap();
+    let port = free_port();
+    let (mut child, token) = start_daemon(tmp.path(), port);
+    let roles = http_json(port, token.trim(), "GET", "/api/roles", None);
+    assert!(roles.contains("200"), "roles: {}", roles);
+    assert!(roles.contains("reviewer"), "roles body: {}", roles);
+    assert!(roles.contains("master"), "roles body: {}", roles);
+
+    let live = http_json(port, token.trim(), "GET", "/api/live", None);
+    assert!(live.contains("200"), "live: {}", live);
+    assert!(live.contains("roster"), "live body: {}", live);
+
+    let ready = http_json(
+        port,
+        token.trim(),
+        "GET",
+        "/api/threads/missing/merge-readiness",
+        None,
+    );
+    assert!(
+        ready.contains("404") || ready.contains("ok\":false"),
+        "merge readiness: {}",
+        ready
+    );
+
+    let merge = http_json(
+        port,
+        token.trim(),
+        "POST",
+        "/api/threads/missing/merge",
+        Some("{\"confirm\":true,\"role\":\"master\"}"),
+    );
+    assert!(
+        merge.contains("403") || merge.contains("ok\":false"),
+        "merge should be blocked: {}",
+        merge
+    );
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 #[test]
 fn reject_missing_token() {
     let tmp = tempfile::tempdir().unwrap();
@@ -114,63 +171,6 @@ fn loopback_bind_only() {
         resp.contains("200"),
         "expected 200 on loopback, got: {}",
         resp
-    );
-    let _ = child.kill();
-    let _ = child.wait();
-}
-
-fn http_json(port: u16, token: &str, method: &str, path: &str, body: Option<&str>) -> String {
-    let mut stream = std::net::TcpStream::connect(format!("127.0.0.1:{}", port)).unwrap();
-    let payload = body.unwrap_or("");
-    let req = format!(
-        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Cockpit-Token: {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
-        payload.len()
-    );
-    stream.write_all(req.as_bytes()).unwrap();
-    let mut resp = String::new();
-    use std::io::Read;
-    stream.read_to_string(&mut resp).unwrap();
-    resp
-}
-
-#[test]
-fn institution_roles_and_merge_gate() {
-    let tmp = tempfile::tempdir().unwrap();
-    let port = free_port();
-    let (mut child, token) = start_daemon(tmp.path(), port);
-    let roles = http_json(port, token.trim(), "GET", "/api/roles", None);
-    assert!(roles.contains("200"), "roles: {}", roles);
-    assert!(roles.contains("reviewer"), "roles body: {}", roles);
-    assert!(roles.contains("master"), "roles body: {}", roles);
-
-    let live = http_json(port, token.trim(), "GET", "/api/live", None);
-    assert!(live.contains("200"), "live: {}", live);
-    assert!(live.contains("roster"), "live body: {}", live);
-
-    let ready = http_json(
-        port,
-        token.trim(),
-        "GET",
-        "/api/threads/missing/merge-readiness",
-        None,
-    );
-    assert!(
-        ready.contains("404") || ready.contains("ok\":false"),
-        "merge readiness: {}",
-        ready
-    );
-
-    let merge = http_json(
-        port,
-        token.trim(),
-        "POST",
-        "/api/threads/missing/merge",
-        Some("{\"confirm\":true,\"role\":\"master\"}"),
-    );
-    assert!(
-        merge.contains("403") || merge.contains("ok\":false"),
-        "merge should be blocked: {}",
-        merge
     );
     let _ = child.kill();
     let _ = child.wait();
