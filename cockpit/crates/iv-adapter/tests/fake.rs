@@ -24,6 +24,9 @@ fn secret_scan_covers_prefixed_keys_crlf_and_unterminated_pem() {
     ));
     assert!(!iv_adapter::contains_secret("token: String"));
     assert!(!iv_adapter::contains_secret(
+        "token: String // not a secret"
+    ));
+    assert!(!iv_adapter::contains_secret(
         "let password: Option<String> = None;"
     ));
 }

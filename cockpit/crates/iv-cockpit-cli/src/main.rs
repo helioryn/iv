@@ -52,8 +52,8 @@ enum ProjectCmd {
         name: String,
         #[arg(long)]
         path: String,
-        #[arg(long, default_value = "main")]
-        default_branch: String,
+        #[arg(long)]
+        default_branch: Option<String>,
         #[arg(long)]
         source_root: Option<String>,
     },
@@ -139,11 +139,17 @@ fn main() -> Result<()> {
                 source_root,
             } => {
                 let db = open_db(&cli)?;
+                let branch = default_branch.clone().unwrap_or_else(|| {
+                    iv_cockpit_core::WorktreeManager::repo_default_branch(std::path::Path::new(
+                        path,
+                    ))
+                    .unwrap_or_else(|_| "main".into())
+                });
                 let p = Project::add_with_source(
                     &db.conn,
                     name,
                     path,
-                    default_branch,
+                    &branch,
                     source_root.as_deref(),
                 )?;
                 println!("added project {} ({})", p.name, p.id);

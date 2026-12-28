@@ -1427,10 +1427,28 @@ async fn api_tasks_create(
 async fn api_task_get(
     State(state): State<Arc<AppState>>,
     AxumPath(id): AxumPath<String>,
+    Query(q): Query<HashMap<String, String>>,
 ) -> Response {
     let db = state.db.lock().await;
+    let Some(project) = q.get("project") else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"ok":false,"error":"project required"})),
+        )
+            .into_response();
+    };
+    let pid = match find_project_id(&db.conn, project) {
+        Ok(id) => id,
+        Err(_) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({"ok":false,"error":"task not found"})),
+            )
+                .into_response()
+        }
+    };
     let inst = Institution::new(&db.conn);
-    match inst.get_task(&id) {
+    match inst.get_task(&pid, &id) {
         Ok(task) => (StatusCode::OK, Json(json!({"ok":true,"task":task}))).into_response(),
         Err(_) => (
             StatusCode::NOT_FOUND,
@@ -1443,6 +1461,7 @@ async fn api_task_get(
 #[derive(Deserialize)]
 struct UpdateTaskReq {
     status: String,
+    project: String,
 }
 
 async fn api_task_update(
@@ -1451,8 +1470,18 @@ async fn api_task_update(
     Json(req): Json<UpdateTaskReq>,
 ) -> Response {
     let db = state.db.lock().await;
+    let pid = match find_project_id(&db.conn, &req.project) {
+        Ok(id) => id,
+        Err(_) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"ok":false,"error":"project not found"})),
+            )
+                .into_response()
+        }
+    };
     let inst = Institution::new(&db.conn);
-    match inst.update_task_status(&id, &req.status, "user") {
+    match inst.update_task_status(&pid, &id, &req.status, "user") {
         Ok(task) => (StatusCode::OK, Json(json!({"ok":true,"task":task}))).into_response(),
         Err(e) => (
             StatusCode::BAD_REQUEST,
