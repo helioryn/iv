@@ -461,6 +461,83 @@ impl WorktreeManager {
         }
     }
 
+    pub fn head_sha(wt: &Path) -> Result<String> {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(wt)
+            .arg("rev-parse")
+            .arg("HEAD")
+            .output()?;
+        if !out.status.success() {
+            bail!(
+                "git rev-parse HEAD failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    }
+
+    /// Isolated detached checkout for independent review. Files are marked read-only.
+    pub fn create_readonly_checkout(repo: &Path, dest: &Path, sha: &str) -> Result<()> {
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .arg("worktree")
+            .arg("add")
+            .arg("--detach")
+            .arg(dest)
+            .arg(sha)
+            .output()?;
+        if !out.status.success() {
+            bail!(
+                "git worktree add --detach failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        make_tree_readonly(dest)?;
+        Ok(())
+    }
+
+    pub fn is_readonly_checkout(path: &Path) -> bool {
+        let probe = path.join("README.md");
+        if probe.exists() {
+            return probe
+                .metadata()
+                .map(|m| m.permissions().readonly())
+                .unwrap_or(false);
+        }
+        path.metadata()
+            .map(|m| m.permissions().readonly())
+            .unwrap_or(false)
+    }
+
+    /// Explicit merge only. Never passes `--auto`. Caller must already have passed the review gate.
+    pub fn merge_pr(wt: &Path) -> Result<String> {
+        let pf = Self::gh_preflight();
+        if !pf.available {
+            bail!("gh not available: {}", pf.error.unwrap_or_default());
+        }
+        if !pf.authenticated {
+            bail!("gh not authenticated: {}", pf.error.unwrap_or_default());
+        }
+        let out = Command::new("gh")
+            .arg("pr")
+            .arg("merge")
+            .arg("--merge")
+            .current_dir(wt)
+            .output()?;
+        if !out.status.success() {
+            bail!(
+                "gh pr merge failed: {}",
+                iv_adapter::redact_text(&String::from_utf8_lossy(&out.stderr))
+            );
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    }
+
     pub fn create_pr(wt: &Path, title: &str, body: &str) -> Result<String> {
         let pf = Self::gh_preflight();
         if !pf.available {
@@ -540,6 +617,26 @@ fn reject_unsafe_push_ref(spec: &str, cur_branch: &str, default_branch: &str) ->
         bail!("refusing to push a branch other than the current thread branch");
     }
     Ok(())
+}
+
+fn make_tree_readonly(root: &Path) -> Result<()> {
+    fn walk(path: &Path) -> Result<()> {
+        if path.is_dir() {
+            for entry in std::fs::read_dir(path)? {
+                let entry = entry?;
+                let p = entry.path();
+                if p.file_name().and_then(|n| n.to_str()) == Some(".git") {
+                    continue;
+                }
+                walk(&p)?;
+            }
+        }
+        let mut perms = std::fs::metadata(path)?.permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(path, perms)?;
+        Ok(())
+    }
+    walk(root)
 }
 
 fn worktree_contains_secret(wt: &Path) -> Result<bool> {

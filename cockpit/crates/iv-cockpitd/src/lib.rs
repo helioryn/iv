@@ -13,7 +13,10 @@ use axum::{
 };
 use futures::Stream;
 use iv_cockpit_core::policy::{is_canonical_mode, normalize_mode_pub, HARD_BLOCKS};
-use iv_cockpit_core::{Database, EventLog, PolicyDecision, PolicyEngine, Thread, WorktreeManager};
+use iv_cockpit_core::roles::{enforce_role_action, ROSTER};
+use iv_cockpit_core::{
+    Database, EventLog, Institution, PolicyDecision, PolicyEngine, Project, Thread, WorktreeManager,
+};
 use rusqlite::params;
 use serde::Deserialize;
 use serde_json::json;
@@ -64,10 +67,18 @@ pub fn build_router(state: Arc<AppState>) -> Router {
     let api = Router::new()
         .route("/api/health", get(api_health))
         .route(
+            "/api/projects",
+            get(api_projects_list).post(api_projects_add),
+        )
+        .route("/api/roles", get(api_roles))
+        .route("/api/live", get(api_live))
+        .route("/api/live/events", get(api_live_events_sse))
+        .route(
             "/api/threads",
             get(api_threads_list).post(api_threads_create),
         )
         .route("/api/threads/{id}/events", get(api_thread_events_sse))
+        .route("/api/threads/{id}/replay", get(api_thread_replay))
         .route(
             "/api/threads/{id}/worktree/status",
             get(api_worktree_status),
@@ -77,6 +88,31 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/threads/{id}/push", post(api_push))
         .route("/api/threads/{id}/pr", post(api_pr))
         .route("/api/threads/{id}/mode", post(api_set_mode))
+        .route("/api/threads/{id}/role", post(api_set_role))
+        .route("/api/threads/{id}/review/start", post(api_review_start))
+        .route(
+            "/api/threads/{id}/review",
+            post(api_review_submit).get(api_review_list),
+        )
+        .route("/api/threads/{id}/checks", post(api_set_checks))
+        .route(
+            "/api/threads/{id}/merge-readiness",
+            get(api_merge_readiness),
+        )
+        .route("/api/threads/{id}/merge", post(api_merge))
+        .route("/api/tasks", get(api_tasks_list).post(api_tasks_create))
+        .route("/api/tasks/{id}", get(api_task_get).post(api_task_update))
+        .route(
+            "/api/decisions",
+            get(api_decisions_list).post(api_decisions_create),
+        )
+        .route(
+            "/api/approvals",
+            get(api_approvals_list).post(api_approvals_create),
+        )
+        .route("/api/approvals/{id}/decide", post(api_approval_decide))
+        .route("/api/receipts", get(api_receipts))
+        .route("/api/records/rebuild", post(api_rebuild_projection))
         .route("/api/gh/preflight", get(api_gh_preflight))
         .route("/api/sessions/{id}/stop", post(api_session_stop))
         .layer(middleware::from_fn_with_state(state.clone(), token_check))
@@ -233,7 +269,7 @@ async fn api_threads_create(
         let db = state.db.lock().await;
         let now = chrono::Utc::now().to_rfc3339();
         let _ = db.conn.execute(
-            "INSERT INTO thread (id,project_id,title,status,worktree_path,branch,base_ref,permission_mode,created_at,updated_at) VALUES (?1,?2,?3,'active',?4,?5,?6,'supervised',?7,?7)",
+            "INSERT INTO thread (id,project_id,title,status,worktree_path,branch,base_ref,permission_mode,role,author,created_at,updated_at) VALUES (?1,?2,?3,'active',?4,?5,?6,'supervised','engineer','user',?7,?7)",
             params![tid, pid, req.title, dest.to_string_lossy().to_string(), branch, base_ref, now],
         );
     }
@@ -256,7 +292,7 @@ async fn api_thread_events_sse(
             };
             for ev in evs {
                 if ev.seq > last_seq {
-                    let data = json!({"seq":ev.seq,"ts":ev.ts,"type":ev.event_type,"actor":ev.actor,"payload":ev.payload_json});
+                    let data = json!({"seq":ev.seq,"ts":ev.ts,"type":ev.event_type,"actor":ev.actor,"payload":ev.payload_json,"receipt_refs":ev.receipt_refs});
                     yield Ok(Event::default().data(data.to_string()));
                     last_seq = ev.seq;
                 }
@@ -330,11 +366,12 @@ struct ThreadContext {
     worktree_path: String,
     permission_mode: String,
     default_branch: String,
+    role: Option<String>,
 }
 
 fn load_thread_context(db: &rusqlite::Connection, tid: &str) -> Option<ThreadContext> {
     db.query_row(
-        "SELECT t.project_id, t.worktree_path, t.permission_mode, p.default_branch FROM thread t JOIN project p ON p.id=t.project_id WHERE t.id=?1",
+        "SELECT t.project_id, t.worktree_path, t.permission_mode, p.default_branch, t.role FROM thread t JOIN project p ON p.id=t.project_id WHERE t.id=?1",
         [tid],
         |r| {
             Ok(ThreadContext {
@@ -342,10 +379,24 @@ fn load_thread_context(db: &rusqlite::Connection, tid: &str) -> Option<ThreadCon
                 worktree_path: r.get(1)?,
                 permission_mode: r.get(2)?,
                 default_branch: r.get(3)?,
+                role: r.get(4)?,
             })
         },
     )
     .ok()
+}
+
+fn deny_if_role_blocked(role: Option<&str>, action: &str) -> Option<Response> {
+    if let Err(e) = enforce_role_action(role, action) {
+        return Some(
+            (
+                StatusCode::FORBIDDEN,
+                Json(json!({"ok":false,"error": e.to_string()})),
+            )
+                .into_response(),
+        );
+    }
+    None
 }
 
 fn deny_hard_block(
@@ -530,6 +581,9 @@ async fn api_commit(
                     .into_response()
             }
         };
+        if let Some(resp) = deny_if_role_blocked(ctx.role.as_deref(), "commit") {
+            return resp;
+        }
         let wt = PathBuf::from(&ctx.worktree_path);
         if let Ok(branch) = WorktreeManager::current_branch(&wt) {
             if branch == ctx.default_branch {
@@ -653,6 +707,9 @@ async fn api_push(
                     .into_response()
             }
         };
+        if let Some(resp) = deny_if_role_blocked(ctx.role.as_deref(), "push") {
+            return resp;
+        }
         match authorize_confirmed_action(
             &db.conn,
             &id,
@@ -766,6 +823,9 @@ async fn api_pr(
                     .into_response()
             }
         };
+        if let Some(resp) = deny_if_role_blocked(ctx.role.as_deref(), "pr") {
+            return resp;
+        }
         match authorize_confirmed_action(&db.conn, &id, &ctx.project_id, "pr", &ctx.permission_mode)
         {
             Ok((allowed, reason, decision_id)) => (ctx.worktree_path, allowed, reason, decision_id),
@@ -828,6 +888,663 @@ async fn api_set_mode(
             let _ = log.append_json(&id, "system", "user", json!({"mode":norm}));
             (StatusCode::OK, Json(json!({"ok":true,"mode":norm}))).into_response()
         }
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"ok":false,"error":e.to_string()})),
+        )
+            .into_response(),
+    }
+}
+
+async fn api_projects_list(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
+    let db = state.db.lock().await;
+    let projects = Project::list(&db.conn).unwrap_or_default();
+    let arr: Vec<_> = projects
+        .iter()
+        .map(|p| {
+            json!({
+                "id": p.id,
+                "name": p.name,
+                "path": p.path,
+                "default_branch": p.default_branch,
+            })
+        })
+        .collect();
+    Json(json!({"ok":true,"projects":arr}))
+}
+
+#[derive(Deserialize)]
+struct AddProjectReq {
+    name: String,
+    path: String,
+    #[serde(default)]
+    default_branch: Option<String>,
+}
+
+async fn api_projects_add(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<AddProjectReq>,
+) -> Response {
+    let db = state.db.lock().await;
+    let branch = req.default_branch.unwrap_or_else(|| {
+        WorktreeManager::repo_default_branch(Path::new(&req.path)).unwrap_or_else(|_| "main".into())
+    });
+    match Project::add(&db.conn, &req.name, &req.path, &branch) {
+        Ok(p) => {
+            let inst = Institution::new(&db.conn);
+            let _ = inst.ensure_ready();
+            let _ = inst.ensure_institution_thread(&p.id);
+            let _ = inst.rebuild_projection(&p.id);
+            (
+                StatusCode::OK,
+                Json(json!({"ok":true,"project":{"id":p.id,"name":p.name}})),
+            )
+                .into_response()
+        }
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"ok":false,"error":e.to_string()})),
+        )
+            .into_response(),
+    }
+}
+
+async fn api_roles() -> Json<serde_json::Value> {
+    Json(json!({"ok":true,"roles": ROSTER}))
+}
+
+async fn api_live(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    let db = state.db.lock().await;
+    let inst = Institution::new(&db.conn);
+    let pid = q
+        .get("project")
+        .and_then(|k| find_project_id(&db.conn, k).ok());
+    match inst.live_snapshot(pid.as_deref()) {
+        Ok(snap) => (StatusCode::OK, Json(json!({"ok":true,"live":snap}))).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"ok":false,"error":e.to_string()})),
+        )
+            .into_response(),
+    }
+}
+
+async fn api_live_events_sse(
+    State(state): State<Arc<AppState>>,
+) -> Sse<impl Stream<Item = Result<Event, std::convert::Infallible>>> {
+    let state = state.clone();
+    let stream = stream! {
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        loop {
+            let frames = {
+                let db = state.db.lock().await;
+                let inst = Institution::new(&db.conn);
+                inst.live_snapshot(None)
+                    .map(|s| s.infusions)
+                    .unwrap_or_default()
+            };
+            for frame in frames.into_iter().rev() {
+                let key = format!("{}:{}:{}", frame.ts, frame.seq, frame.event_type);
+                if seen.insert(key) {
+                    yield Ok(Event::default().data(json!(frame).to_string()));
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        }
+    };
+    Sse::new(stream).keep_alive(KeepAlive::default())
+}
+
+async fn api_thread_replay(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    let db = state.db.lock().await;
+    let inst = Institution::new(&db.conn);
+    match inst.replay(&id) {
+        Ok(frames) => (StatusCode::OK, Json(json!({"ok":true,"replay":frames}))).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"ok":false,"error":e.to_string()})),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct RoleReq {
+    role: String,
+    #[serde(default)]
+    actor: Option<String>,
+}
+
+async fn api_set_role(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<RoleReq>,
+) -> Response {
+    let db = state.db.lock().await;
+    let ctx = match load_thread_context(&db.conn, &id) {
+        Some(c) => c,
+        None => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({"ok":false,"error":"thread not found"})),
+            )
+                .into_response()
+        }
+    };
+    let inst = Institution::new(&db.conn);
+    match inst.assign_role(
+        &ctx.project_id,
+        Some(&id),
+        None,
+        &req.role,
+        req.actor.as_deref().unwrap_or("user"),
+    ) {
+        Ok(aid) => (
+            StatusCode::OK,
+            Json(json!({"ok":true,"assignment":aid,"role":req.role})),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"ok":false,"error":e.to_string()})),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct ReviewStartReq {
+    #[serde(default)]
+    actor: Option<String>,
+}
+
+async fn api_review_start(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<ReviewStartReq>,
+) -> Response {
+    let db = state.db.lock().await;
+    let inst = Institution::new(&db.conn);
+    match inst.start_review_checkout(
+        &id,
+        &state.iv_home,
+        req.actor.as_deref().unwrap_or("reviewer"),
+    ) {
+        Ok(path) => (
+            StatusCode::OK,
+            Json(json!({"ok":true,"checkout": path.to_string_lossy()})),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"ok":false,"error":e.to_string()})),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct ReviewSubmitReq {
+    actor: String,
+    #[serde(default)]
+    role: Option<String>,
+    verdict: String,
+    head_sha: String,
+    #[serde(default)]
+    findings: Option<String>,
+}
+
+async fn api_review_submit(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<ReviewSubmitReq>,
+) -> Response {
+    let db = state.db.lock().await;
+    let inst = Institution::new(&db.conn);
+    match inst.submit_review(
+        &id,
+        &req.actor,
+        req.role.as_deref().unwrap_or("reviewer"),
+        &req.verdict,
+        req.findings.as_deref(),
+        &req.head_sha,
+    ) {
+        Ok(r) => (StatusCode::OK, Json(json!({"ok":true,"review":r}))).into_response(),
+        Err(e) => (
+            StatusCode::FORBIDDEN,
+            Json(json!({"ok":false,"error":e.to_string()})),
+        )
+            .into_response(),
+    }
+}
+
+async fn api_review_list(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    let db = state.db.lock().await;
+    let inst = Institution::new(&db.conn);
+    match inst.list_reviews(&id) {
+        Ok(reviews) => (StatusCode::OK, Json(json!({"ok":true,"reviews":reviews}))).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"ok":false,"error":e.to_string()})),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct ChecksReq {
+    status: String,
+}
+
+async fn api_set_checks(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<ChecksReq>,
+) -> Response {
+    let db = state.db.lock().await;
+    let inst = Institution::new(&db.conn);
+    match inst.set_checks_status(&id, &req.status) {
+        Ok(()) => (
+            StatusCode::OK,
+            Json(json!({"ok":true,"checks_status":req.status})),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"ok":false,"error":e.to_string()})),
+        )
+            .into_response(),
+    }
+}
+
+async fn api_merge_readiness(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    let db = state.db.lock().await;
+    let inst = Institution::new(&db.conn);
+    match inst.merge_readiness(&id) {
+        Ok(r) => (StatusCode::OK, Json(json!({"ok":true,"readiness":r}))).into_response(),
+        Err(e) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({"ok":false,"error":e.to_string()})),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct MergeReq {
+    #[serde(default)]
+    confirm: bool,
+    #[serde(default)]
+    actor: Option<String>,
+    #[serde(default)]
+    role: Option<String>,
+}
+
+async fn api_merge(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<MergeReq>,
+) -> Response {
+    if !req.confirm {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"ok":false,"error":"confirmation required"})),
+        )
+            .into_response();
+    }
+    let db = state.db.lock().await;
+    let pe = PolicyEngine { conn: &db.conn };
+    let _ = pe.evaluate(Some(&id), None, "auto_merge", "red");
+    let inst = Institution::new(&db.conn);
+    match inst.merge_thread(
+        &id,
+        req.actor.as_deref().unwrap_or("master"),
+        req.role.as_deref().or(Some("master")),
+        true,
+    ) {
+        Ok(url) => (StatusCode::OK, Json(json!({"ok":true,"url":url}))).into_response(),
+        Err(e) => (
+            StatusCode::FORBIDDEN,
+            Json(json!({"ok":false,"error":e.to_string()})),
+        )
+            .into_response(),
+    }
+}
+
+async fn api_tasks_list(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    let db = state.db.lock().await;
+    let inst = Institution::new(&db.conn);
+    let pid = q
+        .get("project")
+        .and_then(|k| find_project_id(&db.conn, k).ok());
+    match inst.list_tasks(pid.as_deref()) {
+        Ok(tasks) => (StatusCode::OK, Json(json!({"ok":true,"tasks":tasks}))).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"ok":false,"error":e.to_string()})),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct CreateTaskReq {
+    project: String,
+    title: String,
+    #[serde(default)]
+    owner_role: Option<String>,
+    #[serde(default)]
+    risk_tier: Option<String>,
+    #[serde(default)]
+    request: Option<String>,
+}
+
+async fn api_tasks_create(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<CreateTaskReq>,
+) -> Response {
+    let db = state.db.lock().await;
+    let pid = match find_project_id(&db.conn, &req.project) {
+        Ok(id) => id,
+        Err(_) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"ok":false,"error":"project not found"})),
+            )
+                .into_response()
+        }
+    };
+    let inst = Institution::new(&db.conn);
+    match inst.create_task(
+        &pid,
+        &req.title,
+        req.owner_role.as_deref().unwrap_or("engineer"),
+        req.risk_tier.as_deref().unwrap_or("amber"),
+        req.request.as_deref().unwrap_or(&req.title),
+        "user",
+    ) {
+        Ok(task) => (StatusCode::OK, Json(json!({"ok":true,"task":task}))).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"ok":false,"error":e.to_string()})),
+        )
+            .into_response(),
+    }
+}
+
+async fn api_task_get(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    let db = state.db.lock().await;
+    let inst = Institution::new(&db.conn);
+    match inst.get_task(&id) {
+        Ok(task) => (StatusCode::OK, Json(json!({"ok":true,"task":task}))).into_response(),
+        Err(_) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({"ok":false,"error":"task not found"})),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct UpdateTaskReq {
+    status: String,
+}
+
+async fn api_task_update(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<UpdateTaskReq>,
+) -> Response {
+    let db = state.db.lock().await;
+    let inst = Institution::new(&db.conn);
+    match inst.update_task_status(&id, &req.status, "user") {
+        Ok(task) => (StatusCode::OK, Json(json!({"ok":true,"task":task}))).into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"ok":false,"error":e.to_string()})),
+        )
+            .into_response(),
+    }
+}
+
+async fn api_decisions_list(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    let db = state.db.lock().await;
+    let inst = Institution::new(&db.conn);
+    let pid = q
+        .get("project")
+        .and_then(|k| find_project_id(&db.conn, k).ok());
+    match inst.list_decisions(pid.as_deref()) {
+        Ok(decisions) => (
+            StatusCode::OK,
+            Json(json!({"ok":true,"decisions":decisions})),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"ok":false,"error":e.to_string()})),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct CreateDecisionReq {
+    project: String,
+    title: String,
+    #[serde(default)]
+    bullets: Vec<String>,
+    #[serde(default)]
+    approved_action: Option<String>,
+    #[serde(default)]
+    decided_by: Option<String>,
+}
+
+async fn api_decisions_create(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<CreateDecisionReq>,
+) -> Response {
+    let db = state.db.lock().await;
+    let pid = match find_project_id(&db.conn, &req.project) {
+        Ok(id) => id,
+        Err(_) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"ok":false,"error":"project not found"})),
+            )
+                .into_response()
+        }
+    };
+    let inst = Institution::new(&db.conn);
+    let bullets = if req.bullets.is_empty() {
+        vec![req.title.clone()]
+    } else {
+        req.bullets
+    };
+    match inst.create_decision(
+        &pid,
+        &req.title,
+        &bullets,
+        req.approved_action.as_deref(),
+        req.decided_by.as_deref().unwrap_or("master"),
+    ) {
+        Ok(d) => (StatusCode::OK, Json(json!({"ok":true,"decision":d}))).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"ok":false,"error":e.to_string()})),
+        )
+            .into_response(),
+    }
+}
+
+async fn api_approvals_list(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    let db = state.db.lock().await;
+    let inst = Institution::new(&db.conn);
+    let pid = q
+        .get("project")
+        .and_then(|k| find_project_id(&db.conn, k).ok());
+    match inst.list_approvals(pid.as_deref()) {
+        Ok(approvals) => (
+            StatusCode::OK,
+            Json(json!({"ok":true,"approvals":approvals})),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"ok":false,"error":e.to_string()})),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct CreateApprovalReq {
+    project: String,
+    action: String,
+    #[serde(default)]
+    thread_id: Option<String>,
+    #[serde(default)]
+    requester: Option<String>,
+    #[serde(default)]
+    risk_tier: Option<String>,
+    #[serde(default)]
+    note: Option<String>,
+}
+
+async fn api_approvals_create(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<CreateApprovalReq>,
+) -> Response {
+    let db = state.db.lock().await;
+    let pid = match find_project_id(&db.conn, &req.project) {
+        Ok(id) => id,
+        Err(_) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"ok":false,"error":"project not found"})),
+            )
+                .into_response()
+        }
+    };
+    let inst = Institution::new(&db.conn);
+    match inst.request_approval(
+        &pid,
+        req.thread_id.as_deref(),
+        req.requester.as_deref().unwrap_or("user"),
+        &req.action,
+        req.risk_tier.as_deref().unwrap_or("amber"),
+        req.note.as_deref(),
+    ) {
+        Ok(a) => (StatusCode::OK, Json(json!({"ok":true,"approval":a}))).into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"ok":false,"error":e.to_string()})),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct DecideApprovalReq {
+    approve: bool,
+    #[serde(default)]
+    approver: Option<String>,
+    #[serde(default)]
+    role: Option<String>,
+    #[serde(default)]
+    note: Option<String>,
+}
+
+async fn api_approval_decide(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<DecideApprovalReq>,
+) -> Response {
+    let db = state.db.lock().await;
+    let inst = Institution::new(&db.conn);
+    match inst.decide_approval(
+        &id,
+        req.approver.as_deref().unwrap_or("master"),
+        req.role.as_deref().or(Some("master")),
+        req.approve,
+        req.note.as_deref(),
+    ) {
+        Ok(a) => (StatusCode::OK, Json(json!({"ok":true,"approval":a}))).into_response(),
+        Err(e) => (
+            StatusCode::FORBIDDEN,
+            Json(json!({"ok":false,"error":e.to_string()})),
+        )
+            .into_response(),
+    }
+}
+
+async fn api_receipts(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    let db = state.db.lock().await;
+    let inst = Institution::new(&db.conn);
+    let pid = q
+        .get("project")
+        .and_then(|k| find_project_id(&db.conn, k).ok());
+    match inst.list_receipts(pid.as_deref()) {
+        Ok(receipts) => {
+            (StatusCode::OK, Json(json!({"ok":true,"receipts":receipts}))).into_response()
+        }
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"ok":false,"error":e.to_string()})),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct RebuildReq {
+    project: String,
+}
+
+async fn api_rebuild_projection(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<RebuildReq>,
+) -> Response {
+    let db = state.db.lock().await;
+    let pid = match find_project_id(&db.conn, &req.project) {
+        Ok(id) => id,
+        Err(_) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"ok":false,"error":"project not found"})),
+            )
+                .into_response()
+        }
+    };
+    let inst = Institution::new(&db.conn);
+    match inst.rebuild_projection(&pid) {
+        Ok(()) => (StatusCode::OK, Json(json!({"ok":true}))).into_response(),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({"ok":false,"error":e.to_string()})),

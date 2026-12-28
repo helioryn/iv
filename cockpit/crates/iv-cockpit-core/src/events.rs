@@ -13,6 +13,7 @@ pub struct Event {
     pub event_type: String,
     pub actor: String,
     pub payload_json: String,
+    pub receipt_refs: Vec<String>,
 }
 
 pub struct EventLog<'a> {
@@ -52,6 +53,7 @@ impl<'a> EventLog<'a> {
             event_type: et,
             actor: ev.actor.clone(),
             payload_json: payload,
+            receipt_refs: Vec::new(),
         })
     }
 
@@ -61,6 +63,17 @@ impl<'a> EventLog<'a> {
         event_type: &str,
         actor: &str,
         payload: serde_json::Value,
+    ) -> Result<Event> {
+        self.append_json_with_receipts(thread_id, event_type, actor, payload, &[])
+    }
+
+    pub fn append_json_with_receipts(
+        &self,
+        thread_id: &str,
+        event_type: &str,
+        actor: &str,
+        payload: serde_json::Value,
+        receipt_refs: &[String],
     ) -> Result<Event> {
         let ev = NormalizedEvent {
             seq: 0,
@@ -73,14 +86,15 @@ impl<'a> EventLog<'a> {
         let id = Uuid::new_v4().to_string();
         let ts = ev.ts.to_rfc3339();
         let payload = serde_json::to_string(&scrub_payload(ev.payload.clone()))?;
+        let refs_json = serde_json::to_string(receipt_refs)?;
         let next_seq: i64 = self.conn.query_row(
             "SELECT COALESCE(MAX(seq),0)+1 FROM event WHERE thread_id=?1",
             [thread_id],
             |r| r.get(0),
         )?;
         self.conn.execute(
-            "INSERT INTO event (id,thread_id,session_id,seq,ts,event_type,actor,payload_json,parent_id) VALUES (?1,?2,NULL,?3,?4,?5,?6,?7,NULL)",
-            params![id, thread_id, next_seq, ts, event_type, actor, payload],
+            "INSERT INTO event (id,thread_id,session_id,seq,ts,event_type,actor,payload_json,parent_id,receipt_refs) VALUES (?1,?2,NULL,?3,?4,?5,?6,?7,NULL,?8)",
+            params![id, thread_id, next_seq, ts, event_type, actor, payload, refs_json],
         )?;
         Ok(Event {
             id,
@@ -91,12 +105,14 @@ impl<'a> EventLog<'a> {
             event_type: event_type.to_string(),
             actor: actor.to_string(),
             payload_json: payload,
+            receipt_refs: receipt_refs.to_vec(),
         })
     }
 
     pub fn list(&self, thread_id: &str) -> Result<Vec<Event>> {
-        let mut stmt = self.conn.prepare("SELECT id,thread_id,session_id,seq,ts,event_type,actor,payload_json FROM event WHERE thread_id=?1 ORDER BY seq")?;
+        let mut stmt = self.conn.prepare("SELECT id,thread_id,session_id,seq,ts,event_type,actor,payload_json,receipt_refs FROM event WHERE thread_id=?1 ORDER BY seq")?;
         let rows = stmt.query_map([thread_id], |r| {
+            let refs: Option<String> = r.get(8)?;
             Ok(Event {
                 id: r.get(0)?,
                 thread_id: r.get(1)?,
@@ -106,6 +122,10 @@ impl<'a> EventLog<'a> {
                 event_type: r.get(5)?,
                 actor: r.get(6)?,
                 payload_json: r.get(7)?,
+                receipt_refs: refs
+                    .as_deref()
+                    .and_then(|s| serde_json::from_str(s).ok())
+                    .unwrap_or_default(),
             })
         })?;
         let mut out = Vec::new();

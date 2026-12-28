@@ -11,6 +11,10 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
         "0002_policy_approval",
         include_str!("../../../migrations/0002_policy_approval.sql"),
     ),
+    (
+        "0003_institution",
+        include_str!("../../../migrations/0003_institution.sql"),
+    ),
 ];
 
 pub struct Database {
@@ -60,6 +64,7 @@ impl Database {
                 )?;
             }
         }
+        crate::roles::seed_roles(&self.conn)?;
         Ok(())
     }
 }
