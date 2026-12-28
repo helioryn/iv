@@ -3,12 +3,22 @@ use chrono::Utc;
 use rusqlite::{params, Connection};
 use uuid::Uuid;
 
+pub const HARD_BLOCKS: &[&str] = &[
+    "commit_default_branch",
+    "force_push",
+    "expose_secret",
+    "auto_merge",
+    "delete_dirty_worktree",
+    "push_default_branch",
+];
+
 #[derive(Debug, Clone)]
 pub struct PolicyDecision {
     pub id: String,
     pub allowed: bool,
     pub reason: String,
     pub risk_tier: String,
+    pub mode: String,
 }
 
 pub struct PolicyEngine<'a> {
@@ -16,6 +26,8 @@ pub struct PolicyEngine<'a> {
 }
 
 impl<'a> PolicyEngine<'a> {
+    /// Evaluate an action. Mode is resolved from the thread if thread_id is given,
+    /// otherwise defaults to "supervised".
     pub fn evaluate(
         &self,
         thread_id: Option<&str>,
@@ -23,24 +35,47 @@ impl<'a> PolicyEngine<'a> {
         action: &str,
         risk_tier: &str,
     ) -> Result<PolicyDecision> {
-        // Hard blocks (red): default-branch commit, force-push, secret exposure, auto-merge.
-        let blocked = matches!(
-            action,
-            "commit_default_branch" | "force_push" | "expose_secret" | "auto_merge"
-        );
-        let allowed = if blocked {
+        let mode = self
+            .mode_for_thread(thread_id)
+            .unwrap_or_else(|_| "supervised".to_string());
+        self.evaluate_with_mode(thread_id, project_id, action, risk_tier, &mode)
+    }
+
+    pub fn evaluate_with_mode(
+        &self,
+        thread_id: Option<&str>,
+        project_id: Option<&str>,
+        action: &str,
+        risk_tier: &str,
+        mode: &str,
+    ) -> Result<PolicyDecision> {
+        let mode = normalize_mode(mode);
+        // Hard blocks: never allowed in any mode.
+        let hard_blocked = HARD_BLOCKS.contains(&action);
+        let allowed = if hard_blocked {
             false
         } else {
-            // green allowed, amber denied by default (needs approval), red denied
-            risk_tier == "green"
+            match risk_tier {
+                "red" => false,
+                "amber" => mode == "full_access",
+                "green" => true,
+                _ => false,
+            }
         };
-        let reason = if blocked {
+        // Plan-only: deny mutating (amber) already; also deny green edits?
+        // Plan-only denies all policy-gated actions regardless.
+        let allowed = if mode == "plan_only" { false } else { allowed };
+        // Red actions never allowed.
+        let allowed = if risk_tier == "red" { false } else { allowed };
+
+        let reason = if hard_blocked {
             format!("hard block: {}", action)
         } else if allowed {
             "allowed by policy".to_string()
         } else {
             "requires approval / denied".to_string()
         };
+
         let id = Uuid::new_v4().to_string();
         let now = Utc::now().to_rfc3339();
         self.conn.execute(
@@ -52,6 +87,89 @@ impl<'a> PolicyEngine<'a> {
             allowed,
             reason,
             risk_tier: risk_tier.to_string(),
+            mode,
         })
     }
+
+    pub fn mode_for_thread(&self, thread_id: Option<&str>) -> Result<String> {
+        if let Some(tid) = thread_id {
+            let m: String = self
+                .conn
+                .query_row(
+                    "SELECT permission_mode FROM thread WHERE id=?1",
+                    [tid],
+                    |r| r.get(0),
+                )
+                .unwrap_or_else(|_| "supervised".to_string());
+            Ok(m)
+        } else {
+            Ok("supervised".to_string())
+        }
+    }
+
+    /// Record an approval (owner/delegated) for a prior policy decision.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_approval(
+        &self,
+        decision_id: Option<&str>,
+        thread_id: Option<&str>,
+        project_id: Option<&str>,
+        requester: &str,
+        action: &str,
+        risk_tier: &str,
+        approver: &str,
+        note: Option<&str>,
+    ) -> Result<String> {
+        // Hard blocks cannot be approved.
+        if HARD_BLOCKS.contains(&action) || risk_tier == "red" {
+            anyhow::bail!("cannot approve hard-blocked/red action: {}", action);
+        }
+        let id = Uuid::new_v4().to_string();
+        let now = Utc::now().to_rfc3339();
+        self.conn.execute(
+            "INSERT INTO approval (id,decision_id,thread_id,project_id,requester,action,risk_tier,status,approver,decided_at,note) VALUES (?1,?2,?3,?4,?5,?6,?7,'approved',?8,?9,?10)",
+            params![id, decision_id, thread_id, project_id, requester, action, risk_tier, approver, now, note],
+        )?;
+        Ok(id)
+    }
+
+    pub fn record_audit(
+        &self,
+        thread_id: Option<&str>,
+        project_id: Option<&str>,
+        actor: &str,
+        action: &str,
+        outcome: &str,
+        detail: Option<&str>,
+    ) -> Result<()> {
+        let id = Uuid::new_v4().to_string();
+        let now = Utc::now().to_rfc3339();
+        self.conn.execute(
+            "INSERT INTO audit_event (id,thread_id,project_id,actor,action,outcome,detail,ts) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+            params![id, thread_id, project_id, actor, action, outcome, detail, now],
+        )?;
+        Ok(())
+    }
+}
+
+pub fn normalize_mode_pub(m: &str) -> String {
+    normalize_mode(m)
+}
+
+fn normalize_mode(m: &str) -> String {
+    match m {
+        "supervised" => "supervised".to_string(),
+        "auto_edit" | "auto-edit" | "autoaccept" | "auto_accept" | "auto-accept" => {
+            "auto_edit".to_string()
+        }
+        "plan_only" | "plan-only" | "planonly" => "plan_only".to_string(),
+        "full_access" | "full-access" | "fullaccess" => "full_access".to_string(),
+        "auto" => "auto_edit".to_string(),
+        other => other.to_string(),
+    }
+}
+
+// Keep PolicyEngine usable with mode strings from adapter PermissionMode too.
+pub fn mode_from_permission_mode(pm: &str) -> String {
+    normalize_mode(pm)
 }

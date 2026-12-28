@@ -37,10 +37,27 @@ pub enum PermissionMode {
     Supervised,
     AutoAccept,
     Auto,
+    PlanOnly,
     FullAccess,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+impl std::str::FromStr for PermissionMode {
+    type Err = anyhow::Error;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let t = s.trim().to_lowercase().replace('-', "_");
+        match t.as_str() {
+            "supervised" => Ok(Self::Supervised),
+            "auto_accept" | "autoaccept" | "auto_edit" | "autoedit" | "auto-edit" => {
+                Ok(Self::AutoAccept)
+            }
+            "auto" => Ok(Self::Auto),
+            "plan_only" | "planonly" | "plan-only" => Ok(Self::PlanOnly),
+            "full_access" | "fullaccess" | "full-access" => Ok(Self::FullAccess),
+            _ => Err(anyhow::anyhow!("unknown permission mode: {}", s)),
+        }
+    }
+}
+
 pub struct PermissionRequest {
     pub request_id: String,
     pub action: String,
@@ -95,6 +112,7 @@ impl PermissionHook for DefaultPermissionHook {
                 req.risk_tier == "green"
             }
             PermissionMode::Auto => req.risk_tier != "amber",
+            PermissionMode::PlanOnly => false,
             PermissionMode::FullAccess => true,
         }
     }

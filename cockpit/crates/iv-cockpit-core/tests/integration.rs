@@ -106,3 +106,173 @@ fn policy_deny_path() {
         .unwrap();
     assert!(!d3.allowed);
 }
+
+#[test]
+fn worktree_status_diff_commit() {
+    let repo = TempDir::new().unwrap();
+    init_repo(repo.path());
+    let dest = repo.path().parent().unwrap().join("wt2");
+    WorktreeManager::create(repo.path(), &dest, "iv/test-branch2", "HEAD").unwrap();
+    // create unstaged file
+    std::fs::write(dest.join("a.txt"), "hello").unwrap();
+    let st = WorktreeManager::status(&dest).unwrap();
+    assert!(!st.staged.is_empty() || !st.unstaged.is_empty() || !st.untracked.is_empty());
+    assert!(
+        st.untracked.contains(&"a.txt".to_string())
+            || st.unstaged.iter().any(|f| f.path == "a.txt")
+    );
+
+    // stage it
+    std::process::Command::new("git")
+        .arg("-C")
+        .arg(&dest)
+        .args(["add", "a.txt"])
+        .status()
+        .unwrap();
+    let st2 = WorktreeManager::status(&dest).unwrap();
+    assert!(st2.staged.iter().any(|f| f.path == "a.txt"));
+
+    // diff unstaged empty after stage? staged diff present
+    let d = WorktreeManager::diff(&dest, true, None).unwrap();
+    assert!(d.contains("a.txt") || !d.is_empty());
+
+    // commit
+    let sha = WorktreeManager::commit(&dest, "add a").unwrap();
+    assert!(!sha.is_empty());
+    let st3 = WorktreeManager::status(&dest).unwrap();
+    assert!(st3.clean);
+
+    let _ = WorktreeManager::remove(repo.path(), &dest, true);
+}
+
+#[test]
+fn commit_refuses_default_branch() {
+    let repo = TempDir::new().unwrap();
+    init_repo(repo.path());
+    std::fs::write(repo.path().join("b.txt"), "x").unwrap();
+    std::process::Command::new("git")
+        .arg("-C")
+        .arg(repo.path())
+        .args(["add", "."])
+        .status()
+        .unwrap();
+    let res = WorktreeManager::commit(repo.path(), "on default");
+    assert!(res.is_err());
+    assert!(res.unwrap_err().to_string().contains("default branch"));
+}
+
+#[test]
+fn push_refuses_force_and_default() {
+    // force refusal
+    let repo = TempDir::new().unwrap();
+    init_repo(repo.path());
+    let res = WorktreeManager::push(repo.path(), Some("origin"), None, true);
+    assert!(res.is_err());
+    assert!(res.unwrap_err().to_string().contains("force push"));
+
+    // default branch push refusal (no remote needed; branch check first)
+    let res2 = WorktreeManager::push(repo.path(), Some("origin"), None, false);
+    assert!(res2.is_err());
+    assert!(res2.unwrap_err().to_string().contains("default branch"));
+}
+
+#[test]
+fn gh_preflight_runs() {
+    let pf = WorktreeManager::gh_preflight();
+    // just ensure struct populated; available may be true/false depending env
+    let _ = pf.available;
+}
+
+#[test]
+fn pr_preflight_failure() {
+    let repo = TempDir::new().unwrap();
+    init_repo(repo.path());
+    let dest = repo.path().parent().unwrap().join("wt3");
+    WorktreeManager::create(repo.path(), &dest, "iv/test-branch3", "HEAD").unwrap();
+    // create_pr should fail (no remote / gh auth)
+    let res = WorktreeManager::create_pr(&dest, "title", "body");
+    assert!(res.is_err());
+    let _ = WorktreeManager::remove(repo.path(), &dest, true);
+}
+
+#[test]
+fn policy_modes_tiers() {
+    use iv_cockpit_core::PolicyEngine;
+    let db = Database::open_in_memory().unwrap();
+    // thread with mode
+    db.conn
+        .execute(
+            "INSERT INTO project (id,name,path,default_branch) VALUES ('p','p','/tmp','main')",
+            [],
+        )
+        .unwrap();
+    for (tid, mode) in [
+        ("ts", "supervised"),
+        ("ta", "auto_edit"),
+        ("tp", "plan_only"),
+        ("tf", "full_access"),
+    ] {
+        db.conn.execute(
+            "INSERT INTO thread (id,project_id,title,status,permission_mode,created_at,updated_at) VALUES (?1,'p','t','active',?2,'2020-01-01','2020-01-01')",
+            rusqlite::params![tid, mode],
+        ).unwrap();
+    }
+
+    // helper
+    let check = |tid: &str, action: &str, tier: &str| -> bool {
+        let pe = PolicyEngine { conn: &db.conn };
+        pe.evaluate(Some(tid), Some("p"), action, tier)
+            .unwrap()
+            .allowed
+    };
+
+    // green allowed in all modes
+    for tid in ["ts", "ta", "tp", "tf"] {
+        // plan_only denies all policy-gated, so green denied in plan_only
+        if tid == "tp" {
+            assert!(
+                !check(tid, "read", "green"),
+                "plan_only should deny even green"
+            );
+        } else {
+            assert!(check(tid, "read", "green"), "green allowed in {}", tid);
+        }
+    }
+    // amber allowed only full_access
+    for tid in ["ts", "ta", "tp"] {
+        assert!(!check(tid, "push", "amber"), "amber denied in {}", tid);
+    }
+    assert!(check("tf", "push", "amber"), "amber allowed in full_access");
+    // red always denied
+    for tid in ["ts", "ta", "tp", "tf"] {
+        assert!(!check(tid, "force_push", "red"), "red denied in {}", tid);
+    }
+    // hard blocks denied even full_access
+    assert!(!check("tf", "auto_merge", "red"));
+    assert!(!check("tf", "commit_default_branch", "red"));
+}
+
+#[test]
+fn normalize_and_approval() {
+    use iv_cockpit_core::PolicyEngine;
+    let db = Database::open_in_memory().unwrap();
+    let pe = PolicyEngine { conn: &db.conn };
+    // approval of amber ok
+    let aid = pe
+        .record_approval(
+            None,
+            None,
+            None,
+            "user",
+            "push",
+            "amber",
+            "owner",
+            Some("ok"),
+        )
+        .unwrap();
+    assert!(!aid.is_empty());
+    // approval of red/hard block fails
+    assert!(pe
+        .record_approval(None, None, None, "user", "auto_merge", "red", "owner", None)
+        .is_err());
+}

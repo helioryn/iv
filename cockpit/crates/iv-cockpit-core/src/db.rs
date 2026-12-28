@@ -2,10 +2,16 @@ use anyhow::Result;
 use rusqlite::{params, Connection};
 use std::path::Path;
 
-pub const MIGRATIONS: &[(&str, &str)] = &[(
-    "0001_init",
-    include_str!("../../../migrations/0001_init.sql"),
-)];
+pub const MIGRATIONS: &[(&str, &str)] = &[
+    (
+        "0001_init",
+        include_str!("../../../migrations/0001_init.sql"),
+    ),
+    (
+        "0002_policy_approval",
+        include_str!("../../../migrations/0002_policy_approval.sql"),
+    ),
+];
 
 pub struct Database {
     pub conn: Connection,

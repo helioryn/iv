@@ -81,4 +81,16 @@ impl Thread {
         )?;
         Ok(())
     }
+
+    pub fn set_permission_mode(conn: &Connection, id: &str, mode: &str) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        let n = conn.execute(
+            "UPDATE thread SET permission_mode=?1, updated_at=?2 WHERE id=?3",
+            params![mode, now, id],
+        )?;
+        if n == 0 {
+            anyhow::bail!("thread not found: {}", id);
+        }
+        Ok(())
+    }
 }
