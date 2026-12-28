@@ -1,0 +1,5 @@
+{"type":"system","subtype":"init","session_id":"sess-1","model":"claude-sonnet-4-5"}
+{"type":"assistant","message":{"content":[{"type":"text","text":"Hello from Claude"}]}}
+{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_1","name":"Bash","input":{"command":"ls -la"}}]}}
+{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_1","content":"README.md"}]}}
+{"type":"result","result":"done","usage":{"input_tokens":12,"output_tokens":4}}

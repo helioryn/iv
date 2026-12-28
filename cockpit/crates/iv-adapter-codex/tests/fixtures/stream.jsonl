@@ -1,0 +1,5 @@
+{"type":"thread.started","thread_id":"thr-1"}
+{"type":"turn.started"}
+{"type":"item.completed","item":{"id":"i1","type":"agent_message","text":"Hello from Codex"}}
+{"type":"item.completed","item":{"id":"i2","type":"command_execution","command":"ls","aggregated_output":"README.md","exit_code":0}}
+{"type":"turn.completed","usage":{"input_tokens":3,"output_tokens":7}}
