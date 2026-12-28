@@ -286,3 +286,31 @@ fn thread_drip_refuses_unsafe_iv_dirs() {
     assert!(d.run_with(&iv).is_err());
     assert!(!iv_dir.join("packs").exists());
 }
+
+#[test]
+fn old_packs_are_pruned() {
+    use iv_cockpit_core::drip::MAX_PACKS;
+    let _guard = serial();
+    let f = fixture();
+    let iv = fake_iv(f.t.path());
+    let packs = f.wt.join(".iv/packs");
+    fs::create_dir_all(packs.join("unrelated")).unwrap();
+    let base = std::time::SystemTime::now() - Duration::from_secs(10_000);
+    let mut old = Vec::new();
+    for i in 0..MAX_PACKS + 3 {
+        let dir = packs.join(uuid::Uuid::new_v4().to_string());
+        fs::create_dir(&dir).unwrap();
+        fs::File::open(&dir)
+            .unwrap()
+            .set_modified(base + Duration::from_secs(i as u64))
+            .unwrap();
+        old.push(dir);
+    }
+    let d = ThreadDrip::for_thread(&f.db.conn, &f.thread.id, "q").unwrap();
+    d.run_with(&iv).unwrap();
+    assert!(packs.join(&d.run_id).is_dir());
+    assert!(packs.join("unrelated").is_dir());
+    assert_eq!(fs::read_dir(&packs).unwrap().count(), MAX_PACKS + 1);
+    assert!(old[..4].iter().all(|p| !p.exists()));
+    assert!(old[4..].iter().all(|p| p.exists()));
+}

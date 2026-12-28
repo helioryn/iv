@@ -579,3 +579,16 @@ fn snapshot_gate_checks_every_field() {
     ));
     assert_eq!(write_snapshot(&snap, &dir).unwrap(), Written::Ok);
 }
+
+#[test]
+fn snapshot_masks_secrets_hidden_by_control_bytes() {
+    let s = Src::empty();
+    s.write(
+        "work/notes/k.md",
+        "# keys\nctrlintro\npass\u{1}word: |\n  CTRLLEAK\n-----BEGIN PRI\u{2}VATE KEY-----\nPEMLEAK\n-----END PRIVATE KEY-----\n",
+    );
+    let r = drip(s.path(), "", "", "ctrlintro", 1200, false, false);
+    let json = snapshot_json(&snapshot(s.path(), &r.pack, true)).unwrap();
+    assert!(json.contains("ctrlintro"));
+    assert!(!json.contains("LEAK"));
+}

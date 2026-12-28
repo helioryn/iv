@@ -1,7 +1,7 @@
 # IV Phase 3 — cockpit + institution architecture & slice plan (T-20261226-211)
 
 Scoping document only. Owner approved the three IV phases (2026-12-26); Phase 1 (incremental index,
-`.iv-index.json`) and Phase 2 (Rust `iv-io-lens`: `watch`/`net`/`proc`) are delivered on `main`
+now `.iv/index.json`) and Phase 2 (Rust `iv-io-lens`: `watch`/`net`/`proc`) are delivered on `main`
 `32e3ae3`. Phase 3 is the standalone Rust-native studio: the cockpit (best of T3 Code) + the
 institution (best of Studio) around IV's context drip.
 
@@ -100,7 +100,7 @@ normalized to `message`/`tool_call`/`tool_result`/`permission_request`/`usage`/`
 
 - One git worktree per thread, created from the project default branch (or a user-chosen base):
   `$IV_HOME/worktrees/<project-id>/<thread-id>/`, branch `iv/<thread-id>-<slug>`. Keeping worktrees
-  out of the project checkout avoids polluting it; `.iv-index.json` stays where the drip puts
+  out of the project checkout avoids polluting it; `.iv/index.json` stays where the drip puts
   it (source root, excluded from git).
 - Operations via `git` CLI: add/remove worktree, status, diff (staged/unstaged/untracked),
   commit, push. PR via `gh pr create` only after the user asks (one-click = explicit click, never
@@ -168,15 +168,16 @@ filesystem rights. Document that limit honestly; never label worktree isolation 
   second memory implementation.
 - Do not port ingest/rank/sanitize/receipts into the daemon or UI. If a cockpit need appears,
   prefer calling the existing CLI/MCP contract.
-- `.iv-index.json` ownership stays with the drip service (per-source-root cache, excluded from
+- `.iv/index.json` ownership stays with the drip service (per-source-root cache, excluded from
   ingest). Cockpit features must never break the deterministic pack/recipe outputs.
 - **Drip source:** the cockpit drips from the project, using `project.source_root` when set and
   the project's canonical checkout otherwise. The thread worktree is where the harness runs and
   where the pack is stored, but it is not the source: the project holds the canonical records,
-  including uncommitted ones, and keeps a single `.iv-index.json` cache.
+  including uncommitted ones, and keeps a single `.iv/index.json` cache.
 - **Pack storage:** each thread creation and each session run writes its own pack to
   `<worktree>/.iv/packs/<run-id>/`, ignored by git through `.iv/.gitignore`. The `context.drip`
-  event stores worktree-relative paths, or `status: "failed"` with a short error.
+  event stores worktree-relative paths, or `status: "failed"` with a short error. The 20 most
+  recent packs per worktree are kept.
 
 ## 3. Data model sketch (proposal; SQLite + markdown)
 
@@ -210,7 +211,7 @@ $IV_HOME/ (default ~/.iv; 0700)
   events/                     # optional JSONL replay export
 project checkout/
   work/{ledger.md,decisions.md,tasks/,features/,knowledge/}   # existing-compatible records
-  .iv-index.json              # drip-owned incremental cache (excluded from git)
+  .iv/index.json              # drip-owned incremental cache (self-ignored by .iv/.gitignore)
 ```
 
 `events` is append-only. Clients never write SQLite directly; daemon mutations are transactional

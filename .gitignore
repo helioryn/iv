@@ -20,4 +20,4 @@ tmp/
 
 .DS_Store
 .iv-index.json
-.iv-index.json.tmp-*
+.iv/

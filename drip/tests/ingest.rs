@@ -630,3 +630,42 @@ fn question_ranking() {
         }
     }
 }
+
+#[test]
+fn every_reader_masks_multiline_secrets_before_splitting() {
+    use iv::collect::{
+        decision_facts, feature_facts, ledger_facts, markdown_facts, parse_task, repo_file_facts,
+        task_facts,
+    };
+    let pem = "-----BEGIN RSA PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,ABCD\n\nPEMBODYLEAK\n-----END RSA PRIVATE KEY-----\n";
+    let yaml = "password: |\n  first\n\n  YAMLBODYLEAK\n";
+    let bold = "- **Password:** |\n  first\n\n  BOLDBODYLEAK\n";
+    let ctrl = "pass\u{1}word: |\n  CTRLLEAK\n";
+    let secret = format!("{pem}\n{yaml}\n{bold}\n{ctrl}");
+    let doc = format!("# Title\n\n## Active\n{secret}\nafter text\n");
+    let batches = [
+        markdown_facts("a.md", &doc, "note", 0, false),
+        decision_facts(&doc, "work/decisions.md").1,
+        feature_facts("f.md", &doc),
+        task_facts(&parse_task("T-1.md", &doc)),
+        repo_file_facts("k.yaml", &format!("x: 1\n{pem}")),
+        repo_file_facts("k.yaml", yaml),
+        ledger_facts(
+            "## Active\n-----BEGIN PRIVATE KEY-----\n| T-1 | PEMBODYLEAK |\n-----END PRIVATE KEY-----\n| T-2 | kept |\n",
+            "work/ledger.md",
+        ),
+    ];
+    for (i, b) in batches.iter().enumerate() {
+        assert!(!b.facts.is_empty(), "reader {i}");
+        for f in &b.facts {
+            assert!(!f.text.contains("LEAK"), "reader {i}: {}", f.text);
+        }
+    }
+    let notes = markdown_facts("a.md", &doc, "note", 0, false);
+    let after = notes.facts.iter().find(|f| f.text == "after text").unwrap();
+    let line = doc.lines().position(|l| l == "after text").unwrap() as u64 + 1;
+    assert_eq!(after.receipt.line_start, line);
+    let ledger = &batches[6].facts;
+    assert_eq!(ledger.len(), 1);
+    assert_eq!(ledger[0].receipt.line_start, 5);
+}

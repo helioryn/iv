@@ -381,3 +381,33 @@ fn scrub_is_idempotent_and_safe_over_hostile_mixes() {
     }
     assert!(is_safe_output(&scrub("password=\"\\é")));
 }
+
+#[test]
+fn multiline_mask_ignores_control_bytes() {
+    use iv::sanitize::mask_multiline_secrets;
+    for raw in [
+        "pass\u{0}word: |\n  LEAKED\n",
+        "-----BEGIN PRI\u{7f}VATE KEY-----\nLEAKED\n-----END PRIVATE KEY-----\n",
+        "x\u{1}BEGIN PRIVATE KEY\nLEAKED\nEND PRIVATE KEY\n",
+    ] {
+        let out = mask_multiline_secrets(raw);
+        assert!(!out.contains("LEAKED"), "{out:?}");
+        assert_eq!(out.lines().count(), raw.lines().count());
+    }
+}
+
+#[test]
+fn nested_home_components_pass_the_gate() {
+    for raw in [
+        "/home/alice/home/x",
+        "/home/alice/Users/bob/home/y",
+        "/Users/a/home/b",
+        r"C:\Users\alice/home/x",
+        r"\\srv\Users\alice/Users/b/c",
+    ] {
+        let out = scrub(raw);
+        assert!(is_safe_output(&out), "{raw} -> {out}");
+        assert_eq!(scrub(&out), out);
+    }
+    assert_eq!(scrub("/home/alice/home/x/y"), "~/y");
+}

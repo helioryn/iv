@@ -26,7 +26,7 @@ Creating a thread (`iv-cockpit thread new` or the daemon API) and running one
 (`iv-cockpit thread run`) each write a pack to `<worktree>/.iv/packs/<run-id>/` and record a
 `context.drip` event. The drip source is the project's `--source-root` when given to
 `iv-cockpit project add`, otherwise the project path. `.iv/` is kept out of git by its own
-`.gitignore`.
+`.gitignore`, and only the 20 most recent packs per worktree are kept.
 
 ## P3-S2 loopback UI
 

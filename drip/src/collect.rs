@@ -1,6 +1,7 @@
 use crate::fsutil::{lstat_inside, read_regular};
-use crate::index::{stamp_of, Index, IndexEntry, CACHE_FILE};
+use crate::index::{stamp_of, Index, IndexEntry, LEGACY_CACHE_FILE};
 use crate::model::{drop_suffix, excerpt, Batch, Candidate, Receipt, SourceStatus};
+use crate::sanitize::mask_multiline_secrets;
 use crate::textutil::{basename, basename_no_md};
 use std::fs;
 use std::io::Read;
@@ -130,7 +131,7 @@ pub fn file_allowed(rel: &str) -> bool {
     if lower.contains("secret") || lower.contains("credential") || lower.contains("transcript") {
         return false;
     }
-    if lower == ".ds_store" || name == CACHE_FILE || rel.split('/').any(|c| c == ".iv") {
+    if lower == ".ds_store" || name == LEGACY_CACHE_FILE || rel.split('/').any(|c| c == ".iv") {
         return false;
     }
     if excluded_ext(&lower) {
@@ -383,6 +384,8 @@ pub fn markdown_facts(
     max_chunks: usize,
     skip_tables: bool,
 ) -> Batch {
+    let masked = mask_multiline_secrets(text);
+    let text = masked.as_str();
     let mut b = Batch::default();
     let cs = markdown_chunks(text, skip_tables);
     let limit = if max_chunks == 0 || max_chunks > cs.len() {
@@ -453,6 +456,8 @@ fn wanted_section(section: &str) -> bool {
 }
 
 pub fn ledger_facts(text: &str, path: &str) -> Batch {
+    let masked = mask_multiline_secrets(text);
+    let text = masked.as_str();
     let mut b = Batch::default();
     let mut section = String::new();
     for (i, line) in text.lines().enumerate() {
@@ -501,6 +506,8 @@ pub fn decision_facts(text: &str, path: &str) -> (usize, Batch) {
         line: u64,
         bullets: Vec<(String, u64)>,
     }
+    let masked = mask_multiline_secrets(text);
+    let text = masked.as_str();
     let mut entries = Vec::new();
     let mut in_entry = false;
     for (i, line) in text.lines().enumerate() {
@@ -562,6 +569,8 @@ pub fn decision_facts(text: &str, path: &str) -> (usize, Batch) {
 }
 
 pub fn parse_task(path: &str, text: &str) -> TaskDoc {
+    let masked = mask_multiline_secrets(text);
+    let text = masked.as_str();
     let mut title = String::new();
     let mut title_line = 1u64;
     let mut has_title = false;
@@ -670,6 +679,8 @@ pub fn task_facts(doc: &TaskDoc) -> Batch {
 }
 
 pub fn feature_facts(path: &str, text: &str) -> Batch {
+    let masked = mask_multiline_secrets(text);
+    let text = masked.as_str();
     let mut batch = Batch::default();
     for (i, line) in text.lines().enumerate() {
         let t = line.trim();
@@ -695,6 +706,8 @@ pub fn feature_facts(path: &str, text: &str) -> Batch {
 }
 
 pub fn repo_file_facts(rel: &str, text: &str) -> Batch {
+    let masked = mask_multiline_secrets(text);
+    let text = masked.as_str();
     let mut b = Batch::default();
     let mut picked = String::new();
     let mut first = 0u64;

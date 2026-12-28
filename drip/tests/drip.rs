@@ -175,7 +175,7 @@ fn snapshot_and_index_cache_are_written() {
         .unwrap();
     assert!(status.success());
     assert!(out.join("snapshot.json").exists());
-    assert!(src.join(".iv-index.json").exists());
+    assert!(src.join(".iv/index.json").exists());
     let first = fs::read_to_string(out.join("context-pack.json")).unwrap();
     let status = Command::new(bin)
         .args([

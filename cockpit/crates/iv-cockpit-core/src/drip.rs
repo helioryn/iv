@@ -12,6 +12,8 @@ use std::time::{Duration, Instant};
 
 pub const DEFAULT_BUDGET: u64 = 4000;
 pub const DRIP_TIMEOUT: Duration = Duration::from_secs(60);
+/// Number of per-run packs kept under a worktree's `.iv/packs/`.
+pub const MAX_PACKS: usize = 20;
 const IV_NAME: &str = if cfg!(windows) { "iv.exe" } else { "iv" };
 const OUTPUTS: [&str; 2] = ["context-pack.md", "context-pack.json"];
 
@@ -350,6 +352,9 @@ impl ThreadDrip {
                 },
             )
         })();
+        if result.is_ok() {
+            prune_packs(&packs, &self.run_id);
+        }
         if result.is_err() {
             if !packs_existed {
                 let _ = fs::remove_dir(&packs);
@@ -417,6 +422,32 @@ impl ThreadDrip {
             })
             .collect();
         words.join(" ").chars().take(240).collect()
+    }
+}
+
+/// Remove the oldest pack directories beyond `MAX_PACKS`. Only UUID-named real directories are
+/// considered, and the pack just written is always kept.
+fn prune_packs(packs: &Path, current: &str) {
+    let Ok(entries) = fs::read_dir(packs) else {
+        return;
+    };
+    let mut others: Vec<(std::time::SystemTime, PathBuf)> = entries
+        .filter_map(|e| e.ok())
+        .filter(|e| {
+            let name = e.file_name();
+            let name = name.to_string_lossy();
+            name != current && uuid::Uuid::parse_str(&name).is_ok()
+        })
+        .filter_map(|e| {
+            let meta = fs::symlink_metadata(e.path()).ok()?;
+            meta.file_type()
+                .is_dir()
+                .then(|| (meta.modified().unwrap_or(std::time::UNIX_EPOCH), e.path()))
+        })
+        .collect();
+    others.sort_unstable_by(|a, b| b.cmp(a));
+    for (_, dir) in others.into_iter().skip(MAX_PACKS - 1) {
+        let _ = fs::remove_dir_all(dir);
     }
 }
 

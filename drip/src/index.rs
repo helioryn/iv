@@ -1,4 +1,4 @@
-//! Incremental index cache for parsed facts (`.iv-index.json` at the source root).
+//! Incremental index cache for parsed facts (`.iv/index.json` under the source root).
 
 use crate::fsutil::{lstat_inside, read_regular, write_atomic};
 use crate::model::Candidate;
@@ -7,12 +7,15 @@ use crate::textutil::collapse_ws;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs::{self, Metadata, OpenOptions};
-use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::io::{self, Write};
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::UNIX_EPOCH;
 
-pub const CACHE_FILE: &str = ".iv-index.json";
+pub const CACHE_DIR: &str = ".iv";
+pub const CACHE_FILE: &str = ".iv/index.json";
+/// Cache file written by earlier versions. It is never read, written or deleted.
+pub const LEGACY_CACHE_FILE: &str = ".iv-index.json";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IndexEntry {
@@ -109,59 +112,32 @@ fn ignored(source: &Path, name: &str) -> bool {
     git(source, &["check-ignore", "-q", "--", name]).is_some_and(|o| o.status.success())
 }
 
-/// Make sure the cache (and its temporary sibling) is ignored by the enclosing repository,
-/// adding patterns to the repository's local `info/exclude` when needed. Returns false when
-/// the cache would be visible to git, in which case it is not written.
-pub fn ensure_git_ignored(source: &Path) -> bool {
-    if !inside_repo(source) {
-        return true;
-    }
-    let tmp_probe = format!("{CACHE_FILE}.tmp-0-0");
-    if ignored(source, CACHE_FILE) && ignored(source, &tmp_probe) {
-        return true;
-    }
-    let Some(out) = git(source, &["rev-parse", "--git-path", "info/exclude"]) else {
-        return false;
-    };
-    if !out.status.success() {
-        return false;
-    }
-    let rel = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if rel.is_empty() {
-        return false;
-    }
-    let exclude: PathBuf = source.join(rel);
-    if let Some(dir) = exclude.parent() {
-        if fs::create_dir_all(dir).is_err() {
-            return false;
+fn is_real_dir(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_dir())
+}
+
+/// Ensure `.iv/.gitignore` hides the cache from git. An existing file is left as is.
+fn ensure_git_ignored(source: &Path) -> bool {
+    let ignore = source.join(CACHE_DIR).join(".gitignore");
+    match fs::symlink_metadata(&ignore) {
+        Ok(m) if !m.file_type().is_file() => return false,
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            let created = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&ignore)
+                .and_then(|mut f| f.write_all(b"*\n"));
+            match created {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(_) => return false,
+            }
         }
+        Err(_) => return false,
     }
-    let existing = match fs::symlink_metadata(&exclude) {
-        Ok(m) if m.file_type().is_file() => fs::read_to_string(&exclude).unwrap_or_default(),
-        Ok(_) => return false,
-        Err(_) => String::new(),
-    };
-    let mut add = String::new();
-    for pattern in [CACHE_FILE.to_string(), format!("{CACHE_FILE}.tmp-*")] {
-        if !existing.lines().any(|l| l.trim() == pattern) {
-            add.push_str(&pattern);
-            add.push('\n');
-        }
-    }
-    if !add.is_empty() {
-        if !existing.is_empty() && !existing.ends_with('\n') {
-            add.insert(0, '\n');
-        }
-        let written = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&exclude)
-            .and_then(|mut f| f.write_all(add.as_bytes()));
-        if written.is_err() {
-            return false;
-        }
-    }
-    ignored(source, CACHE_FILE) && ignored(source, &tmp_probe)
+    !inside_repo(source)
+        || (ignored(source, CACHE_FILE) && ignored(source, &format!("{CACHE_FILE}.tmp-0-0")))
 }
 
 impl Index {
@@ -185,9 +161,31 @@ impl Index {
         self.entries.insert(entry.path.clone(), entry);
     }
 
-    /// Atomically write the cache. Refuses symlinks and skips repositories where the cache
-    /// cannot be kept out of git. Returns whether the cache is on disk.
+    /// Atomically write the cache into the self-ignoring `.iv/` directory. Refuses symlinks and
+    /// skips the write when the directory is not writable or git would see the cache. Returns
+    /// whether the cache is on disk.
     pub fn save(&self, source: &Path) -> bool {
+        let dir = source.join(CACHE_DIR);
+        let created = match fs::symlink_metadata(&dir) {
+            Ok(_) => false,
+            Err(_) => match fs::create_dir(&dir) {
+                Ok(()) => true,
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => false,
+                Err(_) => return false,
+            },
+        };
+        if !is_real_dir(&dir) {
+            return false;
+        }
+        let saved = self.save_in(source);
+        if !saved && created {
+            let _ = fs::remove_file(dir.join(".gitignore"));
+            let _ = fs::remove_dir(&dir);
+        }
+        saved
+    }
+
+    fn save_in(&self, source: &Path) -> bool {
         let path = source.join(CACHE_FILE);
         if let Ok(m) = fs::symlink_metadata(&path) {
             if !m.file_type().is_file() {

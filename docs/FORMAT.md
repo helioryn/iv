@@ -311,7 +311,7 @@ Missing/unreadable inputs are recorded as `SourceStatus` entries with state `ok`
 
 ## Incremental index (cache)
 
-`iv::collect::collect_local` keeps a per-file cache in `.iv-index.json` at the source root
+`iv::collect::collect_local` keeps a per-file cache in `.iv/index.json` under the source root
 (`drip/src/index.rs`): for each ingested file other than task files it stores the relative path,
 mtime (from `lstat`), size, drop counters, reader metadata, chunk limit and the parsed facts. On a run, a file whose mtime and size match its cache entry reuses the cached
 facts instead of being re-read/re-parsed; changed files are re-parsed and the cache is
@@ -319,8 +319,9 @@ updated; entries for deleted files are dropped. A missing or corrupt cache trigg
 full rebuild with no error. A cached entry is reused only if its reader could have produced it:
 matching path and kind, valid receipts for that file, bounded counters, and fact text that is
 already scrubbed. Otherwise the file is re-parsed. The cache is written atomically through a
-sibling temporary file and is never written through a symlink. The cache file is excluded from
-ingest. Two runs on
+sibling temporary file and is never written through a symlink. If the source root is not
+writable, the drip runs without a cache. The cache file is excluded from ingest, and so is any
+legacy `.iv-index.json` left by earlier versions; that file is neither read nor deleted. Two runs on
 unchanged inputs produce byte-identical output. A reader candidate that cannot be
 kept (invalid receipt or empty excerpt) is **never dropped silently**: drops are counted per
 source, reported in the source status detail as `, N dropped (invalid receipt | empty excerpt)`
@@ -329,15 +330,15 @@ source yields an empty pack with a note.
 
 ### Keeping IV files out of git
 
-IV never edits a project's tracked `.gitignore`.
+IV stores its own files in a `.iv/` directory and never edits a project's tracked `.gitignore` or
+its git configuration. `.iv/.gitignore` contains `*`, which ignores that directory's contents
+including itself.
 
-- **`.iv-index.json`:** when the source root is inside a git repository and the cache is not
-  already ignored, `iv` appends `.iv-index.json` and `.iv-index.json.tmp-*` to the repository's
-  local `info/exclude` file (shared by all worktrees of that repository). If the cache still would
-  not be ignored, for example because a `.gitignore` re-includes it, the cache is not written.
-- **`.iv/`:** the cockpit stores each thread's context packs under `<worktree>/.iv/packs/<run-id>/`
-  and creates `.iv/.gitignore` containing `*`, which ignores that directory's contents including
-  itself. If git would still see the packs, the cockpit refuses to store them.
+- **`.iv/index.json`:** the drip cache. If git would still see it, the cache is not written.
+- **`.iv/packs/<run-id>/`:** the cockpit stores each thread run's context pack here in the thread
+  worktree. If git would still see the packs, the cockpit refuses to store them. Only the 20 most
+  recent packs per worktree are kept; older ones are deleted after a new pack is written, so an
+  older `context.drip` event may point to a pack that no longer exists.
 
 ## Receipts
 
@@ -475,7 +476,8 @@ Omitted: <N> (budget <a>, lower_score <b>, duplicate <c>, excluded_unnecessary <
 
 All emitted text (fact excerpts, reasons, notes, status details, JSON) is scrubbed:
 
-- `/home/<user>/…` and `/Users/<user>/…` become `~/…`; Windows home paths
+- `/home/<user>/…` and `/Users/<user>/…` become `~/…` (a directly following `home/<x>/` or
+  `Users/<x>/` component is dropped too); Windows home paths
   (`<drive>:\Users\<user>\…` — either separator style, any drive letter, `Users` in any case,
   including the JSON-escaped doubled-backslash form) become `~/…` the same way; UNC home
   paths (`\\<server>\Users\<user>\…` or the `//<server>/Users/<user>/…` form, either
@@ -514,10 +516,12 @@ All emitted text (fact excerpts, reasons, notes, status details, JSON) is scrubb
   `maybe`, `on`, `off`, `auto`, `default`, `enabled`, `disabled`, `required`, `optional`, `na`,
   `n/a`) are not treated as credentials (so `secret: not really?` and `auth: ok` stay intact).
   YAML block scalars (`|` / `>`) and indented key continuations redact the following more-indented
-  lines until dedent (so `PASSWORD: |` bodies are covered) when the scrubber sees real newlines;
-  note that markdown chunks join lines with spaces before scrubbing, so in a drip pack a header-key
-  or block-scalar match can extend to the end of that joined chunk (secrets are still removed, and
-  extra prose in the same chunk may be redacted with them). Keys that are actual file references
+  lines until dedent (so `PASSWORD: |` bodies are covered). Every reader strips control bytes and
+  masks PEM bodies and these multiline values line by line before splitting the file, so a blank
+  line inside them cannot expose their contents and receipt line numbers stay the same. Markdown
+  chunks join lines with spaces before scrubbing, so a header-key match can extend to the end of
+  that joined chunk (secrets are still removed, and extra prose in the same chunk may be redacted
+  with them). Keys that are actual file references
   (containing `/` or `\`, or ending in a known source extension after the last dot: `.md`,
   `.json`, `.jsonc`, `.txt`, `.yml`, `.yaml`, `.toml`, `.js`, `.ts`, `.mjs`, `.cjs`, `.jsx`,
   `.tsx`, `.py`, `.sh`, `.conf`, `.ini`, `.xml`, `.sql`, `.html`, `.css`, `.blood`, `.plist`,

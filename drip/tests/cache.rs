@@ -1,7 +1,7 @@
 mod common;
 use common::*;
 use iv::collect::{collect_local, Collected};
-use iv::index::{stamp, Index, IndexEntry, CACHE_FILE};
+use iv::index::{stamp, Index, IndexEntry, CACHE_DIR, CACHE_FILE, LEGACY_CACHE_FILE};
 use iv::model::{Candidate, Receipt};
 use std::fs;
 
@@ -43,6 +43,7 @@ fn tamper(s: &Src, rel: &str, f: impl FnOnce(&mut IndexEntry)) {
 fn load_save_round_trip() {
     let s = seed();
     assert!(Index::try_load(&s.root).is_none());
+    fs::create_dir(s.root.join(CACHE_DIR)).unwrap();
     fs::write(s.root.join(CACHE_FILE), "{not json at all").unwrap();
     assert!(Index::try_load(&s.root).is_none());
     let mut idx = Index::default();
@@ -68,7 +69,7 @@ fn load_save_round_trip() {
     assert!(idx.hit("missing.md", (123456789, 42)).is_none());
     assert!(stamp(&s.root, ALPHA).unwrap().1 > 0);
     assert!(stamp(&s.root, "missing.md").is_none());
-    let leftovers = fs::read_dir(&s.root)
+    let leftovers = fs::read_dir(s.root.join(CACHE_DIR))
         .unwrap()
         .filter(|e| {
             e.as_ref()
@@ -199,10 +200,12 @@ fn planted_cache_entries_are_rejected() {
 #[cfg(unix)]
 #[test]
 fn symlinked_cache_is_not_followed() {
+    use std::os::unix::fs::symlink;
     let s = seed();
     let target = s.out("victim.txt");
     fs::write(&target, "keep me").unwrap();
-    std::os::unix::fs::symlink(&target, s.root.join(CACHE_FILE)).unwrap();
+    fs::create_dir(s.root.join(CACHE_DIR)).unwrap();
+    symlink(&target, s.root.join(CACHE_FILE)).unwrap();
     let c = collect(&s);
     assert!(has(&c, "Alpha original content"));
     assert_eq!(fs::read_to_string(&target).unwrap(), "keep me");
@@ -210,6 +213,13 @@ fn symlinked_cache_is_not_followed() {
         .unwrap()
         .file_type()
         .is_symlink());
+
+    let s = seed();
+    let elsewhere = s.out("elsewhere");
+    fs::create_dir(&elsewhere).unwrap();
+    symlink(&elsewhere, s.root.join(CACHE_DIR)).unwrap();
+    assert!(has(&collect(&s), "Alpha original content"));
+    assert_eq!(fs::read_dir(&elsewhere).unwrap().count(), 0);
 }
 
 #[test]
@@ -218,14 +228,16 @@ fn cache_stays_out_of_git_status() {
     git(&s.root, &["init", "-q"]);
     git(&s.root, &["add", "-A"]);
     git(&s.root, &["commit", "-qm", "init"]);
+    let exclude = s.root.join(".git/info/exclude");
+    let before = fs::read(&exclude).unwrap();
     collect(&s);
     assert!(s.root.join(CACHE_FILE).exists());
+    assert_eq!(fs::read(&exclude).unwrap(), before);
     assert_eq!(git(&s.root, &["status", "--porcelain"]), "");
     assert!(!s.root.join(".gitignore").exists());
     git(&s.root, &["add", "-A"]);
-    assert!(!git(&s.root, &["ls-files"]).contains(CACHE_FILE));
+    assert!(!git(&s.root, &["ls-files"]).contains(CACHE_DIR));
 
-    // A linked worktree shares the exclusion.
     let wt = s.out("wt");
     git(&s.root, &["worktree", "add", "-q", &wt]);
     collect_local(&wt, "");
@@ -237,8 +249,38 @@ fn cache_stays_out_of_git_status() {
 #[test]
 fn cache_is_skipped_when_it_cannot_be_ignored() {
     let s = seed();
-    s.write(".gitignore", "!.iv-index.json\n");
+    s.write(".iv/.gitignore", "nothing\n");
     git(&s.root, &["init", "-q"]);
-    collect(&s);
+    assert!(has(&collect(&s), "Alpha original content"));
     assert!(!s.root.join(CACHE_FILE).exists());
+    assert_eq!(
+        fs::read_to_string(s.root.join(".iv/.gitignore")).unwrap(),
+        "nothing\n"
+    );
+}
+
+#[test]
+fn legacy_cache_is_left_alone() {
+    let s = seed();
+    s.write(LEGACY_CACHE_FILE, "{\"legacy\": \"legacycontent\"}\n");
+    let c = collect(&s);
+    assert!(!has(&c, "legacycontent"));
+    assert_eq!(
+        fs::read_to_string(s.root.join(LEGACY_CACHE_FILE)).unwrap(),
+        "{\"legacy\": \"legacycontent\"}\n"
+    );
+    assert!(s.root.join(CACHE_FILE).exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn read_only_source_works_without_cache() {
+    use std::os::unix::fs::PermissionsExt;
+    let s = seed();
+    fs::set_permissions(&s.root, fs::Permissions::from_mode(0o555)).unwrap();
+    let c = collect(&s);
+    let written = s.root.join(CACHE_DIR).exists();
+    fs::set_permissions(&s.root, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(has(&c, "Alpha original content"));
+    assert!(!written);
 }

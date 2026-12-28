@@ -142,8 +142,29 @@ fn scrub_home_paths(text: &str) -> String {
             // No trailing slash: keep the rest of the text instead of truncating it.
             None => &rest[after..],
         };
+        // `~/home/...` would read as another home path, so drop that component too.
+        while let Some(tail) = rest
+            .strip_prefix("home/")
+            .or_else(|| rest.strip_prefix("Users/"))
+        {
+            rest = match tail.find('/') {
+                Some(s) => &tail[s + 1..],
+                None => tail,
+            };
+        }
     }
     out.push_str(rest);
+    // Windows and UNC replacements can leave the same `~/home/...` shape.
+    while let Some(at) = ["~/home/", "~/Users/"]
+        .iter()
+        .filter_map(|p| out.find(p))
+        .min()
+    {
+        let tail_at = at + out[at + 2..].find('/').unwrap_or(0) + 3;
+        let tail = &out[tail_at..];
+        let cut = tail.find('/').map_or(tail_at, |s| tail_at + s + 1);
+        out.replace_range(at + 2..cut, "");
+    }
     out
 }
 
@@ -789,9 +810,7 @@ fn strip_control_bytes(text: &str) -> String {
         .collect()
 }
 
-/// Redact secrets that span several lines (PEM bodies, YAML block scalars and indented
-/// continuations) while keeping the line count, so per-line scrubbing cannot miss their bodies.
-pub fn mask_multiline_secrets(text: &str) -> String {
+fn multiline_spans(text: &str) -> Vec<(usize, usize)> {
     let mut spans: Vec<(usize, usize)> = Vec::new();
     let low = ascii_lower(text);
     let s = text.as_bytes();
@@ -809,17 +828,52 @@ pub fn mask_multiline_secrets(text: &str) -> String {
     }
     for (i, &b) in s.iter().enumerate() {
         if b == b'=' || b == b':' {
-            if let Some((start, end)) = assignment_end(text, i) {
+            for (start, end) in [assignment_end(text, i), bold_block_end(text, i)]
+                .into_iter()
+                .flatten()
+            {
                 if s[start..end].contains(&b'\n') {
                     spans.push((start, end));
                 }
             }
         }
     }
-    if spans.is_empty() {
-        return text.to_string();
-    }
     spans.sort_unstable();
+    spans
+}
+
+/// A markdown bold key (`**Password:** |`) followed by a block scalar or indented continuation.
+fn bold_block_end(text: &str, p: usize) -> Option<(usize, usize)> {
+    let s = text.as_bytes();
+    let after = text[p + 1..].strip_prefix("**")?;
+    let key_end = p;
+    let mut k = key_end;
+    while k > 0 && is_key_char(s[k - 1]) {
+        k -= 1;
+    }
+    if k == key_end || !text[..k].ends_with("**") || !sensitive_key(&ascii_lower(&text[k..key_end]))
+    {
+        return None;
+    }
+    let mut v = text.len() - after.len();
+    while v < s.len() && (s[v] == b' ' || s[v] == b'\t') {
+        v += 1;
+    }
+    if v >= s.len() || !matches!(s[v], b'\n' | b'\r' | b'|' | b'>') {
+        return None;
+    }
+    let line_start = s[..k]
+        .iter()
+        .rposition(|&c| c == b'\n')
+        .map_or(0, |i| i + 1);
+    let indent = s[line_start..]
+        .iter()
+        .take_while(|&&c| c == b' ' || c == b'\t')
+        .count();
+    Some((k - 2, block_scalar_end(s, v, indent)))
+}
+
+fn apply_mask(text: &str, spans: Vec<(usize, usize)>) -> String {
     let mut out = String::with_capacity(text.len());
     let mut seg = 0;
     for (start, end) in spans {
@@ -838,6 +892,34 @@ pub fn mask_multiline_secrets(text: &str) -> String {
     }
     out.push_str(&text[seg..]);
     out
+}
+
+fn is_control(c: char) -> bool {
+    let c = c as u32;
+    (c < 32 && c != 9 && c != 10 && c != 13) || c == 127
+}
+
+/// Strip control bytes and redact secrets that span several lines (PEM bodies, YAML block
+/// scalars and indented continuations) while keeping the line count, so readers that split or
+/// join lines cannot miss their bodies.
+pub fn mask_multiline_secrets(text: &str) -> String {
+    let mut base = text.to_string();
+    if text.chars().any(is_control) {
+        // A control byte may separate a marker from the text before it.
+        let spaced: String = text
+            .chars()
+            .map(|c| if is_control(c) { ' ' } else { c })
+            .collect();
+        // Control bytes are one byte wide, so the spans index the original text.
+        let spans = multiline_spans(&spaced);
+        base = strip_control_bytes(&apply_mask(text, spans));
+    }
+    let spans = multiline_spans(&base);
+    if spans.is_empty() {
+        base
+    } else {
+        apply_mask(&base, spans)
+    }
 }
 
 pub fn scrub(text: &str) -> String {

@@ -92,7 +92,7 @@ Existing recipe output stays byte-identical.
 
 ## Phase 1 — incremental index
 
-- **Merged** (2026-12-26, #13, #17) — `.iv-index.json` at the source root caches parsed facts per
+- **Merged** (2026-12-26, #13, #17) — a cache at the source root (now `.iv/index.json`) stores parsed facts per
   file. Only changed files are re-read, and a missing or corrupt cache triggers a full rebuild.
   See `docs/FORMAT.md` "Incremental index (cache)".
 
