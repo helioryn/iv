@@ -5,7 +5,7 @@ pub mod loopback;
 use anyhow::{Context, Result};
 use config::DesktopConfig;
 use daemon::DaemonSession;
-use loopback::require_loopback_url;
+use loopback::{navigation_allowed, require_loopback_url, token_init_script};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::thread;
@@ -29,16 +29,15 @@ fn run_app() -> Result<()> {
     let session = DaemonSession::start(&cfg)?;
     let ui_url = session.ui_url();
     require_loopback_url(&ui_url)?;
+    let origin = session.origin();
     let token = session.token.clone();
-    let init_script = format!(
-        "window.__IV_TOKEN__ = {};",
-        serde_json::to_string(&token).unwrap_or_else(|_| "\"\"".into())
-    );
+    let init_script = token_init_script(&origin, &token);
     daemon_slot()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .replace(session);
 
+    let allowed_origin = origin.clone();
     let built = tauri::Builder::default()
         .setup(move |app| {
             let parsed = ui_url
@@ -48,10 +47,7 @@ fn run_app() -> Result<()> {
                 .title("IV / The Drip")
                 .inner_size(1280.0, 840.0)
                 .initialization_script(&init_script)
-                .on_navigation(|url| {
-                    let s = url.as_str();
-                    s == "about:blank" || require_loopback_url(s).is_ok()
-                })
+                .on_navigation(move |url| navigation_allowed(url.as_str(), &allowed_origin))
                 .build()?;
             Ok(())
         })
@@ -83,8 +79,10 @@ fn shutdown_global_daemon() {
     if let Ok(mut guard) = daemon_slot().lock() {
         if let Some(mut session) = guard.take() {
             let _ = session.shutdown();
+            return;
         }
     }
+    daemon::kill_managed_child();
 }
 
 fn install_unix_signal_watch() {

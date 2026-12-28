@@ -72,3 +72,6 @@ cargo run -p iv-cockpit-desktop --locked
 
 See `docs/DESKTOP_PACKAGING.md` and `docs/REMOTE_ACCESS_PROPOSAL.md`. IV stays
 local-only until the owner approves a remote-access design.
+
+The current cockpit UI is a functional first layout. A flashy, modern visual
+redesign is recorded for a later slice and stays out of P3-S6.

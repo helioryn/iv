@@ -124,7 +124,16 @@ fn source_never_enables_updater_or_remote_bind() {
 
     let lib = std::fs::read_to_string(root.join("src/lib.rs")).unwrap();
     assert!(lib.contains("require_loopback_url"));
+    assert!(lib.contains("token_init_script"));
+    assert!(lib.contains("navigation_allowed"));
     assert!(!iv_cockpit_desktop::updater_enabled());
+
+    let caps = std::fs::read_to_string(root.join("capabilities/default.json")).unwrap();
+    assert!(caps.contains("\"permissions\": []"));
+    assert!(!caps.contains("core:default"));
+    assert!(!caps.contains("shell:"));
+    assert!(!caps.contains("http:"));
+    assert!(!caps.contains("fs:"));
 }
 
 #[test]

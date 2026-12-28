@@ -2,7 +2,7 @@ use anyhow::Result;
 use async_stream::stream;
 use axum::{
     extract::{Path as AxumPath, Query, State},
-    http::StatusCode,
+    http::{header, HeaderValue, StatusCode},
     middleware,
     response::{
         sse::{Event, KeepAlive, Sse},
@@ -126,18 +126,33 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         router = router.fallback_service(svc);
     }
 
-    router.layer(middleware::from_fn(origin_check))
+    router = router.layer(middleware::from_fn_with_state(state.clone(), origin_check));
+    router.layer(middleware::from_fn(csp_headers))
 }
 
-async fn origin_check(req: axum::extract::Request, next: middleware::Next) -> Response {
+async fn csp_headers(req: axum::extract::Request, next: middleware::Next) -> Response {
+    let mut res = next.run(req).await;
+    res.headers_mut().insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(
+            "default-src 'self'; connect-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'; font-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'",
+        ),
+    );
+    res
+}
+
+pub fn origin_allowed(origin: &str, port: u16) -> bool {
+    origin == format!("http://127.0.0.1:{port}") || origin == format!("http://localhost:{port}")
+}
+
+async fn origin_check(
+    State(state): State<Arc<AppState>>,
+    req: axum::extract::Request,
+    next: middleware::Next,
+) -> Response {
     if let Some(origin) = req.headers().get("origin") {
         let origin = origin.to_str().unwrap_or("");
-        // allow any loopback origin
-        let allowed = origin.starts_with("http://127.0.0.1:")
-            || origin.starts_with("http://localhost:")
-            || origin == "http://127.0.0.1"
-            || origin == "http://localhost";
-        if !allowed {
+        if !origin_allowed(origin, state.port) {
             return (StatusCode::FORBIDDEN, "bad origin").into_response();
         }
     }
@@ -1593,7 +1608,16 @@ fn url_decode(s: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::is_loopback_bind;
+    use super::{is_loopback_bind, origin_allowed};
+    #[test]
+    fn origin_pinned_to_daemon_port() {
+        assert!(origin_allowed("http://127.0.0.1:8787", 8787));
+        assert!(origin_allowed("http://localhost:8787", 8787));
+        assert!(!origin_allowed("http://127.0.0.1:9999", 8787));
+        assert!(!origin_allowed("http://localhost:9999", 8787));
+        assert!(!origin_allowed("https://example.com", 8787));
+        assert!(!origin_allowed("http://127.0.0.1:8787.evil", 8787));
+    }
     #[test]
     fn loopback_allowed() {
         assert!(is_loopback_bind("127.0.0.1"));

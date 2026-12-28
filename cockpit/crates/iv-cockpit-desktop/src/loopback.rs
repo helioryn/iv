@@ -49,6 +49,25 @@ pub fn loopback_origin(port: u16) -> String {
     format!("http://{LOOPBACK_HOST}:{port}")
 }
 
+/// Token injection and navigation stay on the managed daemon origin only.
+pub fn token_init_script(origin: &str, token: &str) -> String {
+    let origin_json = serde_json::to_string(origin).unwrap_or_else(|_| "\"\"".into());
+    let token_json = serde_json::to_string(token).unwrap_or_else(|_| "\"\"".into());
+    format!(
+        "if (window.location.origin === {origin_json}) {{ window.__IV_TOKEN__ = {token_json}; }}"
+    )
+}
+
+pub fn navigation_allowed(url: &str, allowed_origin: &str) -> bool {
+    if url == "about:blank" {
+        return true;
+    }
+    url == allowed_origin
+        || url.starts_with(&format!("{allowed_origin}/"))
+        || url.starts_with(&format!("{allowed_origin}?"))
+        || url.starts_with(&format!("{allowed_origin}#"))
+}
+
 // Minimal URL parser so the desktop crate does not pull a remote-capable HTTP client.
 mod url {
     pub struct Url {
@@ -131,5 +150,28 @@ mod tests {
         assert!(port > 0);
         let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, port)));
         assert!(listener.is_ok());
+    }
+
+    #[test]
+    fn token_script_is_origin_guarded() {
+        let script = token_init_script("http://127.0.0.1:8787", "abc-123");
+        assert!(script.contains("window.location.origin === \"http://127.0.0.1:8787\""));
+        assert!(script.contains("window.__IV_TOKEN__ = \"abc-123\""));
+        assert!(!script.contains("localhost"));
+    }
+
+    #[test]
+    fn navigation_stays_on_daemon_origin() {
+        let origin = "http://127.0.0.1:8787";
+        assert!(navigation_allowed("about:blank", origin));
+        assert!(navigation_allowed("http://127.0.0.1:8787/", origin));
+        assert!(navigation_allowed(
+            "http://127.0.0.1:8787/api/health",
+            origin
+        ));
+        assert!(!navigation_allowed("http://127.0.0.1:9999/", origin));
+        assert!(!navigation_allowed("http://localhost:8787/", origin));
+        assert!(!navigation_allowed("https://example.com/", origin));
+        assert!(!navigation_allowed("http://127.0.0.1:87870/", origin));
     }
 }

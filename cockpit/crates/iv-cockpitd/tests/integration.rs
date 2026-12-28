@@ -37,8 +37,13 @@ fn start_daemon(home: &std::path::Path, port: u16) -> (Child, String) {
         }
         thread::sleep(Duration::from_millis(50));
     }
-    // keep reader alive? drop; daemon continues
-    drop(reader);
+    // Keep draining stdout so a later daemon print cannot SIGPIPE the child.
+    thread::spawn(move || {
+        let mut line = String::new();
+        while reader.read_line(&mut line).unwrap_or(0) > 0 {
+            line.clear();
+        }
+    });
     for _ in 0..40 {
         if std::net::TcpStream::connect(format!("127.0.0.1:{}", port)).is_ok() {
             break;
@@ -106,6 +111,73 @@ fn loopback_bind_only() {
     assert!(
         resp.contains("200"),
         "expected 200 on loopback, got: {}",
+        resp
+    );
+    let _ = child.kill();
+}
+
+#[test]
+fn origin_and_csp_are_enforced() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut child, token) = start_daemon(tmp.path(), 18795);
+    let mut stream = std::net::TcpStream::connect("127.0.0.1:18795").unwrap();
+    stream
+        .write_all(
+            format!(
+                "GET /api/health HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: https://evil.example\r\nX-Cockpit-Token: {}\r\nConnection: close\r\n\r\n",
+                token.trim()
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+    let mut resp = String::new();
+    use std::io::Read;
+    stream.read_to_string(&mut resp).unwrap();
+    assert!(
+        resp.contains("403"),
+        "expected bad origin 403, got: {}",
+        resp
+    );
+
+    let mut stream = std::net::TcpStream::connect("127.0.0.1:18795").unwrap();
+    stream
+        .write_all(
+            format!(
+                "GET /api/health HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: http://127.0.0.1:18795\r\nX-Cockpit-Token: {}\r\nConnection: close\r\n\r\n",
+                token.trim()
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+    let mut resp = String::new();
+    stream.read_to_string(&mut resp).unwrap();
+    assert!(
+        resp.contains("200"),
+        "expected matching origin 200, got: {}",
+        resp
+    );
+    assert!(
+        resp.to_ascii_lowercase()
+            .contains("content-security-policy:"),
+        "expected CSP header, got: {}",
+        resp
+    );
+
+    let mut stream = std::net::TcpStream::connect("127.0.0.1:18795").unwrap();
+    stream
+        .write_all(
+            format!(
+                "GET /api/health HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: http://127.0.0.1:9\r\nX-Cockpit-Token: {}\r\nConnection: close\r\n\r\n",
+                token.trim()
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+    let mut resp = String::new();
+    stream.read_to_string(&mut resp).unwrap();
+    assert!(
+        resp.contains("403"),
+        "expected other loopback port origin 403, got: {}",
         resp
     );
     let _ = child.kill();

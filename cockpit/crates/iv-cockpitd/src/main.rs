@@ -69,5 +69,23 @@ async fn main() -> Result<()> {
     });
     println!("iv-cockpitd token: {}", token);
     println!("iv-cockpitd listening on http://127.0.0.1:{}", cli.port);
+    watch_desktop_parent();
     run_server(state).await
+}
+
+fn watch_desktop_parent() {
+    if std::env::var_os("IV_COCKPITD_EXIT_ON_STDIN_CLOSE").is_none() {
+        return;
+    }
+    std::thread::spawn(|| {
+        use std::io::Read;
+        let mut stdin = std::io::stdin();
+        let mut buf = [0u8; 64];
+        loop {
+            match stdin.read(&mut buf) {
+                Ok(0) | Err(_) => std::process::exit(0),
+                Ok(_) => {}
+            }
+        }
+    });
 }

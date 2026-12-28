@@ -3,7 +3,8 @@ use crate::loopback::{loopback_origin, pick_loopback_port, require_loopback_host
 use anyhow::{anyhow, bail, Context, Result};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -11,11 +12,14 @@ use std::time::{Duration, Instant};
 const START_TIMEOUT: Duration = Duration::from_secs(8);
 const STOP_TIMEOUT: Duration = Duration::from_secs(3);
 
+static MANAGED_PID: AtomicU32 = AtomicU32::new(0);
+
 pub struct DaemonSession {
     pub port: u16,
     pub token: String,
     pub bind_host: String,
     child: Child,
+    stdin: Option<ChildStdin>,
 }
 
 impl DaemonSession {
@@ -35,13 +39,16 @@ impl DaemonSession {
             .arg(port.to_string())
             .arg("--ui-dir")
             .arg(&cfg.ui_dir)
-            .stdin(Stdio::null())
+            .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+            .stderr(Stdio::piped())
+            .env("IV_COCKPITD_EXIT_ON_STDIN_CLOSE", "1");
         set_parent_death_signal(&mut cmd);
         let mut child = cmd
             .spawn()
             .with_context(|| format!("spawn {}", cfg.daemon_bin.display()))?;
+        MANAGED_PID.store(child.id(), Ordering::SeqCst);
+        let stdin = child.stdin.take();
 
         let stdout = child
             .stdout
@@ -62,6 +69,7 @@ impl DaemonSession {
             Err(e) => {
                 let _ = child.kill();
                 let _ = child.wait();
+                MANAGED_PID.store(0, Ordering::SeqCst);
                 return Err(e);
             }
         };
@@ -71,6 +79,7 @@ impl DaemonSession {
             token,
             bind_host: LOOPBACK_HOST.to_string(),
             child,
+            stdin,
         };
         if let Err(e) = session.wait_until_healthy() {
             let _ = session.shutdown();
@@ -101,19 +110,24 @@ impl DaemonSession {
     }
 
     pub fn shutdown(&mut self) -> Result<()> {
+        // Closing the pipe asks the daemon to exit even if SIGTERM is missed.
+        self.stdin.take();
         if self.child.try_wait()?.is_some() {
+            MANAGED_PID.store(0, Ordering::SeqCst);
             return Ok(());
         }
         terminate_child(&mut self.child)?;
         let deadline = Instant::now() + STOP_TIMEOUT;
         while Instant::now() < deadline {
             if self.child.try_wait()?.is_some() {
+                MANAGED_PID.store(0, Ordering::SeqCst);
                 return Ok(());
             }
             thread::sleep(Duration::from_millis(40));
         }
         let _ = self.child.kill();
         let _ = self.child.wait();
+        MANAGED_PID.store(0, Ordering::SeqCst);
         Ok(())
     }
 
@@ -179,6 +193,21 @@ fn health_check(port: u16, token: &str) -> Result<()> {
         Ok(())
     } else {
         bail!("unexpected health response")
+    }
+}
+
+pub fn kill_managed_child() {
+    let pid = MANAGED_PID.swap(0, Ordering::SeqCst);
+    if pid == 0 {
+        return;
+    }
+    #[cfg(unix)]
+    unsafe {
+        libc::kill(pid as i32, libc::SIGTERM);
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
     }
 }
 
