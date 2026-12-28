@@ -14,17 +14,32 @@ pub struct Project {
 
 impl Project {
     pub fn add(conn: &Connection, name: &str, path: &str, default_branch: &str) -> Result<Self> {
+        Self::add_with_source(conn, name, path, default_branch, None)
+    }
+
+    /// Add a project, storing absolute paths. `source_root` is the drip `--source`; a relative
+    /// value is resolved against the project path.
+    pub fn add_with_source(
+        conn: &Connection,
+        name: &str,
+        path: &str,
+        default_branch: &str,
+        source_root: Option<&str>,
+    ) -> Result<Self> {
         let id = Uuid::new_v4().to_string();
+        let abs = std::path::absolute(path)?;
+        let source_root = source_root.map(|s| abs.join(s).to_string_lossy().into_owned());
+        let path = abs.to_string_lossy().into_owned();
         conn.execute(
-            "INSERT INTO project (id, name, path, default_branch) VALUES (?1,?2,?3,?4)",
-            params![id, name, path, default_branch],
+            "INSERT INTO project (id, name, path, default_branch, source_root) VALUES (?1,?2,?3,?4,?5)",
+            params![id, name, path, default_branch, source_root],
         )?;
         Ok(Self {
             id,
             name: name.to_string(),
-            path: path.to_string(),
+            path,
             default_branch: default_branch.to_string(),
-            source_root: None,
+            source_root,
         })
     }
 

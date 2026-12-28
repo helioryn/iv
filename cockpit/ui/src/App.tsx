@@ -1,5 +1,7 @@
 import React, { useEffect, useMemo, useState } from "react";
 import "./drip.css";
+import { RunPrompt, eventSummary } from "./RunPrompt";
+import { streamEvents } from "./stream";
 
 type Thread = {
   id: string;
@@ -18,6 +20,7 @@ type EventItem = {
   ts?: string;
   payload?: unknown;
   receipt_refs?: string[];
+  session_id?: string | null;
 };
 
 type FileChange = { path: string; code: string };
@@ -132,6 +135,24 @@ async function apiFetch(path: string, opts?: RequestInit) {
   return res.json();
 }
 
+function isSessionStart(payload: unknown): boolean {
+  try {
+    const value = typeof payload === "string" ? JSON.parse(payload) : payload;
+    return (value as any)?.kind === "session.start";
+  } catch {
+    return false;
+  }
+}
+
+function isChecksRefresh(payload: unknown): boolean {
+  try {
+    const value = typeof payload === "string" ? JSON.parse(payload) : payload;
+    return (value as any)?.checks_status !== undefined;
+  } catch {
+    return false;
+  }
+}
+
 export function App() {
   const [threads, setThreads] = useState<Thread[]>([]);
   const [selected, setSelected] = useState<string | null>(null);
@@ -216,40 +237,89 @@ export function App() {
     loadThreads();
     loadLive();
     loadInstitution();
-    const es = new EventSource(`${API}/live/events?token=${encodeURIComponent(token())}`);
-    es.onmessage = () => {
-      loadLive();
-      loadInstitution();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const close = streamEvents(
+      `${API}/live/events`,
+      token(),
+      () => {
+        clearTimeout(timer);
+        timer = setTimeout(() => {
+          loadLive().catch(() => {});
+          loadInstitution().catch(() => {});
+        }, 100);
+      },
+      (data) => data
+    );
+    return () => {
+      clearTimeout(timer);
+      close();
     };
-    return () => es.close();
   }, []);
 
   useEffect(() => {
     if (!selected) return;
     setEvents([]);
+    setSessionId("");
+    setStopResult(null);
+    let live = true;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const refreshRunning = () => {
+      clearTimeout(timer);
+      timer = setTimeout(() => {
+        fetch(`${API}/threads/${encodeURIComponent(selected)}/sessions`, {
+          headers: { Authorization: `Bearer ${token()}` },
+        })
+          .then((res) => res.json())
+          .then((data) => {
+            if (live && typeof data.running === "string") setSessionId(data.running);
+          })
+          .catch(() => {});
+      }, 50);
+    };
+    refreshRunning();
+    let refresh: ReturnType<typeof setTimeout> | undefined;
+    let gateChanged = false;
+    const refreshThread = (ev: EventItem) => {
+      // Readiness queries GitHub checks, so harness output does not trigger it.
+      if (!ev.session_id && !isChecksRefresh(ev.payload)) gateChanged = true;
+      clearTimeout(refresh);
+      refresh = setTimeout(() => {
+        loadLive().catch(() => {});
+        loadReplay(selected).catch(() => {});
+        if (gateChanged) loadReadiness(selected).catch(() => {});
+        gateChanged = false;
+      }, 100);
+    };
+    const close = streamEvents(`${API}/threads/${encodeURIComponent(selected)}/events`, token(), (data) => {
+      try {
+        const ev = JSON.parse(data) as EventItem;
+        setEvents((prev) => (ev.seq !== undefined && prev.some((x) => x.seq === ev.seq) ? prev : [...prev, ev]));
+        if (ev.session_id && isSessionStart(ev.payload)) refreshRunning();
+        refreshThread(ev);
+      } catch {
+        /* ignore */
+      }
+    });
+    return () => {
+      live = false;
+      clearTimeout(timer);
+      clearTimeout(refresh);
+      close();
+    };
+  }, [selected]);
+
+  useEffect(() => {
+    if (!selected) return;
     setStatus(null);
     setDiffText("");
     setReplay([]);
     setReadiness(null);
     const t = threads.find((x) => x.id === selected);
     if (t?.permission_mode) setMode(t.permission_mode);
-    loadStatus(selected);
-    loadDiff(selected, "unstaged");
-    loadReplay(selected);
-    loadReadiness(selected);
-    const es = new EventSource(`${API}/threads/${selected}/events?token=${encodeURIComponent(token())}`);
-    es.onmessage = (e) => {
-      try {
-        const ev = JSON.parse(e.data) as EventItem;
-        setEvents((prev) => (ev.seq !== undefined && prev.some((x) => x.seq === ev.seq) ? prev : [...prev, ev]));
-        loadLive();
-        loadReplay(selected);
-        loadReadiness(selected);
-      } catch {
-        /* ignore */
-      }
-    };
-    return () => es.close();
+    loadStatus(selected).catch(() => {});
+    loadDiff(selected, "unstaged").catch(() => {});
+    loadReplay(selected).catch(() => {});
+    loadReadiness(selected).catch(() => {});
   }, [selected, threads]);
 
   async function createThread(e: React.FormEvent) {
@@ -500,11 +570,14 @@ export function App() {
 
         {uiError && <div data-testid="ui-error" className="panel">{uiError}</div>}
 
+        {selected && <RunPrompt key={selected} threadId={selected} token={token} onStarted={setSessionId} />}
         <h3>Thread events</h3>
         <ul>
           {events.map((ev, i) => (
             <li key={i}>
-              {ev.type} {ev.actor}
+              {ev.type} {ev.actor}{" "}
+              {ev.session_id && <code title="session id" style={{ fontSize: 11 }}>{ev.session_id} </code>}
+              <span style={{ color: "#666" }}>{eventSummary(ev.payload)}</span>
               {ev.receipt_refs?.length ? ` · ${ev.receipt_refs.join(", ")}` : ""}
             </li>
           ))}

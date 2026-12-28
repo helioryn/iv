@@ -39,10 +39,13 @@ ever matters, delete the old file before regenerating instead of using `--force`
 ## Worked example
 
 [`examples/recipes/claude-code/CLAUDE.md`](../../examples/recipes/claude-code/CLAUDE.md)
-was generated from IV's fixture records with:
+was generated from a copy of IV's fixture records placed outside any git repository (so the
+enclosing repository's history is not ingested and the fixture tree stays untouched):
 
 ```sh
-iv pack --question "How does the context drip rank receipt-backed facts?" --budget 4000 --source fixtures/studio --out examples/recipes/claude-code/CLAUDE.md
+src="$(mktemp -d)/studio"
+cp -r fixtures/studio "$src"
+iv pack --question "How does the context drip rank receipt-backed facts?" --budget 4000 --source "$src" --out examples/recipes/claude-code/CLAUDE.md --force
 ```
 
 Full format and safety rules: [`docs/FORMAT.md`](../FORMAT.md) ("Recipes (S3)").

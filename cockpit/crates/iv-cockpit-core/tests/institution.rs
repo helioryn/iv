@@ -369,3 +369,20 @@ fn later_fail_closes_merge_gate_after_approve() {
     let _ = WorktreeManager::remove(repo.path(), &dest, true);
     let _ = WorktreeManager::remove(repo.path(), &review, true);
 }
+
+#[test]
+fn unchanged_checks_status_logs_once() {
+    let (_repo, db, pid) = setup_project();
+    let inst = Institution::new(&db.conn);
+    db.conn
+        .execute(
+            "INSERT INTO thread (id,project_id,title,status,worktree_path,branch,base_ref,permission_mode,role,author,created_at,updated_at) VALUES ('t-checks',?1,'checks','active','','iv/checks','main','supervised','engineer','alice','2020-01-01','2020-01-01')",
+            rusqlite::params![pid],
+        )
+        .unwrap();
+    assert_eq!(inst.refresh_checks_status("t-checks").unwrap(), "unknown");
+    let logged = inst.replay("t-checks").unwrap().len();
+    assert!(logged > 0);
+    inst.refresh_checks_status("t-checks").unwrap();
+    assert_eq!(inst.replay("t-checks").unwrap().len(), logged);
+}

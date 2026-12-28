@@ -1,4 +1,6 @@
 use anyhow::Result;
+use iv_adapter::control::SessionControl;
+use iv_adapter::process::run_harness;
 use iv_adapter::{Adapter, AdapterCapabilities, AdapterRun, NormalizedEvent, PermissionMode};
 use std::process::Command;
 
@@ -76,6 +78,29 @@ impl Adapter for OpenCodeAdapter {
             external_session_ref: format!("opencode-{}", std::process::id()),
             events,
             exit_code: output.status.code(),
+        })
+    }
+
+    fn start_controlled(
+        &self,
+        prompt: &str,
+        cwd: &std::path::Path,
+        _mode: PermissionMode,
+        control: &SessionControl,
+    ) -> Result<AdapterRun> {
+        let mut cmd = Command::new(&self.command);
+        cmd.arg("run").arg(prompt).current_dir(cwd);
+        run_harness("opencode", cmd, control, |line| {
+            let payload =
+                serde_json::from_str(line).unwrap_or_else(|_| serde_json::json!({"text": line}));
+            vec![NormalizedEvent {
+                seq: 0,
+                ts: chrono::Utc::now(),
+                event_type: iv_adapter::EventType::AssistantMessage,
+                actor: "opencode".to_string(),
+                payload,
+                parent_id: None,
+            }]
         })
     }
 }

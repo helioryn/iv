@@ -12,6 +12,7 @@ use axum::{
     Json, Router,
 };
 use futures::Stream;
+use iv_cockpit_core::drip::{record as record_drip, ThreadDrip};
 use iv_cockpit_core::policy::{is_canonical_mode, normalize_mode_pub, HARD_BLOCKS};
 use iv_cockpit_core::roles::{enforce_role_action, ROSTER};
 use iv_cockpit_core::{
@@ -26,6 +27,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::net::TcpListener;
 use tokio::sync::Mutex;
+
+mod launch;
+mod sessions;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -52,16 +56,63 @@ pub fn generate_token() -> String {
 }
 
 pub async fn run_server(state: Arc<AppState>) -> Result<()> {
-    let app = build_router(state.clone());
+    let codes = launch::LaunchCodes::default();
+    let sessions = sessions::Sessions::default_adapter();
+    let app = router_with(state.clone(), codes.clone(), sessions.clone());
 
     let host = "127.0.0.1";
     let addr: SocketAddr = format!("{}:{}", host, state.port).parse().unwrap();
     let listener = TcpListener::bind(addr).await?;
-    axum::serve(listener, app).await?;
+    {
+        let db = state.db.lock().await;
+        iv_cockpit_core::session::end_stale_sessions(&db.conn)?;
+    }
+    iv_adapter::process::install_signal_handlers();
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let mut usr1 = signal(SignalKind::user_defined1())?;
+        let codes = codes.clone();
+        let port = state.port;
+        tokio::spawn(async move {
+            while usr1.recv().await.is_some() {
+                codes.print(port);
+            }
+        });
+    }
+    codes.print(state.port);
+    let shutdown = async move {
+        while iv_adapter::process::shutdown_signal().is_none() {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        // Running sessions see the signal and stop their harness groups.
+        for _ in 0..200 {
+            if sessions.active() == 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    };
+    tokio::select! {
+        res = axum::serve(listener, app) => res?,
+        () = shutdown => {}
+    }
     Ok(())
 }
 
 pub fn build_router(state: Arc<AppState>) -> Router {
+    router_with(
+        state,
+        launch::LaunchCodes::default(),
+        sessions::Sessions::default_adapter(),
+    )
+}
+
+fn router_with(
+    state: Arc<AppState>,
+    codes: launch::LaunchCodes,
+    sessions: sessions::Sessions,
+) -> Router {
     let ui_dir = state.ui_dir.clone();
 
     let api = Router::new()
@@ -114,8 +165,17 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/receipts", get(api_receipts))
         .route("/api/records/rebuild", post(api_rebuild_projection))
         .route("/api/gh/preflight", get(api_gh_preflight))
-        .route("/api/sessions/{id}/stop", post(api_session_stop))
+        .route("/api/sessions/{id}/stop", post(sessions::stop))
+        .route(
+            "/api/threads/{id}/sessions",
+            get(sessions::current).post(sessions::start),
+        )
+        .layer(axum::Extension(sessions))
         .layer(middleware::from_fn_with_state(state.clone(), token_check))
+        .route(
+            "/api/launch",
+            post(launch::exchange).layer(axum::Extension(codes)),
+        )
         .with_state(state.clone());
 
     let mut router = api;
@@ -126,17 +186,43 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         router = router.fallback_service(svc);
     }
 
-    router.layer(middleware::from_fn(origin_check))
+    router
+        .layer(middleware::from_fn_with_state(state, origin_check))
+        .layer(middleware::from_fn(security_headers))
 }
 
-async fn origin_check(req: axum::extract::Request, next: middleware::Next) -> Response {
+async fn security_headers(req: axum::extract::Request, next: middleware::Next) -> Response {
+    use axum::http::{header, HeaderValue};
+    let mut res = next.run(req).await;
+    let h = res.headers_mut();
+    h.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(
+            "default-src 'self'; connect-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'",
+        ),
+    );
+    h.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    h.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    h.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    res
+}
+
+async fn origin_check(
+    State(state): State<Arc<AppState>>,
+    req: axum::extract::Request,
+    next: middleware::Next,
+) -> Response {
     if let Some(origin) = req.headers().get("origin") {
         let origin = origin.to_str().unwrap_or("");
-        // allow any loopback origin
-        let allowed = origin.starts_with("http://127.0.0.1:")
-            || origin.starts_with("http://localhost:")
-            || origin == "http://127.0.0.1"
-            || origin == "http://localhost";
+        let port = state.port;
+        let allowed = origin == format!("http://127.0.0.1:{port}")
+            || origin == format!("http://localhost:{port}");
         if !allowed {
             return (StatusCode::FORBIDDEN, "bad origin").into_response();
         }
@@ -178,16 +264,6 @@ fn check_token_request(req: &axum::extract::Request, expected: &str) -> bool {
         if let Ok(s) = t.to_str() {
             if s == expected {
                 return true;
-            }
-        }
-    }
-    // query
-    if let Some(q) = req.uri().query() {
-        for pair in q.split('&') {
-            if let Some((k, v)) = pair.split_once('=') {
-                if k == "token" && url_decode(v) == expected {
-                    return true;
-                }
             }
         }
     }
@@ -265,13 +341,30 @@ async fn api_threads_create(
         )
             .into_response();
     }
-    {
+    let drip = {
         let db = state.db.lock().await;
         let now = chrono::Utc::now().to_rfc3339();
         let _ = db.conn.execute(
             "INSERT INTO thread (id,project_id,title,status,worktree_path,branch,base_ref,permission_mode,role,author,created_at,updated_at) VALUES (?1,?2,?3,'active',?4,?5,?6,'supervised','engineer','user',?7,?7)",
             params![tid, pid, req.title, dest.to_string_lossy().to_string(), branch, base_ref, now],
         );
+        ThreadDrip::new(&db.conn, &pid, &dest, &req.title)
+    };
+    match drip {
+        Ok(drip) => {
+            let job = drip.clone();
+            let result = tokio::task::spawn_blocking(move || job.run())
+                .await
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("iv drip task failed")));
+            let db = state.db.lock().await;
+            if let Err(e) = record_drip(&db.conn, &tid, &drip, result) {
+                eprintln!(
+                    "iv context drip event not recorded: {}",
+                    drip.safe_error(&e)
+                );
+            }
+        }
+        Err(e) => eprintln!("iv context drip skipped: {e}"),
     }
     let resp = json!({"ok":true,"thread":{"id":tid,"title":req.title}});
     (StatusCode::OK, Json(resp)).into_response()
@@ -292,7 +385,7 @@ async fn api_thread_events_sse(
             };
             for ev in evs {
                 if ev.seq > last_seq {
-                    let data = json!({"seq":ev.seq,"ts":ev.ts,"type":ev.event_type,"actor":ev.actor,"payload":ev.payload_json,"receipt_refs":ev.receipt_refs});
+                    let data = json!({"seq":ev.seq,"ts":ev.ts,"type":ev.event_type,"actor":ev.actor,"payload":ev.payload_json,"receipt_refs":ev.receipt_refs,"session_id":ev.session_id});
                     yield Ok(Event::default().data(data.to_string()));
                     last_seq = ev.seq;
                 }
@@ -301,19 +394,6 @@ async fn api_thread_events_sse(
         }
     };
     Sse::new(stream).keep_alive(KeepAlive::default())
-}
-
-async fn api_session_stop(
-    State(state): State<Arc<AppState>>,
-    AxumPath(id): AxumPath<String>,
-) -> Json<serde_json::Value> {
-    let db = state.db.lock().await;
-    let _ = db.conn.execute(
-        "UPDATE session SET status='stopped', ended_at=?1 WHERE id=?2",
-        params![chrono::Utc::now().to_rfc3339(), id],
-    );
-    drop(db);
-    Json(json!({"ok":true}))
 }
 
 #[derive(Deserialize)]
@@ -557,6 +637,33 @@ async fn api_worktree_diff(
     }
 }
 
+/// Hold the thread's worktree for a git action, refusing while a session runs there.
+fn hold_worktree(
+    conn: &rusqlite::Connection,
+    id: &str,
+    ctx: &ThreadContext,
+    action: &str,
+) -> Result<Option<iv_cockpit_core::worktree::WorktreeLock>, Box<Response>> {
+    let held = iv_cockpit_core::session::end_stale_sessions(conn)
+        .and_then(|_| iv_cockpit_core::session::running_on(conn, id))
+        .and_then(|running| match running {
+            Some(_) => Err(anyhow::anyhow!("a session is running on this thread")),
+            None => iv_cockpit_core::worktree::WorktreeLock::acquire(Path::new(&ctx.worktree_path)),
+        });
+    held.map_err(|e| {
+        let msg = iv_adapter::redact_text(&e.to_string());
+        let _ = PolicyEngine { conn }.record_audit(
+            Some(id),
+            Some(&ctx.project_id),
+            "user",
+            action,
+            "denied",
+            Some(&msg),
+        );
+        Box::new((StatusCode::CONFLICT, Json(json!({"ok":false,"error":msg}))).into_response())
+    })
+}
+
 async fn api_commit(
     State(state): State<Arc<AppState>>,
     AxumPath(id): AxumPath<String>,
@@ -569,6 +676,7 @@ async fn api_commit(
         )
             .into_response();
     }
+    let _hold;
     let (wpath, default_branch, allowed, reason, decision_id) = {
         let db = state.db.lock().await;
         let ctx = match load_thread_context(&db.conn, &id) {
@@ -584,6 +692,10 @@ async fn api_commit(
         if let Some(resp) = deny_if_role_blocked(ctx.role.as_deref(), "commit") {
             return resp;
         }
+        _hold = match hold_worktree(&db.conn, &id, &ctx, "commit") {
+            Ok(h) => h,
+            Err(res) => return *res,
+        };
         let wt = PathBuf::from(&ctx.worktree_path);
         if let Ok(branch) = WorktreeManager::current_branch(&wt) {
             if branch == ctx.default_branch {
@@ -646,11 +758,13 @@ async fn api_commit(
         }
         Err(e) => {
             let msg = iv_adapter::redact_text(&e.to_string());
-            let status = if msg.contains("default branch") || msg.contains("secret") {
-                StatusCode::FORBIDDEN
-            } else {
-                StatusCode::INTERNAL_SERVER_ERROR
-            };
+            let status =
+                if msg.contains("default branch") || msg.contains("secret") || msg.contains(".iv/")
+                {
+                    StatusCode::FORBIDDEN
+                } else {
+                    StatusCode::INTERNAL_SERVER_ERROR
+                };
             (status, Json(json!({"ok":false,"error":msg}))).into_response()
         }
     }
@@ -695,6 +809,7 @@ async fn api_push(
         )
             .into_response();
     }
+    let _hold;
     let (wpath, default_branch, allowed, reason, decision_id) = {
         let db = state.db.lock().await;
         let ctx = match load_thread_context(&db.conn, &id) {
@@ -710,6 +825,10 @@ async fn api_push(
         if let Some(resp) = deny_if_role_blocked(ctx.role.as_deref(), "push") {
             return resp;
         }
+        _hold = match hold_worktree(&db.conn, &id, &ctx, "push") {
+            Ok(h) => h,
+            Err(res) => return *res,
+        };
         match authorize_confirmed_action(
             &db.conn,
             &id,
@@ -761,7 +880,10 @@ async fn api_push(
         }
         Err(e) => {
             let msg = iv_adapter::redact_text(&e.to_string());
-            let status = if msg.contains("force") || msg.contains("default branch") {
+            let status = if msg.contains("force")
+                || msg.contains("default branch")
+                || msg.contains(".iv/")
+            {
                 StatusCode::FORBIDDEN
             } else {
                 StatusCode::INTERNAL_SERVER_ERROR
@@ -811,6 +933,7 @@ async fn api_pr(
         )
             .into_response();
     }
+    let _hold;
     let (wpath, allowed, reason, decision_id) = {
         let db = state.db.lock().await;
         let ctx = match load_thread_context(&db.conn, &id) {
@@ -826,6 +949,10 @@ async fn api_pr(
         if let Some(resp) = deny_if_role_blocked(ctx.role.as_deref(), "pr") {
             return resp;
         }
+        _hold = match hold_worktree(&db.conn, &id, &ctx, "pr") {
+            Ok(h) => h,
+            Err(res) => return *res,
+        };
         match authorize_confirmed_action(&db.conn, &id, &ctx.project_id, "pr", &ctx.permission_mode)
         {
             Ok((allowed, reason, decision_id)) => (ctx.worktree_path, allowed, reason, decision_id),
@@ -1200,6 +1327,13 @@ async fn api_merge(
             .into_response();
     }
     let db = state.db.lock().await;
+    let _hold = match load_thread_context(&db.conn, &id) {
+        Some(ctx) => match hold_worktree(&db.conn, &id, &ctx, "merge") {
+            Ok(h) => h,
+            Err(res) => return *res,
+        },
+        None => None,
+    };
     let pe = PolicyEngine { conn: &db.conn };
     let _ = pe.evaluate(Some(&id), None, "auto_merge", "red");
     let inst = Institution::new(&db.conn);
@@ -1585,10 +1719,6 @@ fn slug(s: &str) -> String {
         .collect::<String>()
         .trim_matches('-')
         .to_string()
-}
-
-fn url_decode(s: &str) -> String {
-    s.replace("%20", " ")
 }
 
 #[cfg(test)]
