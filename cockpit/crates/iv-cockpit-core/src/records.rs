@@ -412,6 +412,38 @@ pub fn write_task(task: &TaskWrite) -> String {
     )
 }
 
+/// Update only the Status header so existing task sections and fields stay intact.
+pub fn set_task_status(text: &str, status: &str) -> String {
+    let mut found = false;
+    let mut lines: Vec<String> = text
+        .lines()
+        .map(|line| {
+            let trimmed = line.trim();
+            if !found && trimmed.starts_with("- **Status:**") {
+                found = true;
+                format!("- **Status:** {}", status)
+            } else {
+                line.to_string()
+            }
+        })
+        .collect();
+    if !found {
+        let insert_at = lines
+            .iter()
+            .position(|l| l.trim().starts_with("## "))
+            .unwrap_or(lines.len());
+        lines.insert(insert_at, format!("- **Status:** {}", status));
+        if insert_at > 0 && !lines[insert_at - 1].trim().is_empty() {
+            lines.insert(insert_at, String::new());
+        }
+    }
+    let mut out = lines.join("\n");
+    if !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out
+}
+
 pub fn task_field<'a>(doc: &'a TaskDoc, key: &str) -> Option<&'a str> {
     doc.fields
         .iter()
@@ -664,5 +696,17 @@ Build the fixture context drip: ingest real records, index facts with receipts, 
         assert_eq!(reparsed_ledger.rows.len(), ldoc2.rows.len());
         let reparsed_dec = parse_decisions(&decisions);
         assert_eq!(reparsed_dec[0].heading, dents[0].heading);
+    }
+
+    #[test]
+    fn status_update_preserves_extra_task_sections() {
+        let original = format!("{TASK}\n## Notes\n\nkeep this extra section\n");
+        let updated = set_task_status(&original, "review-ready");
+        assert!(updated.contains("- **Status:** review-ready"));
+        assert!(updated.contains("keep this extra section"));
+        assert!(updated.contains("## Request"));
+        let parsed = parse_task("work/tasks/T-20260115-001.md", &updated);
+        assert_eq!(task_field(&parsed, "Status"), Some("review-ready"));
+        assert!(parsed.sections.iter().any(|s| s.heading == "Notes"));
     }
 }

@@ -1140,22 +1140,16 @@ async fn api_review_list(
     }
 }
 
-#[derive(Deserialize)]
-struct ChecksReq {
-    status: String,
-}
-
 async fn api_set_checks(
     State(state): State<Arc<AppState>>,
     AxumPath(id): AxumPath<String>,
-    Json(req): Json<ChecksReq>,
 ) -> Response {
     let db = state.db.lock().await;
     let inst = Institution::new(&db.conn);
-    match inst.set_checks_status(&id, &req.status) {
-        Ok(()) => (
+    match inst.refresh_checks_status(&id) {
+        Ok(status) => (
             StatusCode::OK,
-            Json(json!({"ok":true,"checks_status":req.status})),
+            Json(json!({"ok":true,"checks_status":status})),
         )
             .into_response(),
         Err(e) => (
@@ -1172,6 +1166,7 @@ async fn api_merge_readiness(
 ) -> Response {
     let db = state.db.lock().await;
     let inst = Institution::new(&db.conn);
+    let _ = inst.refresh_checks_status(&id);
     match inst.merge_readiness(&id) {
         Ok(r) => (StatusCode::OK, Json(json!({"ok":true,"readiness":r}))).into_response(),
         Err(e) => (
@@ -1208,10 +1203,11 @@ async fn api_merge(
     let pe = PolicyEngine { conn: &db.conn };
     let _ = pe.evaluate(Some(&id), None, "auto_merge", "red");
     let inst = Institution::new(&db.conn);
+    let _ = inst.refresh_checks_status(&id);
     match inst.merge_thread(
         &id,
         req.actor.as_deref().unwrap_or("master"),
-        req.role.as_deref().or(Some("master")),
+        req.role.as_deref(),
         true,
     ) {
         Ok(url) => (StatusCode::OK, Json(json!({"ok":true,"url":url}))).into_response(),
@@ -1488,7 +1484,7 @@ async fn api_approval_decide(
     match inst.decide_approval(
         &id,
         req.approver.as_deref().unwrap_or("master"),
-        req.role.as_deref().or(Some("master")),
+        req.role.as_deref(),
         req.approve,
         req.note.as_deref(),
     ) {

@@ -1,6 +1,6 @@
 use crate::events::EventLog;
 use crate::records::{
-    self, append_decision, parse_decisions, parse_ledger, parse_task, task_field,
+    self, append_decision, parse_decisions, parse_ledger, parse_task, set_task_status, task_field,
     upsert_ledger_task, write_task, TaskWrite,
 };
 use crate::roles::{enforce_role_action, seed_roles, ROSTER};
@@ -168,6 +168,15 @@ impl<'a> Institution<'a> {
         Ok(path)
     }
 
+    fn project_name(&self, project_id: &str) -> Result<String> {
+        let name: String =
+            self.conn
+                .query_row("SELECT name FROM project WHERE id=?1", [project_id], |r| {
+                    r.get(0)
+                })?;
+        Ok(name)
+    }
+
     fn log_event(
         &self,
         project_id: &str,
@@ -303,6 +312,7 @@ impl<'a> Institution<'a> {
     ) -> Result<TaskRecord> {
         self.ensure_ready()?;
         let path = self.project_path(project_id)?;
+        let project_name = self.project_name(project_id)?;
         let root = PathBuf::from(&path);
         records::ensure_work_layout(&root)?;
         let date = Utc::now().format("%Y%m%d").to_string();
@@ -312,7 +322,7 @@ impl<'a> Institution<'a> {
         let write = TaskWrite {
             id: id.clone(),
             title: title.to_string(),
-            project: path.clone(),
+            project: project_name.clone(),
             risk_tier: risk_tier.to_string(),
             owner_role: owner_role.to_string(),
             created: created.clone(),
@@ -330,7 +340,7 @@ impl<'a> Institution<'a> {
             existing.as_deref(),
             &id,
             title,
-            "project",
+            &project_name,
             owner_role,
             "in progress",
             &created,
@@ -442,6 +452,7 @@ impl<'a> Institution<'a> {
     pub fn update_task_status(&self, id: &str, status: &str, actor: &str) -> Result<TaskRecord> {
         let task = self.get_task(id)?;
         let path = self.project_path(&task.project_id)?;
+        let project_name = self.project_name(&task.project_id)?;
         let root = PathBuf::from(&path);
         let now = Utc::now().to_rfc3339();
         let created = Utc::now().format("%Y-%m-%d").to_string();
@@ -453,55 +464,7 @@ impl<'a> Institution<'a> {
             let task_path = root.join(rel);
             if task_path.exists() {
                 let text = std::fs::read_to_string(&task_path)?;
-                let parsed = parse_task(rel, &text);
-                let write = TaskWrite {
-                    id: task.id.clone(),
-                    title: task.title.clone(),
-                    project: path.clone(),
-                    risk_tier: task.risk_tier.clone().unwrap_or_else(|| "amber".into()),
-                    owner_role: task.owner_role.clone().unwrap_or_else(|| "engineer".into()),
-                    created: task_field(&parsed, "Created")
-                        .unwrap_or(&created)
-                        .to_string(),
-                    status: status.to_string(),
-                    request: parsed
-                        .sections
-                        .iter()
-                        .find(|s| s.heading == "Request")
-                        .map(|s| {
-                            s.body
-                                .iter()
-                                .map(|b| b.text.clone())
-                                .collect::<Vec<_>>()
-                                .join("\n")
-                        })
-                        .unwrap_or_default(),
-                    scope: parsed
-                        .sections
-                        .iter()
-                        .find(|s| s.heading == "Scope")
-                        .map(|s| {
-                            s.body
-                                .iter()
-                                .map(|b| b.text.clone())
-                                .collect::<Vec<_>>()
-                                .join("\n")
-                        })
-                        .unwrap_or_default(),
-                    acceptance: parsed
-                        .sections
-                        .iter()
-                        .find(|s| s.heading == "Acceptance")
-                        .map(|s| {
-                            s.body
-                                .iter()
-                                .map(|b| b.text.clone())
-                                .collect::<Vec<_>>()
-                                .join("\n")
-                        })
-                        .unwrap_or_default(),
-                };
-                std::fs::write(&task_path, write_task(&write))?;
+                std::fs::write(&task_path, set_task_status(&text, status))?;
             }
         }
         let ledger_path = root.join("work/ledger.md");
@@ -510,7 +473,7 @@ impl<'a> Institution<'a> {
             existing.as_deref(),
             &task.id,
             &task.title,
-            "project",
+            &project_name,
             task.owner_role.as_deref().unwrap_or("engineer"),
             status,
             &created,
@@ -672,7 +635,10 @@ impl<'a> Institution<'a> {
         approve: bool,
         note: Option<&str>,
     ) -> Result<ApprovalRecord> {
-        enforce_role_action(role, "approve")?;
+        let Some(role) = role.map(str::trim).filter(|s| !s.is_empty()) else {
+            bail!("approval requires an explicit role that can approve");
+        };
+        enforce_role_action(Some(role), "approve")?;
         let current = self.get_approval(id)?;
         if current.status != "pending" {
             bail!("approval {} is already {}", id, current.status);
@@ -829,12 +795,22 @@ impl<'a> Institution<'a> {
         if !REVIEW_VERDICTS.contains(&verdict) {
             bail!("invalid verdict: {}", verdict);
         }
-        let (project_id, worktree, author): (String, Option<String>, Option<String>) =
-            self.conn.query_row(
-                "SELECT project_id, worktree_path, author FROM thread WHERE id=?1",
-                [thread_id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )?;
+        let (project_id, worktree, author, review_wt): (
+            String,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        ) = self.conn.query_row(
+            "SELECT project_id, worktree_path, author, review_worktree_path FROM thread WHERE id=?1",
+            [thread_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )?;
+        let Some(review_checkout) = review_wt.filter(|p| !p.is_empty()) else {
+            bail!("cannot review: start an isolated read-only review checkout first");
+        };
+        if !WorktreeManager::is_readonly_checkout(Path::new(&review_checkout)) {
+            bail!("cannot review: review checkout is not read-only");
+        }
         let current_sha = if let Some(wt) = worktree.as_deref() {
             WorktreeManager::head_sha(Path::new(wt)).unwrap_or_default()
         } else {
@@ -842,6 +818,14 @@ impl<'a> Institution<'a> {
         };
         if current_sha.is_empty() {
             bail!("cannot review: thread has no head sha");
+        }
+        let review_sha = WorktreeManager::head_sha(Path::new(&review_checkout)).unwrap_or_default();
+        if review_sha != current_sha {
+            bail!(
+                "review checkout sha {} does not match current head {}",
+                review_sha,
+                current_sha
+            );
         }
         if claimed_head_sha != current_sha {
             bail!(
@@ -928,6 +912,22 @@ impl<'a> Institution<'a> {
         Ok(out)
     }
 
+    /// Refresh checks from the thread PR. On lookup failure, store `unknown` so a stale green cannot linger.
+    pub fn refresh_checks_status(&self, thread_id: &str) -> Result<String> {
+        let worktree: Option<String> = self.conn.query_row(
+            "SELECT worktree_path FROM thread WHERE id=?1",
+            [thread_id],
+            |r| r.get(0),
+        )?;
+        let status = match worktree.as_deref() {
+            Some(wt) if !wt.is_empty() => WorktreeManager::pr_checks_status(Path::new(wt))
+                .unwrap_or_else(|_| "unknown".into()),
+            _ => "unknown".into(),
+        };
+        self.set_checks_status(thread_id, &status)?;
+        Ok(status)
+    }
+
     pub fn set_checks_status(&self, thread_id: &str, status: &str) -> Result<()> {
         let now = Utc::now().to_rfc3339();
         self.conn.execute(
@@ -982,11 +982,13 @@ impl<'a> Institution<'a> {
         let checks_status = checks.unwrap_or_else(|| "unknown".into());
         let checks_green = checks_status == "green" || checks_status == "success";
         let reviews = self.list_reviews(thread_id)?;
-        let review_ok = reviews.iter().any(|r| {
-            r.head_sha == head_sha
-                && r.independent_of_author
-                && (r.verdict == "approve" || r.verdict == "approve_with_notes")
-        });
+        // Latest independent verdict for the current head SHA wins. A later fail closes the gate.
+        let review_ok = reviews
+            .iter()
+            .rev()
+            .find(|r| r.head_sha == head_sha && r.independent_of_author)
+            .map(|r| r.verdict == "approve" || r.verdict == "approve_with_notes")
+            .unwrap_or(false);
         let mut reasons = Vec::new();
         if head_sha.is_empty() {
             reasons.push("missing head sha".into());
@@ -1022,7 +1024,10 @@ impl<'a> Institution<'a> {
         if !confirm {
             bail!("merge requires explicit confirmation");
         }
-        enforce_role_action(role.or(Some("master")), "merge")?;
+        let Some(role) = role.map(str::trim).filter(|s| !s.is_empty()) else {
+            bail!("merge requires an explicit master role");
+        };
+        enforce_role_action(Some(role), "merge")?;
         let ready = self.merge_readiness(thread_id)?;
         let project_id: String = self.conn.query_row(
             "SELECT project_id FROM thread WHERE id=?1",
@@ -1046,7 +1051,7 @@ impl<'a> Institution<'a> {
             [thread_id],
             |r| r.get(0),
         )?;
-        let url = WorktreeManager::merge_pr(Path::new(&worktree))?;
+        let url = WorktreeManager::merge_pr(Path::new(&worktree), Some(&ready.head_sha))?;
         self.log_event(
             &project_id,
             Some(thread_id),

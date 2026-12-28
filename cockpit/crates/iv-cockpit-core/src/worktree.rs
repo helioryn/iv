@@ -515,7 +515,33 @@ impl WorktreeManager {
     }
 
     /// Explicit merge only. Never passes `--auto`. Caller must already have passed the review gate.
-    pub fn merge_pr(wt: &Path) -> Result<String> {
+    pub fn merge_pr(wt: &Path, match_head: Option<&str>) -> Result<String> {
+        let pf = Self::gh_preflight();
+        if !pf.available {
+            bail!("gh not available: {}", pf.error.unwrap_or_default());
+        }
+        if !pf.authenticated {
+            bail!("gh not authenticated: {}", pf.error.unwrap_or_default());
+        }
+        let mut cmd = Command::new("gh");
+        cmd.arg("pr").arg("merge").arg("--merge").current_dir(wt);
+        if let Some(sha) = match_head {
+            if !sha.is_empty() {
+                cmd.arg("--match-head-commit").arg(sha);
+            }
+        }
+        let out = cmd.output()?;
+        if !out.status.success() {
+            bail!(
+                "gh pr merge failed: {}",
+                iv_adapter::redact_text(&String::from_utf8_lossy(&out.stderr))
+            );
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    }
+
+    /// Read GitHub check rollup for the current branch PR. Never trusts a client-supplied status.
+    pub fn pr_checks_status(wt: &Path) -> Result<String> {
         let pf = Self::gh_preflight();
         if !pf.available {
             bail!("gh not available: {}", pf.error.unwrap_or_default());
@@ -524,18 +550,17 @@ impl WorktreeManager {
             bail!("gh not authenticated: {}", pf.error.unwrap_or_default());
         }
         let out = Command::new("gh")
-            .arg("pr")
-            .arg("merge")
-            .arg("--merge")
+            .args(["pr", "view", "--json", "statusCheckRollup,headRefOid"])
             .current_dir(wt)
             .output()?;
         if !out.status.success() {
             bail!(
-                "gh pr merge failed: {}",
+                "gh pr view failed: {}",
                 iv_adapter::redact_text(&String::from_utf8_lossy(&out.stderr))
             );
         }
-        Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+        let parsed: serde_json::Value = serde_json::from_slice(&out.stdout)?;
+        Ok(classify_check_rollup(parsed.get("statusCheckRollup")))
     }
 
     pub fn create_pr(wt: &Path, title: &str, body: &str) -> Result<String> {
@@ -637,6 +662,60 @@ fn make_tree_readonly(root: &Path) -> Result<()> {
         Ok(())
     }
     walk(root)
+}
+
+fn classify_check_rollup(rollup: Option<&serde_json::Value>) -> String {
+    let Some(serde_json::Value::Array(items)) = rollup else {
+        return "unknown".into();
+    };
+    if items.is_empty() {
+        return "unknown".into();
+    }
+    let mut pending = false;
+    for item in items {
+        let conclusion = item
+            .get("conclusion")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_ascii_uppercase();
+        let status = item
+            .get("status")
+            .and_then(|v| v.as_str())
+            .or_else(|| item.get("state").and_then(|v| v.as_str()))
+            .unwrap_or("")
+            .to_ascii_uppercase();
+        if matches!(
+            conclusion.as_str(),
+            "FAILURE" | "CANCELLED" | "TIMED_OUT" | "ACTION_REQUIRED" | "STARTUP_FAILURE"
+        ) || matches!(status.as_str(), "FAILURE" | "ERROR" | "FAILED")
+        {
+            return "fail".into();
+        }
+        if conclusion.is_empty()
+            && !matches!(
+                status.as_str(),
+                "SUCCESS" | "COMPLETED" | "NEUTRAL" | "SKIPPED"
+            )
+        {
+            pending = true;
+        }
+        if matches!(
+            status.as_str(),
+            "PENDING" | "QUEUED" | "IN_PROGRESS" | "WAITING" | "REQUESTED"
+        ) {
+            pending = true;
+        }
+        if !conclusion.is_empty()
+            && !matches!(conclusion.as_str(), "SUCCESS" | "NEUTRAL" | "SKIPPED")
+        {
+            pending = true;
+        }
+    }
+    if pending {
+        "pending".into()
+    } else {
+        "green".into()
+    }
 }
 
 fn worktree_contains_secret(wt: &Path) -> Result<bool> {

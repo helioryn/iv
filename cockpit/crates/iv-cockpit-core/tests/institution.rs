@@ -93,8 +93,21 @@ fn markdown_records_round_trip_and_project() {
     let ldoc2 = parse_ledger(&ledger);
     assert_eq!(ldoc2.rows.len(), ldoc.rows.len());
 
+    let task_path = repo.path().join(format!("work/tasks/{}.md", task.id));
+    let mut task_text = std::fs::read_to_string(&task_path).unwrap();
+    assert!(
+        task_text.contains("- **Project(s):** iv"),
+        "task records must use the project name, got: {}",
+        task_text
+    );
+    task_text.push_str("\n## Notes\n\nkeep this extra section\n");
+    std::fs::write(&task_path, &task_text).unwrap();
+
     inst.update_task_status(&task.id, "review-ready", "engineer")
         .unwrap();
+    let updated_task = std::fs::read_to_string(&task_path).unwrap();
+    assert!(updated_task.contains("- **Status:** review-ready"));
+    assert!(updated_task.contains("keep this extra section"));
     let ledger2 = std::fs::read_to_string(repo.path().join("work/ledger.md")).unwrap();
     assert!(parse_ledger(&ledger2)
         .rows
@@ -151,6 +164,7 @@ fn merge_blocked_until_independent_review_and_green_checks() {
         )
         .unwrap();
     let inst = Institution::new(&db.conn);
+    let home = TempDir::new().unwrap();
 
     let blocked = inst.merge_readiness("t-merge").unwrap();
     assert!(!blocked.ready);
@@ -158,6 +172,15 @@ fn merge_blocked_until_independent_review_and_green_checks() {
     assert!(inst
         .merge_thread("t-merge", "master", Some("master"), true)
         .is_err());
+    assert!(inst.merge_thread("t-merge", "master", None, true).is_err());
+
+    // Verdicts require the isolated review checkout.
+    assert!(inst
+        .submit_review("t-merge", "rita", "reviewer", "approve", None, &sha)
+        .is_err());
+    let review = inst
+        .start_review_checkout("t-merge", home.path(), "rita")
+        .unwrap();
 
     // Author cannot review their own change.
     assert!(inst
@@ -215,6 +238,7 @@ fn merge_blocked_until_independent_review_and_green_checks() {
     assert!(!stale.ready);
 
     let _ = WorktreeManager::remove(repo.path(), &dest, true);
+    let _ = WorktreeManager::remove(repo.path(), &review, true);
 }
 
 #[test]
@@ -294,6 +318,10 @@ fn fail_verdict_does_not_open_merge_gate() {
         )
         .unwrap();
     let inst = Institution::new(&db.conn);
+    let home = TempDir::new().unwrap();
+    let review = inst
+        .start_review_checkout("t-fail", home.path(), "rita")
+        .unwrap();
     inst.submit_review("t-fail", "rita", "reviewer", "fail", Some("no"), &sha)
         .unwrap();
     inst.set_checks_status("t-fail", "green").unwrap();
@@ -301,4 +329,43 @@ fn fail_verdict_does_not_open_merge_gate() {
     assert!(!ready.review_ok);
     assert!(!ready.ready);
     let _ = WorktreeManager::remove(repo.path(), &dest, true);
+    let _ = WorktreeManager::remove(repo.path(), &review, true);
+}
+
+#[test]
+fn later_fail_closes_merge_gate_after_approve() {
+    let (repo, db, pid) = setup_project();
+    let dest = repo.path().parent().unwrap().join("wt-later-fail");
+    WorktreeManager::create(repo.path(), &dest, "iv/later-fail", "HEAD").unwrap();
+    std::fs::write(dest.join("x.txt"), "x").unwrap();
+    let sha = WorktreeManager::commit(&dest, "x").unwrap();
+    db.conn
+        .execute(
+            "INSERT INTO thread (id,project_id,title,status,worktree_path,branch,permission_mode,author,created_at,updated_at) VALUES ('t-later',?1,'later','active',?2,'iv/later-fail','supervised','alice','2020-01-01','2020-01-01')",
+            rusqlite::params![pid, dest.to_string_lossy().to_string()],
+        )
+        .unwrap();
+    let inst = Institution::new(&db.conn);
+    let home = TempDir::new().unwrap();
+    let review = inst
+        .start_review_checkout("t-later", home.path(), "rita")
+        .unwrap();
+    inst.submit_review("t-later", "rita", "reviewer", "approve", None, &sha)
+        .unwrap();
+    inst.set_checks_status("t-later", "green").unwrap();
+    assert!(inst.merge_readiness("t-later").unwrap().ready);
+    inst.submit_review(
+        "t-later",
+        "rita",
+        "reviewer",
+        "fail",
+        Some("regressed"),
+        &sha,
+    )
+    .unwrap();
+    let ready = inst.merge_readiness("t-later").unwrap();
+    assert!(!ready.review_ok);
+    assert!(!ready.ready);
+    let _ = WorktreeManager::remove(repo.path(), &dest, true);
+    let _ = WorktreeManager::remove(repo.path(), &review, true);
 }
