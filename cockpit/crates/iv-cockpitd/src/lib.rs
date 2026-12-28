@@ -225,29 +225,14 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<AppState>) -> Result<()> 
         }
     }
 
-    // events list
-    if path.starts_with("/api/threads/") && path.ends_with("/events") {
-        let tid = path
-            .trim_start_matches("/api/threads/")
-            .trim_end_matches("/events")
-            .trim_matches('/');
-        if method == "GET" {
-            let json = {
-                let db = state.db.lock().await;
-                let log = EventLog { conn: &db.conn };
-                let evs = log.list(tid).unwrap_or_default();
-                serde_json::to_string(&events_to_json(&evs)).unwrap_or_default()
-            };
-            send_response(&mut stream, 200, "application/json", &json).await?;
-            return Ok(());
-        }
-    }
-
-    // SSE stream
-    if path.starts_with("/api/threads/") && path.ends_with("/events/stream") {
+    // SSE stream (GET /api/threads/:id/events and /events/stream)
+    if path.starts_with("/api/threads/")
+        && (path.ends_with("/events") || path.ends_with("/events/stream"))
+    {
         let tid = path
             .trim_start_matches("/api/threads/")
             .trim_end_matches("/events/stream")
+            .trim_end_matches("/events")
             .trim_matches('/')
             .to_string();
         // send SSE headers
@@ -450,6 +435,7 @@ fn threads_to_json(threads: &[Thread]) -> serde_json::Value {
     serde_json::json!({"ok":true,"threads":arr})
 }
 
+#[allow(dead_code)]
 fn events_to_json(events: &[iv_cockpit_core::Event]) -> serde_json::Value {
     let arr: Vec<_> = events
         .iter()
