@@ -2,7 +2,7 @@
 
 Scoping document only. Owner approved the three IV phases (2026-12-26); Phase 1 (incremental index,
 `.iv-index.json`) and Phase 2 (Rust `iv-io-lens`: `watch`/`net`/`proc`) are delivered on `main`
-`32e3ae3`. Phase 3 is the standalone Blood-native studio: the cockpit (best of T3 Code) + the
+`32e3ae3`. Phase 3 is the standalone Rust-native studio: the cockpit (best of T3 Code) + the
 institution (best of Studio) around IV's context drip.
 
 This file recommends architecture and slices. Nothing here is an approved build: **each slice is
@@ -12,8 +12,7 @@ separately owner-gated**, and the language/framework choices are proposals unles
 
 Existing repo facts this plan builds on:
 
-- `src/` is Blood (toolchain pinned `0.0.22`, zero package deps, caps `.Fs/.Process/.Stdio/.Env`):
-  ingest/rank/pack pipeline, sanitization + write gates, incremental cache `.iv-index.json`.
+- `drip/` is the Rust context drip: ingest/rank/pack pipeline, sanitization + write gates.
 - CLI today: `iv drip` (task/question, `--budget`, `--out`, `--explain`, `--snapshot`),
   `iv pack` (session-start recipe to an explicit `--out`, refuses overwrite without `--force`),
   `iv serve` (MCP **stdio** JSON-RPC 2.0, spec 2025-03-26; tools `iv_drip`, `iv_pack`; no listener,
@@ -29,11 +28,9 @@ Hard rules:
 - **Local-first, no telemetry, no accounts.** No cloud sync, no analytics, no phone-home, no
   external assets in the UI. Network only where a harness itself calls its model provider or the
   user explicitly triggers `git`/`gh`.
-- **Owner language rule (2026-12-26):** Blood is for the context drip only; every other component
-  uses the best-fit language (`io-lens` already uses Rust). The context drip stays a Blood binary
-  behind CLI/MCP stdio — do not reimplement it in another language.
-- **Blood constraints:** no network, crypto or TLS in Blood code (unaudited, pre-alpha). Anything
-  network/TLS belongs to best-fit components and still needs an owner decision.
+- **Owner language rule (2026-12-28):** no Blood; IV is Rust, including the context drip.
+- **Local-only constraints:** no public network serving. Loopback cockpit HTTP and stdio MCP stay
+  within the already approved slices.
 - **Naming rule (2026-12-24):** never use "Studio" or "Floor" in IV branding, UI labels, copy or
   visuals. Use IV vocabulary: IV, The Drip, the bag, drip rate, bag level, dose, infusion, vein,
   cells, bloodstream. (This doc names Studio only as the external pattern it mirrors and as the

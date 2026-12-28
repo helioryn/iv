@@ -5,8 +5,9 @@ build/
 .blood/
 .blood-db/
 
-# compiled binary (blood build)
+# compiled binary
 /iv
+/drip/target/
 
 # default drip output (the committed demo lives under examples/)
 /context-pack/

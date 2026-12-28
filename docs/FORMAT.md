@@ -5,8 +5,7 @@
 `iv pack (--task <T-id> | --question <text>) --budget <tokens> --out FILE [--source DIR] [--force]`
 `iv serve [--source DIR]`
 
-The Blood toolchain is pinned in `package.blood` (`toolchain: "0.0.22"`); IV has zero Blood package
-dependencies (no `package.lock`).
+The context drip is the Rust crate in `drip/`. Pack JSON records `"toolchain": "rustc"`.
 
 Reads a project's real trail **read-only**, indexes receipt-backed facts, ranks them for one task,
 and emits `context-pack.md` (the budgeted, human/agent-readable pack) plus `context-pack.json`
@@ -94,12 +93,8 @@ are byte-identical to the pre-S2-E format (schema 1, no `explain` key). With it:
   gate checks the explain payload (logic, entry fields, references) with the same
   `is_safe_output` / `is_safe_reference` rules as every other field before writing.
 
-Note: the pack's recorded `toolchain` field (see the JSON example below) is emitted by the
-generator from the single constant `iv.model.pack_toolchain` in `src/model.blood`, which
-names the pinned Blood version (`"blood 0.0.22"`, matching the `toolchain` field in
-`package.blood`). When the pin moves, those two are changed together — nothing else in
-`src/` names the version. (S2-G; before it, the generator hardcoded `"blood 0.0.21"` and
-the recorded string lagged the 0.0.22 pin bump in S2-E.)
+Note: the pack's recorded `toolchain` field is emitted by `pack_toolchain` in `drip/src/model.rs`
+and currently records `"rustc"`.
 
 ## Snapshot (S2-S)
 

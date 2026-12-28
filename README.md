@@ -1,6 +1,6 @@
 # IV — the context drip
 
-**IV** is a Blood-native local context service for AI agents: it keeps a curated long-term memory of a
+**IV** is a Rust-native local context service for AI agents: it keeps a curated long-term memory of a
 project and **drips only the right facts into each agent session, within a token budget**.
 
 *Intravenous: direct into the bloodstream of your workflow.*
@@ -9,9 +9,9 @@ project and **drips only the right facts into each agent session, within a token
 >
 > **Status (owner, 2026-12-24):** IV is an independent exploratory project — **not a product yet, no release schedule**, not tied to any launch. Research, prototypes and specs only.
 
-## Vision — a standalone Blood studio (best of Studio + T3 Code)
+## Vision — a standalone Rust studio (best of Studio + T3 Code)
 
-**IV is a complete, Blood-native, standalone AI development studio** — not a plugin for Studio. It takes
+**IV is a complete, Rust-native, standalone AI development studio** — not a plugin for Studio. It takes
 the best of both worlds:
 
 - **From T3 Code (the cockpit):** multi-harness control plane (OpenCode, Claude Code, Codex, … — bring your
@@ -22,7 +22,7 @@ the best of both worlds:
   director, reviewer, radar), an explicit autonomy policy (green/amber/red), ledger of record + decisions
   + approval gates, independent review before merge, receipts/backstage (every claim cites a commit/PR/
   ledger/task), and The Floor's live agent visualisation (roster orbs, particle flows, task rail).
-- **New in Blood:** native speed, local-first single binary, the **context drip** (receipt-backed memory
+- **New in IV:** native speed, local-first single binary, the **context drip** (receipt-backed memory
   dripped into sessions within a token budget), benign IV family modules later (I/O lens, Identity vault,
   Intent visualizer).
 
@@ -45,15 +45,15 @@ the best of both worlds:
 | **Identity vault** | local-first keys/tokens/passkeys/approvals injected as short-lived capabilities, never in prompts | idea |
 | **Intent visualizer** | replay why an agent did something: plan → decisions → tool calls → approvals, as a timeline/mesh | idea |
 
-## Language: Blood
+## Language: Rust
 
-Everything IV owns is written in [Blood](https://blood-lang.org) (pre-alpha: pin the toolchain, keep
-crypto/TLS/network out until audited, tests with `blood test`). See `AGENTS.md`.
+Everything IV owns is written in Rust. Owner instruction 2026-12-28: no Blood; change IV to Rust.
+See `AGENTS.md`.
 
 ## Slice 1 — context drip (current)
 
 ```sh
-iv drip --task T-20261224-177 --budget 4000 --out examples/T-20261224-177
+cargo run --manifest-path drip/Cargo.toml -- drip --task T-20261224-177 --budget 4000 --out examples/T-20261224-177
 ```
 
 Reads the source root (`--source`, default `~/Projects/studio`) read-only, indexes receipt-backed
@@ -76,15 +76,14 @@ signals and redaction rules: [`docs/FORMAT.md`](docs/FORMAT.md).
 
 Layout:
 
-- `package.blood` — Blood manifest (`toolchain: "0.0.22"` pinned, `caps: [.Fs, .Process, .Stdio, .Env]`, zero deps, no network/TLS/crypto).
-- `src/` — `textutil`, `sanitize`, `model`, readers (`ledger`, `decisions`, `tasks`, `features`,
-  `markdown`, `commits`, `collect`), `index` (incremental fact cache), `rank`, `pack`, `args`,
-  `main` + `*_tests.blood`.
+- `drip/` — Rust crate for the `iv` CLI (`drip`, `pack`, `serve`).
+- `cockpit/` — Rust cockpit workspace.
+- `io-lens/` — Rust I/O lens.
 - `fixtures/` — synthetic Studio records + `gitlog.txt` for deterministic tests.
 - `examples/T-20261224-177/` — real demo pack built from live Studio records (redacted, committed).
 - `docs/` — `FORMAT.md`, `ROADMAP.md`.
 
-Checks: `blood test`, `blood check`, `blood lint`, `blood build`.
+Checks: `cargo fmt`, `cargo clippy --all-targets -- -D warnings`, `cargo test` in `drip/`.
 
 ## Status
 
