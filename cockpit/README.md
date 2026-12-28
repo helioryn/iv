@@ -29,7 +29,7 @@ cargo run -p iv-cockpitd -- --port 8787
 #         iv-cockpitd listening on http://127.0.0.1:8787
 ```
 
-Open http://127.0.0.1:8787 in a browser; the daemon injects the per-launch token into the page. Only `127.0.0.1` binds (verified via `ss -ltnp`).
+Open http://127.0.0.1:8787 in a browser. The UI reads the per-launch token from the `window.__IV_TOKEN__` global or the `<meta name="iv-token">` tag. Only `127.0.0.1` binds (verified via `ss -ltnp`).
 
 ## Checks
 
