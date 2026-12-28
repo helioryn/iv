@@ -362,10 +362,15 @@ name = "iv-cockpitd"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "chrono",
  "clap",
  "iv-cockpit-core",
+ "rusqlite",
+ "serde",
  "serde_json",
+ "tempfile",
  "tokio",
+ "uuid",
 ]
 
 [[package]]

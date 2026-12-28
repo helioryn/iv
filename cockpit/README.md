@@ -1,14 +1,35 @@
-# IV cockpit (Phase 3 slice 1 — headless shell)
+# IV cockpit (Phase 3 slices 1–2)
 
-Local-first Rust workspace: daemon (`iv-cockpitd`), CLI (`iv-cockpit`), core, adapter contract and OpenCode adapter.
+Local-first Rust workspace: daemon (`iv-cockpitd`), CLI (`iv-cockpit`), core, adapter contract and OpenCode adapter, plus a loopback-only web UI.
 
 ## Crates
 
 - `iv-adapter` — adapter contract + normalized events + permission hook
 - `iv-adapter-opencode` — OpenCode subprocess adapter
 - `iv-cockpit-core` — SQLite schema/migrations, projects, threads, event log, policy, worktree manager
-- `iv-cockpitd` — daemon over Unix domain socket (`$IV_HOME/cockpit.sock`, 0600)
+- `iv-cockpitd` — daemon (Unix socket + loopback HTTP API/UI)
 - `iv-cockpit-cli` — `iv-cockpit` CLI
+
+## P3-S2 loopback UI
+
+Build the UI bundle:
+
+```sh
+cd cockpit/ui
+npm install
+npm run build
+```
+
+Run the daemon (binds 127.0.0.1 only):
+
+```sh
+cd cockpit
+cargo run -p iv-cockpitd -- --port 8787
+# prints: iv-cockpitd token: <token>
+#         iv-cockpitd listening on http://127.0.0.1:8787
+```
+
+Open http://127.0.0.1:8787 in a browser; the daemon injects the per-launch token into the page. Only `127.0.0.1` binds (verified via `ss -ltnp`).
 
 ## Checks
 
@@ -17,6 +38,11 @@ cd cockpit
 cargo fmt --check
 cargo clippy -- -D warnings
 cargo test
+
+cd ui
+npm run typecheck
+npm run build
+npm run test
 ```
 
-No TCP listener; IPC is Unix socket only. Context drip is invoked via existing `iv` CLI (stub), not reimplemented.
+No TCP listener beyond loopback; no external assets/CDN in the UI bundle. Context drip is invoked via existing `iv` CLI (stub), not reimplemented.
