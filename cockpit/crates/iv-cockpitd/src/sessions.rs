@@ -40,6 +40,22 @@ impl Sessions {
     }
 }
 
+/// Counts one active session for as long as it lives.
+struct Active(Arc<AtomicUsize>);
+
+impl Active {
+    fn new(count: &Arc<AtomicUsize>) -> Self {
+        count.fetch_add(1, Ordering::SeqCst);
+        Self(count.clone())
+    }
+}
+
+impl Drop for Active {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 struct BlockingDb(Arc<tokio::sync::Mutex<Database>>);
 
 impl SessionDb for BlockingDb {
@@ -63,9 +79,8 @@ pub async fn start(
     AxumPath(thread_id): AxumPath<String>,
     Json(req): Json<StartReq>,
 ) -> Response {
-    sessions.active.fetch_add(1, Ordering::SeqCst);
+    let active = Active::new(&sessions.active);
     if iv_adapter::process::shutdown_signal().is_some() {
-        sessions.active.fetch_sub(1, Ordering::SeqCst);
         return error(StatusCode::SERVICE_UNAVAILABLE, "daemon is shutting down");
     }
     let session = {
@@ -73,7 +88,6 @@ pub async fn start(
         match Session::create(&db.conn, &thread_id, &req.prompt, sessions.adapter.as_ref()) {
             Ok(s) => s,
             Err(e) => {
-                sessions.active.fetch_sub(1, Ordering::SeqCst);
                 let msg = e.to_string();
                 let code = match msg.as_str() {
                     "thread not found" => StatusCode::NOT_FOUND,
@@ -87,10 +101,10 @@ pub async fn start(
     let id = session.id.clone();
     let db = BlockingDb(state.db.clone());
     tokio::task::spawn_blocking(move || {
+        let _active = active;
         if session.run(&db, sessions.adapter.as_ref()).is_err() {
             eprintln!("iv session {} could not be recorded", session.id);
         }
-        sessions.active.fetch_sub(1, Ordering::SeqCst);
     });
     (
         StatusCode::ACCEPTED,
@@ -123,5 +137,36 @@ pub async fn stop(State(state): State<Arc<AppState>>, AxumPath(id): AxumPath<Str
         ),
         Ok(StopResult::NotFound) => error(StatusCode::NOT_FOUND, "session not found"),
         Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR, "database error"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn cancelled_start_releases_the_active_count() {
+        let state = Arc::new(AppState {
+            db: Arc::new(tokio::sync::Mutex::new(Database::open_in_memory().unwrap())),
+            token: "t".into(),
+            port: 0,
+            iv_home: ".".into(),
+            ui_dir: None,
+        });
+        let sessions = Sessions::default_adapter();
+        let held = state.db.lock().await;
+        let mut request = Box::pin(start(
+            State(state.clone()),
+            Extension(sessions.clone()),
+            AxumPath("t1".into()),
+            Json(StartReq {
+                prompt: "go".into(),
+            }),
+        ));
+        assert!(futures::poll!(request.as_mut()).is_pending());
+        assert_eq!(sessions.active(), 1);
+        drop(request);
+        assert_eq!(sessions.active(), 0);
+        drop(held);
     }
 }

@@ -78,16 +78,18 @@ fn status_of(conn: &Connection, id: &str) -> Result<Option<String>> {
         .optional()?)
 }
 
-/// Ask a running session to stop. Finished sessions are left unchanged.
+/// Ask a running session to stop. The session stays `stopping`, holding its thread, until its
+/// harness has exited. Finished sessions are left unchanged.
 pub fn stop(conn: &Connection, id: &str) -> Result<StopResult> {
     let changed = conn.execute(
-        "UPDATE session SET status='stopped', ended_at=?1 WHERE id=?2 AND status='running'",
-        params![chrono::Utc::now().to_rfc3339(), id],
+        "UPDATE session SET status='stopping' WHERE id=?1 AND status='running'",
+        [id],
     )?;
     if changed > 0 {
         return Ok(StopResult::Stopped);
     }
     Ok(match status_of(conn, id)? {
+        Some(status) if status == "stopping" => StopResult::Stopped,
         Some(status) => StopResult::AlreadyEnded(status),
         None => StopResult::NotFound,
     })
@@ -97,7 +99,7 @@ pub fn stop(conn: &Connection, id: &str) -> Result<StopResult> {
 pub fn running_on(conn: &Connection, thread_id: &str) -> Result<Option<String>> {
     Ok(conn
         .query_row(
-            "SELECT id FROM session WHERE thread_id=?1 AND status='running' LIMIT 1",
+            "SELECT id FROM session WHERE thread_id=?1 AND status IN ('running','stopping') LIMIT 1",
             [thread_id],
             |r| r.get(0),
         )
@@ -109,7 +111,7 @@ pub fn running_on(conn: &Connection, thread_id: &str) -> Result<Option<String>> 
 pub fn end_stale_sessions(conn: &Connection) -> Result<usize> {
     let mut stmt = conn.prepare(
         "SELECT s.id, s.thread_id, s.adapter_id, o.pid, o.pid_start FROM session s
-         LEFT JOIN session_owner o ON o.session_id = s.id WHERE s.status='running'",
+         LEFT JOIN session_owner o ON o.session_id = s.id WHERE s.status IN ('running','stopping')",
     )?;
     let rows = stmt
         .query_map([], |r| {
@@ -130,7 +132,7 @@ pub fn end_stale_sessions(conn: &Connection) -> Result<usize> {
             }
         }
         let changed = conn.execute(
-            "UPDATE session SET status='interrupted', ended_at=?1 WHERE id=?2 AND status='running'",
+            "UPDATE session SET status=CASE status WHEN 'stopping' THEN 'stopped' ELSE 'interrupted' END, ended_at=?1 WHERE id=?2 AND status IN ('running','stopping')",
             params![chrono::Utc::now().to_rfc3339(), id],
         )?;
         if changed > 0 {
@@ -138,7 +140,7 @@ pub fn end_stale_sessions(conn: &Connection) -> Result<usize> {
             let ev = event(
                 EventType::Exit,
                 &adapter,
-                json!({"code": null, "status": "interrupted", "session_id": id}),
+                json!({"code": null, "status": status_of(conn, &id)?, "session_id": id}),
             );
             EventLog { conn }.append(&thread_id, Some(&id), &ev)?;
         }
@@ -193,7 +195,7 @@ impl Session {
         let inserted = tx.execute(
             "INSERT INTO session (id,thread_id,adapter_id,status,started_at,cwd)
              SELECT ?1,?2,?3,'running',?4,?5
-             WHERE NOT EXISTS (SELECT 1 FROM session WHERE thread_id=?2 AND status='running')",
+             WHERE NOT EXISTS (SELECT 1 FROM session WHERE thread_id=?2 AND status IN ('running','stopping'))",
             params![
                 id,
                 thread_id,
@@ -239,7 +241,7 @@ impl Session {
             || status_of(conn, &self.id)
                 .ok()
                 .flatten()
-                .is_some_and(|s| s == "stopped")
+                .is_some_and(|s| s == "stopping" || s == "stopped")
     }
 
     /// Infuse a context pack into the prompt and run the harness until it exits or the session
@@ -249,7 +251,7 @@ impl Session {
         if result.is_err() {
             db.with_conn(|c| {
                 let _ = c.execute(
-                    "UPDATE session SET status='failed', ended_at=?1 WHERE id=?2 AND status='running'",
+                    "UPDATE session SET status=CASE status WHEN 'stopping' THEN 'stopped' ELSE 'failed' END, ended_at=?1 WHERE id=?2 AND status IN ('running','stopping')",
                     params![chrono::Utc::now().to_rfc3339(), self.id],
                 );
             });
@@ -378,7 +380,7 @@ impl Session {
             }
             self.append(&tx, &event(EventType::Exit, &self.adapter_id, payload))?;
             tx.execute(
-                "UPDATE session SET status=?1, ended_at=COALESCE(ended_at, ?2), external_session_ref=?3 WHERE id=?4",
+                "UPDATE session SET status=?1, ended_at=?2, external_session_ref=?3 WHERE id=?4",
                 params![status, chrono::Utc::now().to_rfc3339(), external, self.id],
             )?;
             tx.commit()?;

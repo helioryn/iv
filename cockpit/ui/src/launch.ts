@@ -1,8 +1,20 @@
 const KEY = "iv-token";
 
+function storedToken(): string | null {
+  try {
+    return window.sessionStorage.getItem(KEY);
+  } catch {
+    return null;
+  }
+}
+
 function setToken(token: string) {
-  sessionStorage.setItem(KEY, token);
   window.__IV_TOKEN__ = token;
+  try {
+    window.sessionStorage.setItem(KEY, token);
+  } catch {
+    /* the token lasts for this page only */
+  }
 }
 
 /**
@@ -31,7 +43,7 @@ export async function takeLaunchCode(): Promise<boolean> {
 
 /** Restore the token for this tab, keeping a token the host already injected. */
 export async function initLaunch(): Promise<boolean> {
-  const saved = sessionStorage.getItem(KEY);
+  const saved = storedToken();
   if (!window.__IV_TOKEN__ && saved) window.__IV_TOKEN__ = saved;
   return takeLaunchCode();
 }

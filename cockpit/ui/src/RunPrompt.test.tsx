@@ -47,6 +47,21 @@ describe("launch", () => {
     expect(window.location.hash).toBe("#section");
   });
 
+  it("works when sessionStorage is unavailable", async () => {
+    const spy = vi.spyOn(window, "sessionStorage", "get").mockImplementation(() => {
+      throw new Error("denied");
+    });
+    try {
+      expect(await initLaunch()).toBe(true);
+      exchange("abc");
+      window.history.replaceState(null, "", "/#launch=c0de");
+      expect(await initLaunch()).toBe(true);
+      expect(window.__IV_TOKEN__).toBe("abc");
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
   it("reports a rejected code", async () => {
     (globalThis as any).fetch = vi.fn().mockResolvedValue({ ok: false });
     window.history.replaceState(null, "", "/#launch=used");

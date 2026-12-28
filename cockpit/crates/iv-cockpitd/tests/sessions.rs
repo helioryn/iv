@@ -469,3 +469,49 @@ fn database_error_during_a_run_fails_the_session() {
     assert_eq!(d.status(&sid), "failed");
     wait_gone(read_pid(&pidfile));
 }
+
+#[test]
+fn stopping_session_holds_the_thread_until_the_harness_exits() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let t = tempfile::tempdir().unwrap();
+    let pidfile = t.path().join("pid");
+    let d = Daemon::start(
+        t.path(),
+        &format!(
+            "trap '' TERM\n{}",
+            with_child(&pidfile, "while :; do sleep 1; done")
+        ),
+    );
+    let sid = d.run();
+    d.wait_for("working");
+    let child = read_pid(&pidfile);
+    assert_eq!(d.post(&format!("/api/sessions/{sid}/stop"), "").0, 200);
+    assert_eq!(d.status(&sid), "stopping");
+    let route = format!("/api/threads/{}/sessions", d.tid);
+    assert_eq!(d.post(&route, r#"{"prompt":"x"}"#).0, 409);
+    d.wait_for("\"status\":\"stopped\"");
+    assert!(!alive(child));
+    assert_eq!(d.status(&sid), "stopped");
+    let next = d.run();
+    assert_eq!(d.post(&format!("/api/sessions/{next}/stop"), "").0, 200);
+}
+
+#[test]
+fn long_stderr_does_not_leak_a_cut_private_key() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let t = tempfile::tempdir().unwrap();
+    let d = Daemon::start(
+        t.path(),
+        "echo '-----BEGIN RSA PRIVATE KEY-----' >&2
+i=0
+while [ $i -lt 400 ]; do echo 'MIIEowIBAAKCAQEAkeymaterialkeymaterial' >&2; i=$((i+1)); done
+echo '-----END RSA PRIVATE KEY-----' >&2
+echo 'final error' >&2
+exit 1",
+    );
+    d.run();
+    let events = d.wait_for("exit ");
+    let exit = events.last().unwrap();
+    assert!(exit.contains("final error"), "{exit}");
+    assert!(!exit.contains("keymaterial"), "{exit}");
+}

@@ -32,7 +32,9 @@ function Root({ launched }: { launched: boolean }) {
   );
 }
 
-void initLaunch().then((launched) => {
+void initLaunch()
+  .catch(() => false)
+  .then((launched) => {
   ReactDOM.createRoot(document.getElementById("root")!).render(
     <React.StrictMode>
       <Root launched={launched} />

@@ -107,28 +107,104 @@ fn exited(child: &Child) -> std::io::Result<bool> {
     }
 }
 
+const PEM_KINDS: [&str; 5] = [
+    "rsa private key",
+    "ec private key",
+    "openssh private key",
+    "encrypted private key",
+    "private key",
+];
+const PEM_OVERLAP: usize = 32;
+
+fn next_begin(text: &str, from: usize) -> Option<(usize, &'static str)> {
+    PEM_KINDS
+        .iter()
+        .filter_map(|k| Some((from + text[from..].find(&format!("begin {k}"))?, *k)))
+        .min_by_key(|(at, _)| *at)
+}
+
+/// Follow private-key blocks through `text` for markers that start before `limit`.
+fn pem_state(mut open: Option<&'static str>, text: &str, limit: usize) -> Option<&'static str> {
+    let mut from = 0;
+    while from < limit {
+        match open {
+            Some(kind) => {
+                let end = format!("end {kind}");
+                match text[from..].find(&end) {
+                    Some(at) if from + at < limit => {
+                        from += at + end.len();
+                        open = None;
+                    }
+                    _ => return open,
+                }
+            }
+            None => match next_begin(text, from) {
+                Some((at, kind)) if at < limit => {
+                    from = at + "begin ".len() + kind.len();
+                    open = Some(kind);
+                }
+                _ => return open,
+            },
+        }
+    }
+    open
+}
+
 fn tail_reader(mut r: impl Read) -> String {
-    let mut tail = Vec::new();
+    let mut tail: Vec<u8> = Vec::new();
     let mut buf = [0u8; 4096];
     let mut cut = false;
+    let mut open = None;
     while let Ok(n) = r.read(&mut buf) {
         if n == 0 {
             break;
         }
-        tail.extend_from_slice(&buf[..n]);
-        if tail.len() > STDERR_TAIL {
-            tail.drain(..tail.len() - STDERR_TAIL);
+        tail.extend(
+            buf[..n]
+                .iter()
+                .filter(|&&b| !((b < 32 && !matches!(b, b'\t' | b'\n' | b'\r')) || b == 127)),
+        );
+        if tail.len() > STDERR_TAIL * 2 {
+            // Cut on a line boundary so no marker is split across it.
+            let want = tail.len() - STDERR_TAIL;
+            let drop = match tail[..want].iter().rposition(|&b| b == b'\n') {
+                Some(i) => i + 1,
+                None => want,
+            };
+            let seen: String = tail[..(drop + PEM_OVERLAP).min(tail.len())]
+                .iter()
+                .map(|&b| {
+                    if b.is_ascii() {
+                        b.to_ascii_lowercase() as char
+                    } else {
+                        '?'
+                    }
+                })
+                .collect();
+            open = pem_state(open, &seen, drop);
+            tail.drain(..drop);
             cut = true;
         }
     }
-    let text = String::from_utf8_lossy(&tail).into_owned();
-    // Drop a partial first line so a truncated secret is not left unrecognizable.
-    if cut {
-        return text
-            .split_once('\n')
-            .map_or(String::new(), |(_, t)| t.into());
+    let mut text = String::from_utf8_lossy(&tail).into_owned();
+    if !cut {
+        return text;
     }
-    text
+    // Drop anything that may continue a multiline secret whose start was discarded.
+    if let Some(kind) = open {
+        let end = format!("end {kind}");
+        let Some(at) = text.to_ascii_lowercase().find(&end) else {
+            return String::new();
+        };
+        text = text[at + end.len()..].to_string();
+    }
+    let Some((_, mut rest)) = text.split_once('\n') else {
+        return String::new();
+    };
+    while rest.starts_with([' ', '\t', '\n', '\r']) {
+        rest = rest.split_once('\n').map_or("", |(_, t)| t);
+    }
+    rest.to_string()
 }
 
 /// Run `cmd` as a supervised harness, streaming each stdout line through `normalize`.
@@ -225,6 +301,12 @@ fn supervise(
     // Remove anything left in the group before the leader is reaped.
     signal_group(pgid, libc::SIGKILL);
     let status = child.wait();
+    // Give the remaining group members a moment to finish exiting.
+    let deadline = Instant::now() + GRACE;
+    // SAFETY: signal 0 only checks whether the group still exists.
+    while Instant::now() < deadline && unsafe { libc::kill(-(pgid as i32), 0) } == 0 {
+        std::thread::sleep(TICK);
+    }
     result?;
     status
 }
@@ -278,4 +360,37 @@ pub fn pid_start(pid: u32) -> String {
     }
     let _ = pid;
     String::new()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn body() -> String {
+        "MIIEowIBAAKCAQEAsecretsecretsecretsecret\n".repeat(400)
+    }
+
+    #[test]
+    fn truncated_stderr_drops_orphaned_secret_tails() {
+        let pem = format!(
+            "-----BEGIN RSA PRIVATE KEY-----\n{}-----END RSA PRIVATE KEY-----\nafter\n",
+            body()
+        );
+        assert_eq!(tail_reader(pem.as_bytes()), "after\n");
+
+        let open = format!("-----BEGIN OPENSSH PRIVATE KEY-----\n{}", body());
+        assert_eq!(tail_reader(open.as_bytes()), "");
+
+        let split = format!(
+            "{}-----BEGIN PRIVATE KEY-----\n{}-----END PRIVATE KEY-----\nok",
+            "x".repeat(STDERR_TAIL - 5),
+            body()
+        );
+        assert_eq!(tail_reader(split.as_bytes()), "ok");
+
+        let yaml = format!("password: |\n{}\nnext line\n", "  hunter2\n".repeat(2000));
+        assert_eq!(tail_reader(yaml.as_bytes()), "next line\n");
+
+        assert_eq!(tail_reader("short error\n".as_bytes()), "short error\n");
+    }
 }
