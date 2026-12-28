@@ -17,8 +17,8 @@ Status as of 2026-12-28 (`main` at `75fe691`). Merge dates are in AKST.
 - **IV family modules:** I/O lens, Identity vault, Intent visualizer, Interactive visualizer.
 - Local-first; single binary later.
 
-**Languages (owner 2026-12-26):** the context drip stays in Blood. Every other component uses its
-best-fit language: Rust for the I/O lens and the cockpit daemon, TypeScript/React for the cockpit UI.
+**Languages (owner 2026-12-28):** IV is Rust, including the context drip. TypeScript/React remains
+the cockpit UI.
 
 Each slice below is separately owner-gated.
 
@@ -33,29 +33,28 @@ Each slice below is separately owner-gated.
 | Phase 3 — P3-S4 | In review (#25) |
 | Phase 3 — P3-S5 | In review (#27) |
 | Phase 3 — P3-S6 | Planned, owner-gated |
-| Context drip wired into the cockpit | Next priority |
+| Rust rewrite of the context drip and cockpit wiring | In review (#30) |
 | Identity vault, Intent visualizer, Interactive visualizer | Ideas |
 
-## Next priority — get the IV core running under the rest of the build
+## IV core under the cockpit
 
-The context drip is built, but the cockpit does not use it yet. `iv-cockpit context-drip` is a stub:
-it calls `iv pack --out` without a task, question, budget or source, and sessions start without a
-context pack. The core needs to be running and connected before more of the cockpit depends on it.
+The context drip is now the Rust crate in `drip/`, and the cockpit calls it.
 
-- **Runnable core:** a documented setup that installs the pinned Blood toolchain (0.0.22), builds
-  `iv`, and makes the binary discoverable by the cockpit.
-- **Cockpit integration:** replace the stub with a real call to the existing `iv` CLI or `iv serve`,
-  using the project's source root and a task or question within a token budget. Ingest, ranking,
-  redaction and receipts stay in Blood.
-- **Session infusion:** give each cockpit session its context pack, and record the pack reference in
-  the event log.
+- **Runnable core:** build the Rust `iv` binary from `drip/`. The cockpit finds it through `IV_BIN`,
+  the checkout's own `drip/target/{release,debug}/iv`, a binary beside the cockpit executable, or
+  `PATH`.
+- **Cockpit integration:** `iv-cockpit context-drip` calls the Rust `iv drip` CLI with the project's
+  source root and a task or question within a token budget.
+- **Session infusion:** each new thread and each session gets its own context pack under the
+  worktree `.iv/packs/<run-id>/` directory, the pack is prepended to the harness prompt, and a
+  `context.drip` event records the pack reference or the failure.
 - **Cockpit wiring gaps:** connect the Claude Code and Codex adapters to the CLI and daemon (only
   OpenCode is launched today), and hand the per-launch token to the UI so the browser can call the
   API.
 - **I/O lens:** decide whether and how `iv-io-lens` output feeds the cockpit. It currently runs on
   its own.
 
-Existing pack and recipe output stays byte-identical.
+Existing recipe output stays byte-identical.
 
 ## v1 slices — context drip (local-only)
 
@@ -72,7 +71,7 @@ Existing pack and recipe output stays byte-identical.
     default output is byte-identical. This slice also bumps the Blood pin 0.0.21 → 0.0.22.
     See `docs/FORMAT.md` "Explain mode (S2-E)".
   - **S2-G generator string** (2026-12-25, #6) — the pack's toolchain string comes from
-    `pack_toolchain` (Blood 0.0.22).
+    `pack_toolchain` (now `rust 1.85+ (edition 2021)`).
   - **S2-S source snapshot** (2026-12-25, #7) — opt-in `--snapshot` flag:
     a third output `snapshot.json` freezing the source evidence each pack was built from
     (scrubbed cited lines per fact, commit list, cited-file manifest with FNV-1a checksums),
@@ -88,13 +87,12 @@ Existing pack and recipe output stays byte-identical.
   newline-delimited, stdout protocol-only; spec 2025-03-26) exposing the existing pipeline as two
   tools — `iv_drip` (pack returned live; a requested snapshot is returned as content, never
   written) and `iv_pack` (the one caller-named recipe file, same gate and overwrite
-  rules) — behind the same all-or-nothing safety gate, with protocol tests. No new caps
-  or dependencies; pack schema stays 1 and CLI outputs are byte-identical. The Blood drip has no
-  HTTP listener. See `docs/FORMAT.md` "MCP serving (S4)" and `docs/recipes/mcp.md`.
+  rules) — behind the same all-or-nothing safety gate, with protocol tests. Pack schema
+  stays 1 and CLI outputs are byte-identical. The drip has no HTTP listener. See `docs/FORMAT.md` "MCP serving (S4)" and `docs/recipes/mcp.md`.
 
 ## Phase 1 — incremental index
 
-- **Merged** (2026-12-26, #13, #17) — `.iv-index.json` at the source root caches parsed facts per
+- **Merged** (2026-12-26, #13, #17) — a cache at the source root (now `.iv/index.json`) stores parsed facts per
   file. Only changed files are re-read, and a missing or corrupt cache triggers a full rebuild.
   See `docs/FORMAT.md` "Incremental index (cache)".
 
@@ -115,8 +113,8 @@ No further I/O lens slice is planned yet.
 Architecture and full slice specs are in [`docs/PHASE3.md`](PHASE3.md). Code lives in `cockpit/`.
 
 - **P3-S1 headless shell: merged** (2026-12-27, #19) — projects, threads, one git worktree per
-  thread, OpenCode adapter, SQLite event log and the `iv-cockpit` CLI. Context-drip invocation is
-  still a stub.
+  thread, OpenCode adapter, SQLite event log and the `iv-cockpit` CLI. Context-drip invocation now runs
+  the Rust `iv drip` CLI.
 - **P3-S2 loopback cockpit UI: merged** (2026-12-27, #20, #22, #23) — `iv-cockpitd` serves an HTTP
   API and a React/Vite UI on `127.0.0.1`, with a per-launch token and origin check: thread
   list/create, live events and session stop.
@@ -132,6 +130,6 @@ Architecture and full slice specs are in [`docs/PHASE3.md`](PHASE3.md). Code liv
 
 - **Identity vault** — local-first keys/tokens/passkeys/approvals injected as short-lived capabilities; never in prompts/logs.
 - **Intent visualizer** — replay why an agent did something (plan → decisions → tool calls → approvals).
-- **Interactive visualizer** — trace/inspect a running Blood program's data flow.
+- **Interactive visualizer** — trace/inspect a running program's data flow.
 
 Each module needs its own owner go + slice plan.

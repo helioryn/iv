@@ -1,7 +1,10 @@
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use iv_adapter::Adapter;
-use iv_cockpit_core::{Database, EventLog, Project, Thread, WorktreeManager};
+use iv_cockpit_core::drip::{drip_and_record, project_source};
+use iv_cockpit_core::{
+    infuse_prompt, run_drip, Database, DripRequest, EventLog, Project, Thread, WorktreeManager,
+};
 use std::path::PathBuf;
 
 #[derive(Parser)]
@@ -32,6 +35,12 @@ enum Commands {
         project: String,
         #[arg(long)]
         out: String,
+        #[arg(long)]
+        task: Option<String>,
+        #[arg(long, allow_hyphen_values = true)]
+        question: Option<String>,
+        #[arg(long, default_value_t = 4000)]
+        budget: u64,
     },
 }
 
@@ -44,6 +53,8 @@ enum ProjectCmd {
         path: String,
         #[arg(long, default_value = "main")]
         default_branch: String,
+        #[arg(long)]
+        source_root: Option<String>,
     },
     List,
 }
@@ -64,7 +75,7 @@ enum ThreadCmd {
     Run {
         #[arg(long)]
         thread: String,
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true)]
         prompt: String,
     },
     Events {
@@ -124,9 +135,16 @@ fn main() -> Result<()> {
                 name,
                 path,
                 default_branch,
+                source_root,
             } => {
                 let db = open_db(&cli)?;
-                let p = Project::add(&db.conn, name, path, default_branch)?;
+                let p = Project::add_with_source(
+                    &db.conn,
+                    name,
+                    path,
+                    default_branch,
+                    source_root.as_deref(),
+                )?;
                 println!("added project {} ({})", p.name, p.id);
             }
             ProjectCmd::List => {
@@ -184,6 +202,7 @@ fn main() -> Result<()> {
                     "INSERT INTO thread (id,project_id,title,status,worktree_path,branch,base_ref,permission_mode,created_at,updated_at) VALUES (?1,?2,?3,'active',?4,?5,?6,'supervised',?7,?7)",
                     rusqlite::params![tid, pid, title, dest.to_string_lossy().to_string(), branch, base_ref, now],
                 )?;
+                drip_and_record(&db.conn, &tid, title)?;
                 println!("created thread {} worktree {}", tid, dest.display());
             }
             ThreadCmd::Run { thread, prompt } => {
@@ -197,6 +216,10 @@ fn main() -> Result<()> {
                     )
                     .context("thread not found")?;
                 let cwd = wpath.clone().unwrap_or_else(|| ".".to_string());
+                let infused = match drip_and_record(&db.conn, &tid, prompt)? {
+                    Some(pack) => infuse_prompt(&pack.markdown, prompt),
+                    None => prompt.clone(),
+                };
                 let adapter = iv_adapter_opencode::OpenCodeAdapter::new("opencode");
                 // session record
                 let sid = uuid::Uuid::new_v4().to_string();
@@ -206,7 +229,7 @@ fn main() -> Result<()> {
                     rusqlite::params![sid, tid, now, cwd],
                 )?;
                 let run = adapter.start(
-                    prompt,
+                    &infused,
                     std::path::Path::new(&cwd),
                     iv_adapter::PermissionMode::Supervised,
                 )?;
@@ -253,18 +276,27 @@ fn main() -> Result<()> {
                 println!("stopped {}", session);
             }
         },
-        Commands::ContextDrip { project, out } => {
-            // stub: invoke iv pack via subprocess if available
-            let status = std::process::Command::new("iv")
-                .arg("pack")
-                .arg("--out")
-                .arg(out)
-                .status();
-            match status {
-                Ok(s) if s.success() => println!("context drip invoked for project {}", project),
-                Ok(s) => println!("iv pack exited with {}", s),
-                Err(e) => println!("iv not available ({}); stub only", e),
-            }
+        Commands::ContextDrip {
+            project,
+            out,
+            task,
+            question,
+            budget,
+        } => {
+            let db = open_db(&cli)?;
+            let pid = find_project(&db.conn, project)?;
+            let pack = run_drip(&DripRequest {
+                source: project_source(&db.conn, &pid)?,
+                out_dir: PathBuf::from(out),
+                task: task.clone(),
+                question: question.clone(),
+                budget: *budget,
+            })?;
+            println!(
+                "context drip wrote {} and {}",
+                pack.markdown_path.display(),
+                pack.json_path.display()
+            );
         }
     }
     Ok(())

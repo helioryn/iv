@@ -12,6 +12,7 @@ use axum::{
     Json, Router,
 };
 use futures::Stream;
+use iv_cockpit_core::drip::{record as record_drip, ThreadDrip};
 use iv_cockpit_core::{Database, EventLog, Thread, WorktreeManager};
 use rusqlite::params;
 use serde::Deserialize;
@@ -218,13 +219,30 @@ async fn api_threads_create(
         )
             .into_response();
     }
-    {
+    let drip = {
         let db = state.db.lock().await;
         let now = chrono::Utc::now().to_rfc3339();
         let _ = db.conn.execute(
             "INSERT INTO thread (id,project_id,title,status,worktree_path,branch,base_ref,permission_mode,created_at,updated_at) VALUES (?1,?2,?3,'active',?4,?5,?6,'supervised',?7,?7)",
             params![tid, pid, req.title, dest.to_string_lossy().to_string(), branch, base_ref, now],
         );
+        ThreadDrip::new(&db.conn, &pid, &dest, &req.title)
+    };
+    match drip {
+        Ok(drip) => {
+            let job = drip.clone();
+            let result = tokio::task::spawn_blocking(move || job.run())
+                .await
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("iv drip task failed")));
+            let db = state.db.lock().await;
+            if let Err(e) = record_drip(&db.conn, &tid, &drip, result) {
+                eprintln!(
+                    "iv context drip event not recorded: {}",
+                    drip.safe_error(&e)
+                );
+            }
+        }
+        Err(e) => eprintln!("iv context drip skipped: {e}"),
     }
     let resp = json!({"ok":true,"thread":{"id":tid,"title":req.title}});
     (StatusCode::OK, Json(resp)).into_response()
