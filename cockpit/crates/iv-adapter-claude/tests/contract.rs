@@ -82,7 +82,7 @@ fn detect_unsupported_errors() {
     // missing binary should error clearly
     let a = ClaudeCodeAdapter::new("definitely-not-a-real-binary-xyz");
     assert!(a.detect().is_err());
-    assert!(ClaudeCodeAdapter::is_supported_version("") == false);
-    assert!(ClaudeCodeAdapter::is_supported_version("   ") == false);
-    assert!(ClaudeCodeAdapter::is_supported_version("1.0.0") == true);
+    assert!(!ClaudeCodeAdapter::is_supported_version(""));
+    assert!(!ClaudeCodeAdapter::is_supported_version("   "));
+    assert!(ClaudeCodeAdapter::is_supported_version("1.0.0"));
 }

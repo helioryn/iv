@@ -73,5 +73,5 @@ fn detect_unsupported_errors() {
     let a = CodexAdapter::new("definitely-not-a-real-binary-xyz");
     assert!(a.detect().is_err());
     assert!(!CodexAdapter::is_supported_version(""));
-    assert!(CodexAdapter::is_supported_version("0.1.0") == true);
+    assert!(CodexAdapter::is_supported_version("0.1.0"));
 }
