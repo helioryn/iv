@@ -43,7 +43,7 @@ fn tamper(s: &Src, rel: &str, f: impl FnOnce(&mut IndexEntry)) {
 fn load_save_round_trip() {
     let s = seed();
     assert!(Index::try_load(&s.root).is_none());
-    fs::create_dir(s.root.join(CACHE_DIR)).unwrap();
+    s.write(".iv/.gitignore", "*\n");
     fs::write(s.root.join(CACHE_FILE), "{not json at all").unwrap();
     assert!(Index::try_load(&s.root).is_none());
     let mut idx = Index::default();
@@ -204,7 +204,7 @@ fn symlinked_cache_is_not_followed() {
     let s = seed();
     let target = s.out("victim.txt");
     fs::write(&target, "keep me").unwrap();
-    fs::create_dir(s.root.join(CACHE_DIR)).unwrap();
+    s.write(".iv/.gitignore", "*\n");
     symlink(&target, s.root.join(CACHE_FILE)).unwrap();
     let c = collect(&s);
     assert!(has(&c, "Alpha original content"));
@@ -283,4 +283,28 @@ fn read_only_source_works_without_cache() {
     fs::set_permissions(&s.root, fs::Permissions::from_mode(0o755)).unwrap();
     assert!(has(&c, "Alpha original content"));
     assert!(!written);
+}
+
+#[test]
+fn foreign_iv_directory_is_left_alone() {
+    let s = seed();
+    fs::create_dir(s.root.join(CACHE_DIR)).unwrap();
+    assert!(has(&collect(&s), "Alpha original content"));
+    assert_eq!(fs::read_dir(s.root.join(CACHE_DIR)).unwrap().count(), 0);
+
+    s.write(".iv/.gitignore", "*\n");
+    s.write(".iv/notes.txt", "mine");
+    assert!(!Index::default().save(&s.root));
+    assert!(!s.root.join(CACHE_FILE).exists());
+}
+
+#[test]
+fn cockpit_created_iv_directory_is_reused() {
+    let s = seed();
+    git(&s.root, &["init", "-q"]);
+    s.write(".iv/.gitignore", "*\n");
+    s.write(".iv/packs/run/context-pack.md", "pack");
+    collect(&s);
+    assert!(Index::try_load(&s.root).is_some());
+    assert!(s.root.join(".iv/packs/run/context-pack.md").exists());
 }

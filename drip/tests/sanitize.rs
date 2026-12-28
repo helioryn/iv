@@ -411,3 +411,30 @@ fn nested_home_components_pass_the_gate() {
     }
     assert_eq!(scrub("/home/alice/home/x/y"), "~/y");
 }
+
+#[test]
+fn literal_tilde_home_keeps_one_tilde() {
+    assert_eq!(scrub("~/home/x/y"), "~/y");
+    assert_eq!(scrub("~/Users/x/home/z/y"), "~/y");
+    assert_eq!(scrub(r"C:\Users\alice/home/x/y"), "~/y");
+    for raw in ["~/home/x", "~~/home/x/y", "a ~/home/"] {
+        let out = scrub(raw);
+        assert!(is_safe_output(&out), "{raw} -> {out}");
+        assert_eq!(scrub(&out), out);
+    }
+}
+
+#[test]
+fn nested_blocks_are_masked_in_linear_time() {
+    let mut raw = String::from("password:\n");
+    for i in 1..1500 {
+        raw.push_str(&" ".repeat(i));
+        raw.push_str("token: |\n");
+    }
+    raw.push_str(&" ".repeat(1500));
+    raw.push_str("hunter2\nnext: fine\n");
+    let out = iv::sanitize::mask_multiline_secrets(&raw);
+    assert!(!out.contains("hunter2"));
+    assert!(out.ends_with("next: fine\n"));
+    assert_eq!(out.lines().count(), raw.lines().count());
+}

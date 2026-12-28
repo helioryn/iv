@@ -135,7 +135,8 @@ fn scrub_home_paths(text: &str) -> String {
             7
         };
         out.push_str(&rest[..at]);
-        out.push_str("~/");
+        // `~/home/...` (literal or left by a Windows replacement) already has its `~`.
+        out.push_str(if out.ends_with('~') { "/" } else { "~/" });
         let after = at + prefix_len;
         rest = match rest[after..].find('/') {
             Some(s) => &rest[after + s + 1..],
@@ -154,17 +155,6 @@ fn scrub_home_paths(text: &str) -> String {
         }
     }
     out.push_str(rest);
-    // Windows and UNC replacements can leave the same `~/home/...` shape.
-    while let Some(at) = ["~/home/", "~/Users/"]
-        .iter()
-        .filter_map(|p| out.find(p))
-        .min()
-    {
-        let tail_at = at + out[at + 2..].find('/').unwrap_or(0) + 3;
-        let tail = &out[tail_at..];
-        let cut = tail.find('/').map_or(tail_at, |s| tail_at + s + 1);
-        out.replace_range(at + 2..cut, "");
-    }
     out
 }
 
@@ -721,16 +711,16 @@ fn assignment_end(text: &str, p: usize) -> Option<(usize, usize)> {
     if !sensitive_key(&key_low) {
         return None;
     }
-    let line_start = s[..replace_start]
-        .iter()
-        .rposition(|&c| c == b'\n')
-        .map_or(0, |i| i + 1);
-    let key_indent = replace_start - line_start;
     let mut v = p + 1;
     while v < n && (s[v] == b' ' || s[v] == b'\t') {
         v += 1;
     }
     if v >= n || matches!(s[v], b'\n' | b'\r' | b'|' | b'>') {
+        let line_start = s[..replace_start]
+            .iter()
+            .rposition(|&c| c == b'\n')
+            .map_or(0, |i| i + 1);
+        let key_indent = replace_start - line_start;
         return Some((replace_start, block_scalar_end(s, v, key_indent)));
     }
     let first = s[v];
@@ -826,13 +816,19 @@ fn multiline_spans(text: &str) -> Vec<(usize, usize)> {
             }
         }
     }
+    let mut covered = 0;
     for (i, &b) in s.iter().enumerate() {
+        // A block nested in an already masked block cannot extend past it.
+        if i < covered {
+            continue;
+        }
         if b == b'=' || b == b':' {
             for (start, end) in [assignment_end(text, i), bold_block_end(text, i)]
                 .into_iter()
                 .flatten()
             {
                 if s[start..end].contains(&b'\n') {
+                    covered = covered.max(end);
                     spans.push((start, end));
                 }
             }

@@ -335,6 +335,9 @@ its git configuration. `.iv/.gitignore` contains `*`, which ignores that directo
 including itself.
 
 - **`.iv/index.json`:** the drip cache. If git would still see it, the cache is not written.
+  The drip creates `.iv/` when it is missing and reuses an existing one only if it holds that
+  `.gitignore` and nothing besides IV's own `index.json` and `packs/`. Any other `.iv/`, and the
+  cockpit home (`~/.iv` or `IV_HOME`), is left untouched and the drip runs without a cache.
 - **`.iv/packs/<run-id>/`:** the cockpit stores each thread run's context pack here in the thread
   worktree. If git would still see the packs, the cockpit refuses to store them. Only the 20 most
   recent packs per worktree are kept; older ones are deleted after a new pack is written, so an
