@@ -569,6 +569,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "iv-adapter-claude"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "iv-adapter",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
+name = "iv-adapter-codex"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "iv-adapter",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "iv-adapter-opencode"
 version = "0.1.0"
 dependencies = [

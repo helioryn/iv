@@ -98,6 +98,10 @@ fn loopback_bind_only() {
     let mut resp = String::new();
     use std::io::Read;
     stream.read_to_string(&mut resp).unwrap();
-    assert!(resp.contains("200"), "expected 200 on loopback, got: {}", resp);
+    assert!(
+        resp.contains("200"),
+        "expected 200 on loopback, got: {}",
+        resp
+    );
     let _ = child.kill();
 }

@@ -3,6 +3,8 @@ resolver = "2"
 members = [
     "crates/iv-adapter",
     "crates/iv-adapter-opencode",
+    "crates/iv-adapter-claude",
+    "crates/iv-adapter-codex",
     "crates/iv-cockpit-core",
     "crates/iv-cockpitd",
     "crates/iv-cockpit-cli",

@@ -48,7 +48,7 @@ pub struct PermissionRequest {
     pub details: serde_json::Value,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AdapterCapabilities {
     pub streaming: bool,
     pub interrupt: bool,
