@@ -515,3 +515,24 @@ exit 1",
     assert!(exit.contains("final error"), "{exit}");
     assert!(!exit.contains("keymaterial"), "{exit}");
 }
+
+#[test]
+fn git_actions_wait_for_a_running_session() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let t = tempfile::tempdir().unwrap();
+    let d = Daemon::start(t.path(), "echo working\nsleep 30");
+    let sid = d.run();
+    d.wait_for("working");
+    let (code, v) = d.post(
+        &format!("/api/threads/{}/commit", d.tid),
+        r#"{"message":"m","confirm":true}"#,
+    );
+    assert_eq!(code, 409, "{v}");
+    let (code, v) = d.post(
+        &format!("/api/threads/{}/push", d.tid),
+        r#"{"confirm":true}"#,
+    );
+    assert_eq!(code, 409, "{v}");
+    assert_eq!(d.post(&format!("/api/sessions/{sid}/stop"), "").0, 200);
+    d.wait_for("\"status\":\"stopped\"");
+}

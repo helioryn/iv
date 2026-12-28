@@ -1,6 +1,7 @@
 //! The session path shared by `iv-cockpit thread run` and the daemon.
 
 use crate::drip::{infuse_prompt, record_for, ThreadDrip};
+use crate::worktree::WorktreeLock;
 use crate::EventLog;
 use anyhow::{bail, Context, Result};
 use iv_adapter::control::SessionControl;
@@ -37,6 +38,8 @@ pub struct Session {
     prompt: String,
     cwd: PathBuf,
     drip: ThreadDrip,
+    mode: PermissionMode,
+    lock: std::sync::Arc<std::sync::Mutex<Option<WorktreeLock>>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -176,11 +179,11 @@ impl Session {
         if prompt.len() > MAX_PROMPT_BYTES {
             bail!("prompt is longer than {MAX_PROMPT_BYTES} bytes");
         }
-        let (worktree, status): (Option<String>, String) = conn
+        let (worktree, status, mode): (Option<String>, String, String) = conn
             .query_row(
-                "SELECT worktree_path, status FROM thread WHERE id=?1",
+                "SELECT worktree_path, status, permission_mode FROM thread WHERE id=?1",
                 [thread_id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .context("thread not found")?;
         if status == "archived" {
@@ -189,6 +192,10 @@ impl Session {
         let cwd = worktree.context("thread has no worktree")?;
         let drip = ThreadDrip::for_thread(conn, thread_id, prompt)?;
         end_stale_sessions(conn)?;
+        if running_on(conn, thread_id)?.is_some() {
+            bail!("a session is already running on this thread");
+        }
+        let lock = WorktreeLock::acquire(std::path::Path::new(&cwd))?;
         let id = uuid::Uuid::new_v4().to_string();
         let pid = std::process::id();
         let tx = write_tx(conn)?;
@@ -218,6 +225,8 @@ impl Session {
             prompt: prompt.to_string(),
             cwd: PathBuf::from(cwd),
             drip,
+            mode: mode.parse().unwrap_or(PermissionMode::Supervised),
+            lock: std::sync::Arc::new(std::sync::Mutex::new(lock)),
         };
         session.append(
             &tx,
@@ -256,6 +265,7 @@ impl Session {
                 );
             });
         }
+        self.lock.lock().unwrap_or_else(|e| e.into_inner()).take();
         result
     }
 
@@ -291,7 +301,7 @@ impl Session {
             let ctl = control.clone();
             let prompt = prompt.as_str();
             let worker = scope.spawn(move || {
-                adapter.start_controlled(prompt, &self.cwd, PermissionMode::Supervised, &ctl)
+                adapter.start_controlled(prompt, &self.cwd, self.mode.clone(), &ctl)
             });
             let mut last_poll = Instant::now();
             let mut failure = None;

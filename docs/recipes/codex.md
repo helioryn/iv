@@ -22,6 +22,13 @@ The file written is exactly the `context-pack.md` those inputs would drip — no
 is added or removed. `--source` is read-only; the only file written is the one `--out`
 names.
 
+## Permission modes
+
+When the cockpit starts Codex it passes `--sandbox workspace-write` for Supervised,
+Auto-accept and Auto, `--sandbox read-only` for Plan-only, and
+`--sandbox danger-full-access` for Full access. Git actions still go through the
+cockpit policy engine.
+
 ## Regenerate
 
 Regeneration is explicit and user-invoked. If `AGENTS.md` already exists, `iv pack`
