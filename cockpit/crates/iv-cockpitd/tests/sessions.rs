@@ -392,6 +392,7 @@ fn startup_ends_stale_sessions_and_keeps_live_ones() {
     lines
         .by_ref()
         .find(|l| l.as_ref().unwrap().contains("launch:"))
+        .unwrap()
         .unwrap();
     child.kill().unwrap();
     child.wait().unwrap();
