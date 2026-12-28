@@ -308,3 +308,26 @@ fn cockpit_created_iv_directory_is_reused() {
     assert!(Index::try_load(&s.root).is_some());
     assert!(s.root.join(".iv/packs/run/context-pack.md").exists());
 }
+
+#[test]
+fn cache_dir_creation_leaves_no_staging() {
+    let s = seed();
+    assert!(Index::default().save(&s.root));
+    assert_eq!(
+        fs::read_to_string(s.root.join(".iv/.gitignore")).unwrap(),
+        "*\n"
+    );
+    let staged = fs::read_dir(&s.root)
+        .unwrap()
+        .filter(|e| {
+            e.as_ref()
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".iv.tmp-")
+        })
+        .count();
+    assert_eq!(staged, 0);
+    s.write(".iv.tmp-1-1/leftover.md", "stagedleftover");
+    assert!(!has(&collect(&s), "stagedleftover"));
+}

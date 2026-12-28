@@ -3,6 +3,14 @@ use std::process::{Child, Command, Stdio};
 use std::thread;
 use std::time::Duration;
 
+fn free_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
 fn start_daemon(home: &std::path::Path, port: u16) -> (Child, String) {
     let bin = env!("CARGO_BIN_EXE_iv-cockpitd");
     let mut child = Command::new(bin)
@@ -33,22 +41,24 @@ fn start_daemon(home: &std::path::Path, port: u16) -> (Child, String) {
                 .unwrap_or("")
                 .trim()
                 .to_string();
+        }
+        if line.contains("launch:") {
             break;
         }
         thread::sleep(Duration::from_millis(50));
     }
     // keep reader alive? drop; daemon continues
     drop(reader);
-    thread::sleep(Duration::from_millis(300));
     (child, token)
 }
 
 #[test]
 fn reject_missing_token() {
     let tmp = tempfile::tempdir().unwrap();
-    let (mut child, _token) = start_daemon(tmp.path(), 18791);
+    let port = free_port();
+    let (mut child, _token) = start_daemon(tmp.path(), port);
     // request without token
-    let mut stream = std::net::TcpStream::connect("127.0.0.1:18791").unwrap();
+    let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
     stream
         .write_all(b"GET /api/threads HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
         .unwrap();
@@ -57,6 +67,7 @@ fn reject_missing_token() {
     stream.read_to_string(&mut resp).unwrap();
     assert!(resp.contains("401"), "expected 401, got: {}", resp);
     let _ = child.kill();
+    let _ = child.wait();
 }
 
 #[test]
@@ -89,9 +100,10 @@ fn non_loopback_bind_rejected() {
 #[test]
 fn loopback_bind_only() {
     let tmp = tempfile::tempdir().unwrap();
-    let (mut child, token) = start_daemon(tmp.path(), 18793);
+    let port = free_port();
+    let (mut child, token) = start_daemon(tmp.path(), port);
     // daemon should be reachable on loopback
-    let mut stream = std::net::TcpStream::connect("127.0.0.1:18793").unwrap();
+    let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
     stream
         .write_all(format!("GET /api/health HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Cockpit-Token: {}\r\nConnection: close\r\n\r\n", token.trim()).as_bytes())
         .unwrap();
@@ -104,4 +116,5 @@ fn loopback_bind_only() {
         resp
     );
     let _ = child.kill();
+    let _ = child.wait();
 }

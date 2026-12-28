@@ -438,3 +438,71 @@ fn nested_blocks_are_masked_in_linear_time() {
     assert!(out.ends_with("next: fine\n"));
     assert_eq!(out.lines().count(), raw.lines().count());
 }
+
+#[test]
+fn later_key_on_the_same_line_extends_the_block() {
+    let raw = "xx token: | **password:** |\n a\n hunter2value\nnext: fine\n";
+    let out = iv::sanitize::mask_multiline_secrets(raw);
+    assert!(!out.contains("hunter2value"), "{out}");
+    assert!(out.ends_with("next: fine\n"));
+
+    let mut long = "token: | ".repeat(20000);
+    long.push_str("\n  body\nnext: fine\n");
+    let out = iv::sanitize::mask_multiline_secrets(&long);
+    assert!(!out.contains("body"));
+}
+
+#[test]
+fn unterminated_pem_masks_only_key_material() {
+    let raw = "-----BEGIN RSA PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,ABCD\n\nMIIEowIBAAKCAQEA\n  \"QUJD\"\nThis is ordinary prose.\n";
+    let out = iv::sanitize::mask_multiline_secrets(raw);
+    assert!(
+        !out.contains("MIIEow") && !out.contains("QUJD") && !out.contains("ABCD"),
+        "{out}"
+    );
+    assert!(out.ends_with("This is ordinary prose.\n"), "{out}");
+    assert_eq!(out.lines().count(), raw.lines().count());
+    assert!(scrub(raw).ends_with("This is ordinary prose.\n"));
+}
+
+fn streamed(raw: &str) -> String {
+    let mut t = iv::sanitize::RedactedTail::new(4096);
+    for chunk in raw.as_bytes().chunks(997) {
+        t.push(chunk);
+    }
+    t.finish()
+}
+
+#[test]
+fn redacted_tail_masks_secrets_across_chunks() {
+    let body = "MIIEowIBAAKCAQEAkeymaterialkeymaterial\n".repeat(1500);
+    for head in [
+        "-----BEGIN RSA PRIVATE KEY-----",
+        "x\u{1}BEGIN PRIVATE KEY",
+        "-----BEGIN PRI\u{7f}VATE KEY-----",
+    ] {
+        let end = if head.contains("RSA") {
+            "END RSA PRIVATE KEY"
+        } else {
+            "END PRIVATE KEY"
+        };
+        let out = streamed(&format!("{head}\n{body}-----{end}-----\nafter\n"));
+        assert!(!out.contains("keymaterial"), "{out}");
+        assert!(out.ends_with("after\n"), "{out}");
+        assert!(!streamed(&format!("{head}\n{body}")).contains("keymaterial"));
+    }
+    let yaml = format!("password: |\n{}\nafter\n", "  hunter2value\n".repeat(4000));
+    let out = streamed(&yaml);
+    assert!(!out.contains("hunter2value"), "{out}");
+    assert!(out.ends_with("after\n"));
+    let gap = format!(
+        "{}password: |\n\n\n  hunter2value\nafter\n",
+        "line of text\n".repeat(1300)
+    );
+    assert!(!streamed(&gap).contains("hunter2value"));
+    let words = format!(
+        "xbegin private key\n{}end private key\n",
+        "plain words here\n".repeat(2000)
+    );
+    assert!(streamed(&words).ends_with("end private key\n"));
+}

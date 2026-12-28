@@ -15,6 +15,8 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 
 pub const CACHE_DIR: &str = ".iv";
 pub const CACHE_FILE: &str = ".iv/index.json";
+/// Prefix of the directory staged before it becomes `.iv/`.
+pub const STAGING_PREFIX: &str = ".iv.tmp-";
 /// Cache file written by earlier versions. It is never read, written or deleted.
 pub const LEGACY_CACHE_FILE: &str = ".iv-index.json";
 
@@ -200,6 +202,37 @@ fn owned_by_iv(dir: &Path) -> bool {
     })
 }
 
+/// Create `.iv/` with its `.gitignore` already inside, so a crash cannot leave an unmarked
+/// directory behind. Returns false when another writer created `.iv/` first.
+fn create_cache_dir(source: &Path) -> io::Result<bool> {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let staging = source.join(format!("{STAGING_PREFIX}{}-{seq}", std::process::id()));
+    fs::create_dir(&staging)?;
+    let ignore = staging.join(".gitignore");
+    let dir = source.join(CACHE_DIR);
+    let result = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&ignore)
+        .and_then(|mut f| f.write_all(IGNORE_ALL))
+        .and_then(|()| {
+            if fs::symlink_metadata(&dir).is_ok() {
+                return Ok(false);
+            }
+            match fs::rename(&staging, &dir) {
+                Ok(()) => Ok(true),
+                Err(_) if fs::symlink_metadata(&dir).is_ok() => Ok(false),
+                Err(e) => Err(e),
+            }
+        });
+    if !matches!(result, Ok(true)) {
+        let _ = fs::remove_file(&ignore);
+        let _ = fs::remove_dir(&staging);
+    }
+    result
+}
+
 fn hidden_from_git(source: &Path) -> bool {
     !inside_repo(source)
         || (ignored(source, CACHE_FILE) && ignored(source, &format!("{CACHE_FILE}.tmp-0-0")))
@@ -240,24 +273,16 @@ impl Index {
         }
         let created = match fs::symlink_metadata(&dir) {
             Ok(_) => false,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => match fs::create_dir(&dir) {
-                Ok(()) => true,
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => false,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => match create_cache_dir(source) {
+                Ok(created) => created,
                 Err(_) => return false,
             },
             Err(_) => return false,
         };
         if created {
-            let ignore = dir.join(".gitignore");
-            let marked = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&ignore)
-                .and_then(|mut f| f.write_all(IGNORE_ALL))
-                .is_ok();
-            let saved = marked && self.save_in(source);
+            let saved = self.save_in(source);
             if !saved {
-                let _ = fs::remove_file(&ignore);
+                let _ = fs::remove_file(dir.join(".gitignore"));
                 let _ = fs::remove_dir(&dir);
             }
             return saved;

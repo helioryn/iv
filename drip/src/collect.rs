@@ -1,5 +1,5 @@
 use crate::fsutil::{lstat_inside, read_regular};
-use crate::index::{stamp_of, Index, IndexEntry, LEGACY_CACHE_FILE};
+use crate::index::{stamp_of, Index, IndexEntry, LEGACY_CACHE_FILE, STAGING_PREFIX};
 use crate::model::{drop_suffix, excerpt, Batch, Candidate, Receipt, SourceStatus};
 use crate::sanitize::mask_multiline_secrets;
 use crate::textutil::{basename, basename_no_md};
@@ -81,26 +81,27 @@ fn list_md_names(source: &Path, rel: &str) -> Option<Vec<String>> {
 }
 
 fn excluded_dir_name(name: &str) -> bool {
-    matches!(
-        name,
-        ".git"
-            | ".iv"
-            | "node_modules"
-            | "target"
-            | "build"
-            | "dist"
-            | "out"
-            | ".next"
-            | ".venv"
-            | "venv"
-            | "vendor"
-            | ".cache"
-            | "coverage"
-            | ".tmp"
-            | "logs"
-            | "approvals"
-            | "tools"
-    )
+    name.starts_with(STAGING_PREFIX)
+        || matches!(
+            name,
+            ".git"
+                | ".iv"
+                | "node_modules"
+                | "target"
+                | "build"
+                | "dist"
+                | "out"
+                | ".next"
+                | ".venv"
+                | "venv"
+                | "vendor"
+                | ".cache"
+                | "coverage"
+                | ".tmp"
+                | "logs"
+                | "approvals"
+                | "tools"
+        )
 }
 
 fn excluded_ext(lower: &str) -> bool {
@@ -131,7 +132,12 @@ pub fn file_allowed(rel: &str) -> bool {
     if lower.contains("secret") || lower.contains("credential") || lower.contains("transcript") {
         return false;
     }
-    if lower == ".ds_store" || name == LEGACY_CACHE_FILE || rel.split('/').any(|c| c == ".iv") {
+    if lower == ".ds_store"
+        || name == LEGACY_CACHE_FILE
+        || rel
+            .split('/')
+            .any(|c| c == ".iv" || c.starts_with(STAGING_PREFIX))
+    {
         return false;
     }
     if excluded_ext(&lower) {

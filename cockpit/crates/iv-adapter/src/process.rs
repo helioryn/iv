@@ -1,7 +1,7 @@
 //! Shared lifecycle for harness subprocesses: each harness runs in its own process group that
 //! ends with its parent, receives forwarded termination signals, and is cleaned up on exit.
 
-use crate::control::SessionControl;
+use crate::control::{SessionControl, StderrSink};
 use crate::{AdapterRun, NormalizedEvent};
 use anyhow::Result;
 use std::io::{BufRead, BufReader, Read};
@@ -10,7 +10,6 @@ use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::mpsc::channel;
 use std::time::{Duration, Instant};
 
-const STDERR_TAIL: usize = 4096;
 const GRACE: Duration = Duration::from_millis(1500);
 const TICK: Duration = Duration::from_millis(20);
 
@@ -107,104 +106,17 @@ fn exited(child: &Child) -> std::io::Result<bool> {
     }
 }
 
-const PEM_KINDS: [&str; 5] = [
-    "rsa private key",
-    "ec private key",
-    "openssh private key",
-    "encrypted private key",
-    "private key",
-];
-const PEM_OVERLAP: usize = 32;
-
-fn next_begin(text: &str, from: usize) -> Option<(usize, &'static str)> {
-    PEM_KINDS
-        .iter()
-        .filter_map(|k| Some((from + text[from..].find(&format!("begin {k}"))?, *k)))
-        .min_by_key(|(at, _)| *at)
-}
-
-/// Follow private-key blocks through `text` for markers that start before `limit`.
-fn pem_state(mut open: Option<&'static str>, text: &str, limit: usize) -> Option<&'static str> {
-    let mut from = 0;
-    while from < limit {
-        match open {
-            Some(kind) => {
-                let end = format!("end {kind}");
-                match text[from..].find(&end) {
-                    Some(at) if from + at < limit => {
-                        from += at + end.len();
-                        open = None;
-                    }
-                    _ => return open,
-                }
-            }
-            None => match next_begin(text, from) {
-                Some((at, kind)) if at < limit => {
-                    from = at + "begin ".len() + kind.len();
-                    open = Some(kind);
-                }
-                _ => return open,
-            },
-        }
-    }
-    open
-}
-
-fn tail_reader(mut r: impl Read) -> String {
-    let mut tail: Vec<u8> = Vec::new();
+fn drain_stderr(mut r: impl Read, mut sink: Option<Box<dyn StderrSink>>) -> String {
     let mut buf = [0u8; 4096];
-    let mut cut = false;
-    let mut open = None;
     while let Ok(n) = r.read(&mut buf) {
         if n == 0 {
             break;
         }
-        tail.extend(
-            buf[..n]
-                .iter()
-                .filter(|&&b| !((b < 32 && !matches!(b, b'\t' | b'\n' | b'\r')) || b == 127)),
-        );
-        if tail.len() > STDERR_TAIL * 2 {
-            // Cut on a line boundary so no marker is split across it.
-            let want = tail.len() - STDERR_TAIL;
-            let drop = match tail[..want].iter().rposition(|&b| b == b'\n') {
-                Some(i) => i + 1,
-                None => want,
-            };
-            let seen: String = tail[..(drop + PEM_OVERLAP).min(tail.len())]
-                .iter()
-                .map(|&b| {
-                    if b.is_ascii() {
-                        b.to_ascii_lowercase() as char
-                    } else {
-                        '?'
-                    }
-                })
-                .collect();
-            open = pem_state(open, &seen, drop);
-            tail.drain(..drop);
-            cut = true;
+        if let Some(sink) = sink.as_mut() {
+            sink.push(&buf[..n]);
         }
     }
-    let mut text = String::from_utf8_lossy(&tail).into_owned();
-    if !cut {
-        return text;
-    }
-    // Drop anything that may continue a multiline secret whose start was discarded.
-    if let Some(kind) = open {
-        let end = format!("end {kind}");
-        let Some(at) = text.to_ascii_lowercase().find(&end) else {
-            return String::new();
-        };
-        text = text[at + end.len()..].to_string();
-    }
-    let Some((_, mut rest)) = text.split_once('\n') else {
-        return String::new();
-    };
-    while rest.starts_with([' ', '\t', '\n', '\r']) {
-        rest = rest.split_once('\n').map_or("", |(_, t)| t);
-    }
-    rest.to_string()
+    sink.map_or_else(String::new, |s| s.finish())
 }
 
 /// Run `cmd` as a supervised harness, streaming each stdout line through `normalize`.
@@ -254,8 +166,9 @@ pub fn run_harness(
         let _ = out_tx.send(());
     });
     let (err_tx, err_rx) = channel();
+    let sink = control.take_stderr_sink();
     std::thread::spawn(move || {
-        let _ = err_tx.send(tail_reader(stderr));
+        let _ = err_tx.send(drain_stderr(stderr, sink));
     });
 
     let status = supervise(&mut child, control);
@@ -360,37 +273,4 @@ pub fn pid_start(pid: u32) -> String {
     }
     let _ = pid;
     String::new()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn body() -> String {
-        "MIIEowIBAAKCAQEAsecretsecretsecretsecret\n".repeat(400)
-    }
-
-    #[test]
-    fn truncated_stderr_drops_orphaned_secret_tails() {
-        let pem = format!(
-            "-----BEGIN RSA PRIVATE KEY-----\n{}-----END RSA PRIVATE KEY-----\nafter\n",
-            body()
-        );
-        assert_eq!(tail_reader(pem.as_bytes()), "after\n");
-
-        let open = format!("-----BEGIN OPENSSH PRIVATE KEY-----\n{}", body());
-        assert_eq!(tail_reader(open.as_bytes()), "");
-
-        let split = format!(
-            "{}-----BEGIN PRIVATE KEY-----\n{}-----END PRIVATE KEY-----\nok",
-            "x".repeat(STDERR_TAIL - 5),
-            body()
-        );
-        assert_eq!(tail_reader(split.as_bytes()), "ok");
-
-        let yaml = format!("password: |\n{}\nnext line\n", "  hunter2\n".repeat(2000));
-        assert_eq!(tail_reader(yaml.as_bytes()), "next line\n");
-
-        assert_eq!(tail_reader("short error\n".as_bytes()), "short error\n");
-    }
 }

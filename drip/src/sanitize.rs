@@ -281,7 +281,8 @@ fn prefix_match_ok(s: &[u8], pos: usize, prefix: &str) -> bool {
     true
 }
 
-/// End of a PEM private-key block: through the matching `END ... PRIVATE KEY` marker line.
+/// End of a PEM private-key block: through the matching `END ... PRIVATE KEY` marker line, or
+/// through the key material that follows when that marker is missing.
 fn pem_end(s: &[u8], low: &str, pos: usize, prefix: &str) -> usize {
     let needle = format!("end {}", &prefix[6..]);
     match find_from(low, &needle, pos + prefix.len()) {
@@ -292,8 +293,61 @@ fn pem_end(s: &[u8], low: &str, pos: usize, prefix: &str) -> usize {
             }
             i
         }
-        None => s.len(),
+        None => unterminated_pem_end(s, pos + prefix.len()),
     }
+}
+
+fn is_base64(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=')
+}
+
+/// Whether `line` could hold part of a PEM body, allowing for quoting and comment prefixes.
+fn pem_material(line: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(line);
+    let body = text.trim_matches(|c: char| {
+        c.is_whitespace() || matches!(c, '"' | '\'' | '`' | '>' | '#' | '*' | '|' | ',' | ';')
+    });
+    let body = body.strip_prefix("//").unwrap_or(body).trim();
+    let body = body.strip_prefix("- ").unwrap_or(body).trim();
+    let body = body.strip_suffix("\\n").unwrap_or(body);
+    if body.is_empty() {
+        return false;
+    }
+    let low = body.to_ascii_lowercase();
+    if [
+        "proc-type:",
+        "dek-info:",
+        "comment:",
+        "version:",
+        "charset:",
+        "hash:",
+    ]
+    .iter()
+    .any(|h| low.starts_with(h))
+    {
+        return true;
+    }
+    if body.bytes().all(is_base64) {
+        return true;
+    }
+    // Wrapped or decorated key material still shows up as a long base64 run.
+    line.split(|&b| !is_base64(b)).any(|run| run.len() >= 20)
+}
+
+fn unterminated_pem_end(s: &[u8], from: usize) -> usize {
+    let mut end = line_end(s, from);
+    let mut lp = next_line_start(s, end);
+    while lp < s.len() {
+        let le = line_end(s, lp);
+        let line = &s[lp..le];
+        if pem_material(line) {
+            end = le;
+        } else if !line.iter().all(u8::is_ascii_whitespace) {
+            break;
+        }
+        lp = next_line_start(s, le);
+    }
+    end
 }
 
 fn redact_prefix_ci(text: &str, prefix: &str) -> String {
@@ -682,7 +736,66 @@ fn block_scalar_end(s: &[u8], v: usize, key_indent: usize) -> usize {
     body_end
 }
 
+/// Finds the end of block scalars, reusing results for keys on the same line.
+struct Blocks<'a> {
+    s: &'a [u8],
+    line_start: usize,
+    line_end: usize,
+    /// Smallest indent resolved on the current line and the block end it produced.
+    best: Option<(usize, usize)>,
+}
+
+impl Blocks<'_> {
+    fn seek(&mut self, p: usize) {
+        if p > self.line_end {
+            self.line_start = self.s[..p]
+                .iter()
+                .rposition(|&c| c == b'\n')
+                .map_or(0, |i| i + 1);
+            self.line_end = line_end(self.s, p);
+            self.best = None;
+        }
+    }
+
+    fn start_of(&self, at: usize) -> usize {
+        if at >= self.line_start {
+            self.line_start
+        } else {
+            self.s[..at]
+                .iter()
+                .rposition(|&c| c == b'\n')
+                .map_or(0, |i| i + 1)
+        }
+    }
+
+    fn end(&mut self, v: usize, indent: usize) -> usize {
+        if let Some((best, end)) = self.best {
+            if indent >= best {
+                return end;
+            }
+        }
+        let end = block_scalar_end(self.s, v, indent);
+        self.best = Some((indent, end));
+        end
+    }
+}
+
 fn assignment_end(text: &str, p: usize) -> Option<(usize, usize)> {
+    let s = text.as_bytes();
+    assignment_with(text, p, |start, v| {
+        let line_start = s[..start]
+            .iter()
+            .rposition(|&c| c == b'\n')
+            .map_or(0, |i| i + 1);
+        block_scalar_end(s, v, start - line_start)
+    })
+}
+
+fn assignment_with(
+    text: &str,
+    p: usize,
+    block: impl FnOnce(usize, usize) -> usize,
+) -> Option<(usize, usize)> {
     let s = text.as_bytes();
     let n = s.len();
     let mut q = p;
@@ -716,12 +829,7 @@ fn assignment_end(text: &str, p: usize) -> Option<(usize, usize)> {
         v += 1;
     }
     if v >= n || matches!(s[v], b'\n' | b'\r' | b'|' | b'>') {
-        let line_start = s[..replace_start]
-            .iter()
-            .rposition(|&c| c == b'\n')
-            .map_or(0, |i| i + 1);
-        let key_indent = replace_start - line_start;
-        return Some((replace_start, block_scalar_end(s, v, key_indent)));
+        return Some((replace_start, block(replace_start, v)));
     }
     let first = s[v];
     if first == b'"' || first == b'\'' {
@@ -816,30 +924,43 @@ fn multiline_spans(text: &str) -> Vec<(usize, usize)> {
             }
         }
     }
+    let mut blocks = Blocks {
+        s,
+        line_start: 0,
+        line_end: line_end(s, 0),
+        best: None,
+    };
     let mut covered = 0;
-    for (i, &b) in s.iter().enumerate() {
-        // A block nested in an already masked block cannot extend past it.
-        if i < covered {
+    let mut i = 0;
+    while i < s.len() {
+        // Keys later on the same line may open a longer block; keys inside the body cannot.
+        if i < covered && i > blocks.line_end {
+            i = covered;
             continue;
         }
+        let b = s[i];
         if b == b'=' || b == b':' {
-            for (start, end) in [assignment_end(text, i), bold_block_end(text, i)]
-                .into_iter()
-                .flatten()
-            {
-                if s[start..end].contains(&b'\n') {
+            blocks.seek(i);
+            let found = assignment_with(text, i, |start, v| {
+                let indent = start - blocks.start_of(start);
+                blocks.end(v, indent)
+            });
+            let bold = bold_block_end(text, i, &mut blocks);
+            for (start, end) in [found, bold].into_iter().flatten() {
+                if end > blocks.line_end && s[start..end].contains(&b'\n') {
                     covered = covered.max(end);
                     spans.push((start, end));
                 }
             }
         }
+        i += 1;
     }
     spans.sort_unstable();
     spans
 }
 
 /// A markdown bold key (`**Password:** |`) followed by a block scalar or indented continuation.
-fn bold_block_end(text: &str, p: usize) -> Option<(usize, usize)> {
+fn bold_block_end(text: &str, p: usize, blocks: &mut Blocks) -> Option<(usize, usize)> {
     let s = text.as_bytes();
     let after = text[p + 1..].strip_prefix("**")?;
     let key_end = p;
@@ -858,15 +979,12 @@ fn bold_block_end(text: &str, p: usize) -> Option<(usize, usize)> {
     if v >= s.len() || !matches!(s[v], b'\n' | b'\r' | b'|' | b'>') {
         return None;
     }
-    let line_start = s[..k]
-        .iter()
-        .rposition(|&c| c == b'\n')
-        .map_or(0, |i| i + 1);
+    let line_start = blocks.start_of(k);
     let indent = s[line_start..]
         .iter()
         .take_while(|&&c| c == b' ' || c == b'\t')
         .count();
-    Some((k - 2, block_scalar_end(s, v, indent)))
+    Some((k - 2, blocks.end(v, indent)))
 }
 
 fn apply_mask(text: &str, spans: Vec<(usize, usize)>) -> String {
@@ -916,6 +1034,153 @@ pub fn mask_multiline_secrets(text: &str) -> String {
     } else {
         apply_mask(&base, spans)
     }
+}
+
+/// Redacts a stream of text as it arrives and keeps only its tail. Secrets are masked before
+/// anything is discarded, and a secret that is still open is carried into the next chunk.
+pub struct RedactedTail {
+    pending: Vec<u8>,
+    tail: String,
+    limit: usize,
+    skipping: bool,
+}
+
+impl RedactedTail {
+    pub fn new(limit: usize) -> Self {
+        Self {
+            pending: Vec::new(),
+            tail: String::new(),
+            limit,
+            skipping: false,
+        }
+    }
+
+    pub fn push(&mut self, mut bytes: &[u8]) {
+        if self.skipping {
+            let Some(nl) = bytes.iter().position(|&b| b == b'\n') else {
+                return;
+            };
+            bytes = &bytes[nl + 1..];
+            self.skipping = false;
+        }
+        self.pending.extend_from_slice(bytes);
+        if self.pending.len() > self.limit * 4 {
+            self.flush();
+        }
+    }
+
+    pub fn finish(mut self) -> String {
+        let rest = String::from_utf8_lossy(&self.pending).into_owned();
+        self.keep(&rest);
+        self.tail
+    }
+
+    fn keep(&mut self, raw: &str) {
+        self.tail.push_str(&scrub(&mask_multiline_secrets(raw)));
+        if self.tail.len() > self.limit {
+            let mut cut = self.tail.len() - self.limit;
+            while !self.tail.is_char_boundary(cut) {
+                cut += 1;
+            }
+            self.tail.drain(..cut);
+        }
+    }
+
+    fn flush(&mut self) {
+        let nl = self.pending.iter().rposition(|&b| b == b'\n');
+        let Some(nl) = nl.filter(|&nl| self.pending.len() - nl <= self.limit * 4) else {
+            // A single enormous line: redact it whole and drop the rest of that line.
+            let all = String::from_utf8_lossy(&self.pending).into_owned();
+            self.keep(&all);
+            self.tail.push('\n');
+            self.pending.clear();
+            self.skipping = true;
+            return;
+        };
+        let head = String::from_utf8_lossy(&self.pending[..=nl]).into_owned();
+        let rest = self.pending[nl + 1..].to_vec();
+        let cut = open_secret_start(&head);
+        self.keep(&head[..cut]);
+        let mut carry = head[cut..].to_string();
+        if carry.len() > self.limit {
+            carry = shrink_open_secret(&carry, self.limit);
+        }
+        self.pending = carry.into_bytes();
+        self.pending.extend_from_slice(&rest);
+    }
+}
+
+/// Start of the line holding the earliest multiline secret that may continue past `text`.
+fn open_secret_start(text: &str) -> usize {
+    let spaced: String = text
+        .chars()
+        .map(|c| if is_control(c) { ' ' } else { c })
+        .collect();
+    let body_end = text.trim_end().len();
+    let mut start = multiline_spans(&spaced)
+        .into_iter()
+        .filter(|&(_, end)| end >= body_end)
+        .map(|(start, _)| start)
+        .min();
+    // Control bytes inside a marker are only visible once stripped.
+    if text.chars().any(is_control) {
+        let mut map = Vec::with_capacity(text.len() + 1);
+        let mut stripped = String::with_capacity(text.len());
+        for (i, c) in text.char_indices() {
+            if !is_control(c) {
+                map.extend(i..i + c.len_utf8());
+                stripped.push(c);
+            }
+        }
+        map.push(text.len());
+        let end_at = stripped.trim_end().len();
+        let other = multiline_spans(&stripped)
+            .into_iter()
+            .filter(|&(_, end)| end >= end_at)
+            .map(|(s, _)| map[s])
+            .min();
+        start = match (start, other) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+    }
+    // A key at the very end may open a block on the next line.
+    let last = text.trim_end();
+    let last_start = last.rfind('\n').map_or(0, |i| i + 1);
+    let start = start.map_or(last_start, |s| s.min(last_start));
+    text[..start].rfind('\n').map_or(0, |i| i + 1)
+}
+
+/// Keep the opening line of a long open secret and the shape of its last line.
+fn shrink_open_secret(carry: &str, limit: usize) -> String {
+    let (first, rest) = carry.split_once('\n').unwrap_or((carry, ""));
+    if first.len() > limit {
+        // Too long to carry: keep a redacted stand-in that still opens the same kind of block.
+        let low = strip_control_bytes(first).to_ascii_lowercase();
+        let pem = PREFIXES
+            .iter()
+            .filter(|p| p.starts_with("begin "))
+            .filter_map(|p| low.rfind(p).map(|at| (at, *p)))
+            .max();
+        let opener = match pem {
+            Some((_, p)) => p.to_string(),
+            None => "password: |".to_string(),
+        };
+        return format!("{opener}\n AAAA\n");
+    }
+    if rest.trim().is_empty() {
+        return format!("{first}\n");
+    }
+    let last = rest
+        .lines()
+        .rev()
+        .find(|l| !l.trim().is_empty())
+        .unwrap_or("");
+    let indent: String = last
+        .chars()
+        .take_while(|c| *c == ' ' || *c == '\t')
+        .collect();
+    format!("{first}\n{indent}AAAA\n")
 }
 
 pub fn scrub(text: &str) -> String {
