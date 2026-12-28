@@ -173,7 +173,7 @@ impl Adapter for CodexAdapter {
         &self,
         prompt: &str,
         cwd: &std::path::Path,
-        _mode: PermissionMode,
+        mode: PermissionMode,
     ) -> Result<AdapterRun> {
         let version = self.detect()?;
         if !Self::is_supported_version(&version) {
@@ -182,12 +182,10 @@ impl Adapter for CodexAdapter {
                 version
             ));
         }
-        let output = Command::new(&self.command)
-            .arg("exec")
-            .arg("--json")
-            .arg(prompt)
-            .current_dir(cwd)
-            .output()?;
+        let mut cmd = Command::new(&self.command);
+        cmd.arg("exec").arg("--json");
+        apply_codex_mode(&mut cmd, mode);
+        let output = cmd.arg(prompt).current_dir(cwd).output()?;
         let lines: Vec<String> = String::from_utf8_lossy(&output.stdout)
             .lines()
             .map(|s| s.to_string())
@@ -205,7 +203,7 @@ impl Adapter for CodexAdapter {
         &self,
         prompt: &str,
         cwd: &std::path::Path,
-        _mode: PermissionMode,
+        mode: PermissionMode,
         control: &iv_adapter::control::SessionControl,
     ) -> Result<AdapterRun> {
         let version = self.detect()?;
@@ -216,9 +214,25 @@ impl Adapter for CodexAdapter {
             ));
         }
         let mut cmd = Command::new(&self.command);
-        cmd.args(["exec", "--json", prompt]).current_dir(cwd);
+        cmd.args(["exec", "--json"]);
+        apply_codex_mode(&mut cmd, mode);
+        cmd.arg(prompt).current_dir(cwd);
         iv_adapter::process::run_harness("codex", cmd, control, |line| {
             Self::normalize_lines(&[line.to_string()])
         })
+    }
+}
+
+fn apply_codex_mode(cmd: &mut Command, mode: PermissionMode) {
+    match mode {
+        PermissionMode::FullAccess => {
+            cmd.args(["--sandbox", "danger-full-access"]);
+        }
+        PermissionMode::PlanOnly => {
+            cmd.args(["--sandbox", "read-only"]);
+        }
+        PermissionMode::Supervised | PermissionMode::AutoAccept | PermissionMode::Auto => {
+            cmd.args(["--sandbox", "workspace-write"]);
+        }
     }
 }

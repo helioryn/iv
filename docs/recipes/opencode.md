@@ -48,3 +48,10 @@ iv pack --task T-20260115-001 --budget 4000 --source "$src" --out examples/recip
 ```
 
 Full format and safety rules: [`docs/FORMAT.md`](../FORMAT.md) ("Recipes (S3)").
+
+## Permission modes
+
+`opencode run` rejects permission prompts unless `--auto` is set. The cockpit omits
+`--auto` for Supervised and Plan-only, and passes it for Auto, Auto-accept and Full
+access. OpenCode has no finer CLI mapping for those modes. Git actions still go
+through the cockpit policy engine.

@@ -26,7 +26,7 @@ CREATE TABLE IF NOT EXISTS roster_assignment (
 );
 
 CREATE TABLE IF NOT EXISTS task (
-    id TEXT PRIMARY KEY,
+    id TEXT NOT NULL,
     project_id TEXT NOT NULL REFERENCES project(id),
     title TEXT NOT NULL,
     status TEXT NOT NULL,
@@ -36,7 +36,8 @@ CREATE TABLE IF NOT EXISTS task (
     brief_path TEXT,
     links TEXT,
     created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (project_id, id)
 );
 
 CREATE TABLE IF NOT EXISTS decision (

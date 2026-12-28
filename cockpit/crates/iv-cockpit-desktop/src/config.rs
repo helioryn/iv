@@ -127,22 +127,31 @@ pub fn resolve_ui_dir() -> Result<PathBuf> {
         );
     }
 
-    let mut candidates = Vec::new();
-    if let Ok(exe) = env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            candidates.push(dir.join("ui"));
-            candidates.push(dir.join("../Resources/ui"));
-            candidates.push(dir.join("../lib/iv-cockpit-desktop/ui"));
-        }
-    }
-
+    let exe = env::current_exe().ok();
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    candidates.push(manifest.join("../../ui/dist"));
+    find_ui_dir(
+        exe.as_deref().and_then(Path::parent),
+        &[manifest.join("../../ui/dist")],
+    )
+    .with_context(|| "UI bundle not found; run `npm run build` in cockpit/ui or set IV_UI_DIR")
+}
 
+/// Lookup order: beside the executable, then the bundle resource directory
+/// (`resources/ui`, macOS `Resources/ui`, Linux `lib/<id>/ui`), then extra paths.
+pub fn find_ui_dir(host_dir: Option<&Path>, extra: &[PathBuf]) -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some(dir) = host_dir {
+        candidates.push(dir.join("ui"));
+        candidates.push(dir.join("resources").join("ui"));
+        candidates.push(dir.join("../Resources/ui"));
+        candidates.push(dir.join("../lib/iv-cockpit-desktop/ui"));
+        candidates.push(dir.join("../lib/org.helioryn.iv.cockpit/ui"));
+    }
+    candidates.extend(extra.iter().cloned());
     candidates
         .into_iter()
         .find(|p| p.join("index.html").is_file())
-        .with_context(|| "UI bundle not found; run `npm run build` in cockpit/ui or set IV_UI_DIR")
+        .and_then(|p| std::path::absolute(p).ok())
 }
 
 /// Find the `iv` context drip executable. Without one the daemon still starts and records that
@@ -300,6 +309,29 @@ mod tests {
         let beside = make(&host);
         assert_eq!(find(), Some(beside));
         assert_eq!(find_iv_bin(None, None, None, None), None);
+    }
+
+    #[test]
+    fn finds_the_ui_beside_the_executable_and_in_bundle_resources() {
+        let tmp = tempdir().unwrap();
+        let host = tmp.path().join("bin");
+        fs::create_dir_all(&host).unwrap();
+        let write = |dir: &Path| {
+            fs::create_dir_all(dir).unwrap();
+            fs::write(dir.join("index.html"), b"<html></html>").unwrap();
+        };
+        let resources = tmp.path().join("Resources/ui");
+        write(&resources);
+        let found = find_ui_dir(Some(&host), &[]).unwrap();
+        assert!(found.ends_with("Resources/ui"), "{found:?}");
+        let beside = host.join("ui");
+        write(&beside);
+        let found = find_ui_dir(Some(&host), &[]).unwrap();
+        assert!(
+            found.ends_with("bin/ui") || found.ends_with("ui"),
+            "{found:?}"
+        );
+        assert!(!found.to_string_lossy().contains("Resources"));
     }
 
     #[test]

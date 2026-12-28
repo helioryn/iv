@@ -365,7 +365,7 @@ fn git_actions_never_include_iv_files() {
     std::fs::write(dest.join("a.txt"), "hello").unwrap();
     let st = WorktreeManager::status(&dest).unwrap();
     assert!(!st.untracked.iter().any(|p| p.contains(".iv")));
-    assert!(!WorktreeManager::diff_untracked(&dest)
+    assert!(!WorktreeManager::diff_untracked(&dest, None)
         .unwrap()
         .contains("privatepack"));
     WorktreeManager::commit(&dest, "add a").unwrap();
@@ -452,4 +452,110 @@ fn migrations_apply_to_fresh_and_existing_databases() {
         drop(db);
         assert_eq!(names(&Database::open(&path).unwrap()), all);
     }
+}
+
+#[test]
+fn default_branch_comes_from_remote_head_not_checkout() {
+    let repo = TempDir::new().unwrap();
+    init_repo(repo.path());
+    Command::new("git")
+        .arg("-C")
+        .arg(repo.path())
+        .args(["checkout", "-qb", "feature"])
+        .status()
+        .unwrap();
+    let remote = TempDir::new().unwrap();
+    Command::new("git")
+        .arg("clone")
+        .arg("--bare")
+        .arg("-q")
+        .arg(repo.path())
+        .arg(remote.path())
+        .status()
+        .unwrap();
+    Command::new("git")
+        .arg("-C")
+        .arg(remote.path())
+        .args(["symbolic-ref", "HEAD", "refs/heads/main"])
+        .status()
+        .ok();
+    Command::new("git")
+        .arg("-C")
+        .arg(repo.path())
+        .args(["remote", "add", "origin", remote.path().to_str().unwrap()])
+        .status()
+        .unwrap();
+    Command::new("git")
+        .arg("-C")
+        .arg(repo.path())
+        .args(["fetch", "-q", "origin"])
+        .status()
+        .unwrap();
+    Command::new("git")
+        .arg("-C")
+        .arg(repo.path())
+        .args(["remote", "set-head", "origin", "-a"])
+        .status()
+        .ok();
+    let got = WorktreeManager::default_branch(repo.path()).unwrap();
+    assert_ne!(got, "feature");
+    assert!(got == "main" || got == "master", "{got}");
+}
+
+#[test]
+fn secret_scan_covers_untracked_directories_and_skips_type_annotations() {
+    let repo = TempDir::new().unwrap();
+    init_repo(repo.path());
+    let dest = repo.path().parent().unwrap().join("wt-secret-dir");
+    WorktreeManager::create(repo.path(), &dest, "iv/secret-dir", "HEAD").unwrap();
+    std::fs::create_dir_all(dest.join("nested/dir")).unwrap();
+    std::fs::write(dest.join("nested/dir/leak.env"), "DB_PASSWORD=hunter2\r\n").unwrap();
+    let err = WorktreeManager::commit(&dest, "leak nested").unwrap_err();
+    assert!(err.to_string().contains("secret"), "{err}");
+
+    std::fs::remove_dir_all(dest.join("nested")).unwrap();
+    std::fs::write(
+        dest.join("types.rs"),
+        "token: String\npassword: Option<String>\n",
+    )
+    .unwrap();
+    WorktreeManager::commit(&dest, "types only").unwrap();
+
+    std::fs::write(
+        dest.join("pem.txt"),
+        "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA\n",
+    )
+    .unwrap();
+    let err = WorktreeManager::commit(&dest, "pem").unwrap_err();
+    assert!(err.to_string().contains("secret"), "{err}");
+    let _ = WorktreeManager::remove(repo.path(), &dest, true);
+}
+
+#[test]
+fn untracked_diff_honors_path_filters() {
+    let repo = TempDir::new().unwrap();
+    init_repo(repo.path());
+    let dest = repo.path().parent().unwrap().join("wt-untracked-path");
+    WorktreeManager::create(repo.path(), &dest, "iv/untracked-path", "HEAD").unwrap();
+    std::fs::create_dir_all(dest.join("keep")).unwrap();
+    std::fs::write(dest.join("keep/a.txt"), "alpha\n").unwrap();
+    std::fs::write(dest.join("other.txt"), "omega\n").unwrap();
+    let all = WorktreeManager::diff_untracked(&dest, None).unwrap();
+    assert!(all.contains("alpha"), "{all}");
+    assert!(all.contains("omega"), "{all}");
+    let keep = WorktreeManager::diff_untracked(&dest, Some("keep/a.txt")).unwrap();
+    assert!(keep.contains("alpha"), "{keep}");
+    assert!(!keep.contains("omega"), "{keep}");
+    let _ = WorktreeManager::remove(repo.path(), &dest, true);
+}
+
+#[test]
+fn push_refuses_unknown_remote() {
+    let repo = TempDir::new().unwrap();
+    init_repo(repo.path());
+    let dest = repo.path().parent().unwrap().join("wt-remote");
+    WorktreeManager::create(repo.path(), &dest, "iv/remote-guard", "HEAD").unwrap();
+    let err = WorktreeManager::push(&dest, Some("not-a-remote"), None, false).unwrap_err();
+    assert!(err.to_string().contains("unknown remote"), "{err}");
+    let _ = WorktreeManager::remove(repo.path(), &dest, true);
 }

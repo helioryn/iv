@@ -123,3 +123,15 @@ local-only until the owner approves a remote-access design.
 
 The current cockpit UI is a functional first layout. A flashy, modern visual
 redesign is recorded for a later slice and stays out of P3-S6.
+
+## Permission modes and adapters
+
+The cockpit policy engine always applies. Harness CLIs get extra flags only when they
+expose a stable equivalent:
+
+- Claude Code: `--permission-mode default|acceptEdits|auto|plan|bypassPermissions`.
+- Codex: `--sandbox workspace-write|read-only|danger-full-access`. Plan-only maps to
+  `read-only`; Full access maps to `danger-full-access`.
+- OpenCode: `opencode run` has no per-mode flag. Supervised and plan-only omit
+  `--auto`, so permission prompts are rejected. Auto, auto-accept and full access
+  pass `--auto`. Git actions still go through the cockpit policy engine.

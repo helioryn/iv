@@ -389,27 +389,32 @@ impl<'a> Institution<'a> {
     }
 
     pub fn get_task(&self, id: &str) -> Result<TaskRecord> {
-        self.conn
-            .query_row(
-                "SELECT id,project_id,title,status,owner_role,risk_tier,thread_ids,brief_path,links,created_at,updated_at FROM task WHERE id=?1",
-                [id],
-                |r| {
-                    Ok(TaskRecord {
-                        id: r.get(0)?,
-                        project_id: r.get(1)?,
-                        title: r.get(2)?,
-                        status: r.get(3)?,
-                        owner_role: r.get(4)?,
-                        risk_tier: r.get(5)?,
-                        thread_ids: r.get(6)?,
-                        brief_path: r.get(7)?,
-                        links: r.get(8)?,
-                        created_at: r.get(9)?,
-                        updated_at: r.get(10)?,
-                    })
-                },
-            )
-            .map_err(|e| e.into())
+        let mut stmt = self.conn.prepare(
+            "SELECT id,project_id,title,status,owner_role,risk_tier,thread_ids,brief_path,links,created_at,updated_at FROM task WHERE id=?1",
+        )?;
+        let mut rows = stmt.query_map([id], |r| {
+            Ok(TaskRecord {
+                id: r.get(0)?,
+                project_id: r.get(1)?,
+                title: r.get(2)?,
+                status: r.get(3)?,
+                owner_role: r.get(4)?,
+                risk_tier: r.get(5)?,
+                thread_ids: r.get(6)?,
+                brief_path: r.get(7)?,
+                links: r.get(8)?,
+                created_at: r.get(9)?,
+                updated_at: r.get(10)?,
+            })
+        })?;
+        let first = rows
+            .next()
+            .transpose()?
+            .ok_or_else(|| anyhow::anyhow!("task not found"))?;
+        if rows.next().is_some() {
+            bail!("task id {id} exists in more than one project");
+        }
+        Ok(first)
     }
 
     pub fn list_tasks(&self, project_id: Option<&str>) -> Result<Vec<TaskRecord>> {
@@ -457,8 +462,8 @@ impl<'a> Institution<'a> {
         let now = Utc::now().to_rfc3339();
         let created = Utc::now().format("%Y-%m-%d").to_string();
         self.conn.execute(
-            "UPDATE task SET status=?1, updated_at=?2 WHERE id=?3",
-            params![status, now, id],
+            "UPDATE task SET status=?1, updated_at=?2 WHERE project_id=?3 AND id=?4",
+            params![status, now, task.project_id, id],
         )?;
         if let Some(rel) = &task.brief_path {
             let task_path = root.join(rel);
@@ -744,7 +749,8 @@ impl<'a> Institution<'a> {
             .join(&project_id)
             .join(format!("{}-review", thread_id));
         if dest.exists() {
-            WorktreeManager::remove(Path::new(&repo), &dest, true).ok();
+            WorktreeManager::restore_writable_checkout(&dest)?;
+            WorktreeManager::remove(Path::new(&repo), &dest, true)?;
         }
         WorktreeManager::create_readonly_checkout(Path::new(&repo), &dest, &head)?;
         let now = Utc::now().to_rfc3339();
@@ -914,14 +920,17 @@ impl<'a> Institution<'a> {
 
     /// Refresh checks from the thread PR. On lookup failure, store `unknown` so a stale green cannot linger.
     pub fn refresh_checks_status(&self, thread_id: &str) -> Result<String> {
-        let worktree: Option<String> = self.conn.query_row(
-            "SELECT worktree_path FROM thread WHERE id=?1",
+        let (worktree, head_sha): (Option<String>, Option<String>) = self.conn.query_row(
+            "SELECT worktree_path, head_sha FROM thread WHERE id=?1",
             [thread_id],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
+        let expected = head_sha.unwrap_or_default();
         let status = match worktree.as_deref() {
-            Some(wt) if !wt.is_empty() => WorktreeManager::pr_checks_status(Path::new(wt))
-                .unwrap_or_else(|_| "unknown".into()),
+            Some(wt) if !wt.is_empty() => {
+                WorktreeManager::pr_checks_status(Path::new(wt), &expected)
+                    .unwrap_or_else(|_| "unknown".into())
+            }
             _ => "unknown".into(),
         };
         // The UI refreshes readiness on thread events, so an unchanged status must not log one.
@@ -1096,7 +1105,7 @@ impl<'a> Institution<'a> {
                 self.conn.execute(
                     "INSERT INTO task (id,project_id,title,status,owner_role,brief_path,created_at,updated_at)
                      VALUES (?1,?2,?3,?4,?5,?6,?7,?7)
-                     ON CONFLICT(id) DO UPDATE SET title=excluded.title, status=excluded.status, owner_role=excluded.owner_role, updated_at=excluded.updated_at",
+                     ON CONFLICT(project_id, id) DO UPDATE SET title=excluded.title, status=excluded.status, owner_role=excluded.owner_role, updated_at=excluded.updated_at",
                     params![
                         row.id,
                         project_id,
@@ -1162,7 +1171,7 @@ impl<'a> Institution<'a> {
                 self.conn.execute(
                     "INSERT INTO task (id,project_id,title,status,owner_role,risk_tier,brief_path,created_at,updated_at)
                      VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?8)
-                     ON CONFLICT(id) DO UPDATE SET title=excluded.title, status=excluded.status, owner_role=excluded.owner_role, risk_tier=excluded.risk_tier, brief_path=excluded.brief_path, updated_at=excluded.updated_at",
+                     ON CONFLICT(project_id, id) DO UPDATE SET title=excluded.title, status=excluded.status, owner_role=excluded.owner_role, risk_tier=excluded.risk_tier, brief_path=excluded.brief_path, updated_at=excluded.updated_at",
                     params![doc.id, project_id, title, status, owner, risk, rel, now],
                 )?;
             }
