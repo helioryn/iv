@@ -1,0 +1,17 @@
+[package]
+name = "iv-cockpit-core"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+iv-adapter = { path = "../iv-adapter" }
+anyhow = { workspace = true }
+chrono = { workspace = true }
+rusqlite = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tempfile = { workspace = true }
+uuid = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
