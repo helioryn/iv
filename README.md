@@ -1,3 +1,18 @@
+<p align="center">
+  <img src="brand/iv-logo-a-blood.png" alt="IV — the context drip" width="240">
+</p>
+
+<p align="center">
+  <a href="outreach/iv-intro-v2.mp4">
+    <img src="outreach/iv-intro-poster.jpg" alt="Watch the 30-second IV intro video" width="720">
+  </a>
+</p>
+
+<p align="center">
+  <a href="outreach/iv-intro-v2.mp4">▶ Watch the 30-second intro video</a>
+  · <a href="https://helioryn.com/products">Helioryn products</a>
+</p>
+
 # IV — the context drip
 
 **IV** is a Rust-native local context service for AI agents: it keeps a curated long-term memory of a
@@ -8,6 +23,24 @@ project and **drips only the right facts into each agent session, within a token
 > Pre-alpha, early. Local-first, no telemetry, no accounts.
 >
 > **Status (owner, 2026-12-24):** IV is an independent exploratory project — **not a product yet, no release schedule**, not tied to any launch. Research, prototypes and specs only.
+
+## Current state — January 2027
+
+- **Rust-native core.** `drip/` is the context drip CLI (`drip`, `pack`, `serve`), `cockpit/` is the
+  loopback cockpit workspace, and `io-lens/` is the standalone I/O monitor. TypeScript/React remains
+  the cockpit UI.
+- **Context drip v1 S1–S4 merged:** task/question/explain/snapshot packs, agent recipes, stdio MCP
+  server (`iv serve`; tools `iv_drip`, `iv_pack`), and the incremental index cache.
+- **I/O lens slices 1–3 merged:** file watcher, network/process I/O, and model-call token usage.
+- **Cockpit P3-S1–P3-S4 merged:** headless shell, loopback API + React/Vite UI, harness breadth
+  (OpenCode/Claude Code/Codex adapters), and diff review/git actions/permission modes/policy.
+  Browser session start (#31) and the Rust context-drip rewrite (#30) are merged too.
+- **In review / planned:** P3-S5 institution layer (in review); P3-S6 desktop client and
+  remote-access proposal are planned and owner-gated. Still pre-alpha, local-only, no release
+  schedule; stdio MCP only, no public HTTP/network serving.
+- **Brand and promo:** blood-bag logo in [`brand/iv-logo-a-blood.png`](brand/iv-logo-a-blood.png),
+  30-second 1080p intro video in [`outreach/iv-intro-v2.mp4`](outreach/iv-intro-v2.mp4), poster
+  [`outreach/iv-intro-poster.jpg`](outreach/iv-intro-poster.jpg).
 
 ## Vision — a standalone Rust studio (best of Studio + T3 Code)
 
@@ -50,7 +83,7 @@ the best of both worlds:
 Everything IV owns is written in Rust. Owner instruction 2026-12-28: no Blood; change IV to Rust.
 See `AGENTS.md`.
 
-## Slice 1 — context drip (current)
+## Slice 1 — context drip (implemented)
 
 ```sh
 cargo run --manifest-path drip/Cargo.toml -- drip --task T-20261224-177 --budget 4000 --out context-pack
@@ -85,7 +118,9 @@ Layout:
   the original `~/Projects/studio` records.
 - `examples/recipes/` — recipe examples, regenerated from a copy of `fixtures/studio` outside any
   git repository.
-- `docs/` — `FORMAT.md`, `ROADMAP.md`.
+- `docs/` — `FORMAT.md`, `ROADMAP.md`, `PHASE3.md`, `recipes/`.
+- `brand/` — official logo asset (`iv-logo-a-blood.png`).
+- `outreach/` — 30-second intro video (`iv-intro-v2.mp4`) and poster (`iv-intro-poster.jpg`).
 
 Requires Rust 1.85 or newer. Checks: `cargo fmt`, `cargo clippy --all-targets -- -D warnings`, `cargo test` in `drip/`.
 
