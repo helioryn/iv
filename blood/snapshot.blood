@@ -1,0 +1,350 @@
+// Port of drip/src/snapshot.rs (spec section 11): frozen source evidence
+// written next to the pack as `snapshot.json` (opt-in `--snapshot`).
+namespace iv.snapshot
+
+pub const MAX_EVIDENCE_LINES: u64 = 8
+pub const MAX_EVIDENCE_CHARS: u64 = 240
+pub const MAX_SOURCE_BYTES: u64 = 1048576
+
+pub struct SnapshotFile {
+    pub path: str
+    pub available: bool
+    pub bytes: u64
+    pub lines: u64
+    pub fnv64: str
+}
+
+pub struct SnapshotCommit {
+    pub sha: str
+    pub subject: str
+    pub included: bool
+}
+
+pub struct SnapshotFact {
+    pub id: str
+    pub kind: str
+    pub receipt: iv.model.Receipt
+    pub score: u64
+    pub reason: str
+    pub excerpt: str
+    pub included: bool
+    pub omitted_reason: str
+    pub evidence: Vec<str>
+    pub evidence_note: str
+}
+
+pub struct Snapshot {
+    pub schema: u64
+    pub generator: str
+    pub toolchain: str
+    pub pack_schema: u64
+    pub mode: str
+    pub task: str
+    pub task_title: str
+    pub budget: u64
+    pub source: iv.model.SourceInfo
+    pub stats: iv.model.PackStats
+    pub files: Vec<SnapshotFile>
+    pub commits: Vec<SnapshotCommit>
+    pub facts: Vec<SnapshotFact>
+}
+
+// Read one cited file: regular files only, at most 1 MiB, no symlinks,
+// inside the root. Returns the lstat length (0 if unsafe/unstatable) and
+// the contents when readable.
+priv fn probe_file(source: str, rel: str) -> (u64, Option<str>) needs { std.sys.Fs } {
+    if !iv.sanitize.is_safe_relative(rel) {
+        return (0, .None)
+    }
+    let found = iv.fsutil.lstat_inside(source, rel)
+    if found is .Some(pair) {
+        return (pair.1.len, iv.fsutil.read_regular(pair.0, pair.1, .Some(MAX_SOURCE_BYTES)))
+    }
+    (0, .None)
+}
+
+// Rust str::lines(): split on \n, strip a trailing \r from each line, and
+// a trailing newline does not produce a final empty line.
+priv fn rust_lines(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = text.len()
+    let start: u64 = 0
+    for i in 0..n {
+        if text.byte(i) == 10u8 {
+            let end = if i > start && text.byte(i - 1) == 13u8 { i - 1 } else { i }
+            out.push(text[start..end].clone())
+            start = i + 1
+        }
+    }
+    if start < n {
+        let end = if text.byte(n - 1) == 13u8 { n - 1 } else { n }
+        out.push(text[start..end].clone())
+    }
+    out
+}
+
+priv fn scrub_line(raw: str) -> str {
+    iv.textutil.limit(iv.sanitize.scrub(raw).trim(), MAX_EVIDENCE_CHARS)
+}
+
+pub fn build(source: str, pack: iv.model.Pack, question: bool) -> Snapshot
+    needs { std.sys.Fs } {
+    // Per distinct cited path, in first-citation order: masked lines.
+    let cache_paths: Vec<str> = []
+    let cache_lines: Vec<Vec<str>> = []
+    let committed: Vec<str> = []
+    let files: Vec<SnapshotFile> = []
+    let commits: Vec<SnapshotCommit> = []
+    let facts: Vec<SnapshotFact> = []
+    for f in pack.facts {
+        let evidence: Vec<str> = []
+        let note = ""
+        let r = f.receipt
+        if r.kind == "commit" {
+            note = "commit receipt (see commits)"
+            if !committed.contains(r.sha.clone()) {
+                committed.push(r.sha.clone())
+                let subject = f.text.clone()
+                for i in 0..f.text.len() {
+                    if f.text.byte(i) == 32u8 {
+                        subject = f.text[i + 1..f.text.len()].clone()
+                        break
+                    }
+                }
+                commits.push(SnapshotCommit {
+                    sha: r.sha.clone(),
+                    subject,
+                    included: f.included,
+                })
+            }
+        } else {
+            let lines: Vec<str> = []
+            let cached = false
+            for i in 0..cache_paths.len() {
+                if cache_paths[i] == r.path {
+                    lines = cache_lines[i].clone()
+                    cached = true
+                    break
+                }
+            }
+            if !cached {
+                let probed = probe_file(source, r.path)
+                let text = probed.1
+                if text is .Some(t) {
+                    lines = rust_lines(iv.sanitize.mask_multiline_secrets(t))
+                }
+                let fnv = if text is .Some(t) {
+                    iv.textutil.hex16(iv.textutil.fnv1a64(std.bytes.of_str(t)))
+                } else {
+                    ""
+                }
+                files.push(SnapshotFile {
+                    path: r.path.clone(),
+                    available: text is .Some(_),
+                    bytes: probed.0,
+                    lines: lines.len(),
+                    fnv64: fnv,
+                })
+                cache_paths.push(r.path.clone())
+                cache_lines.push(lines.clone())
+            }
+            let n = lines.len()
+            if n == 0 || r.line_start == 0 || r.line_start > n || r.line_end < r.line_start {
+                note = "source lines unavailable at snapshot time"
+            } else {
+                let last = if r.line_end < n { r.line_end } else { n }
+                let total = last - r.line_start + 1
+                let take = if total < MAX_EVIDENCE_LINES { total } else { MAX_EVIDENCE_LINES }
+                for k in 0..take {
+                    evidence.push(scrub_line(lines[r.line_start - 1 + k]))
+                }
+                if total > MAX_EVIDENCE_LINES {
+                    note = "truncated to $MAX_EVIDENCE_LINES of $total cited lines"
+                }
+            }
+        }
+        facts.push(SnapshotFact {
+            id: f.id.clone(),
+            kind: f.kind.clone(),
+            receipt: r.clone(),
+            score: f.score,
+            reason: f.reason.clone(),
+            excerpt: f.text.clone(),
+            included: f.included,
+            omitted_reason: f.omitted_reason.clone(),
+            evidence,
+            evidence_note: note,
+        })
+    }
+    Snapshot {
+        schema: 1,
+        generator: pack.generator.clone(),
+        toolchain: pack.toolchain.clone(),
+        pack_schema: pack.schema,
+        mode: if question { "question" } else { "task" },
+        task: pack.task.clone(),
+        task_title: pack.task_title.clone(),
+        budget: pack.budget,
+        source: pack.source.clone(),
+        stats: pack.stats.clone(),
+        files,
+        commits,
+        facts,
+    }
+}
+
+// --- Manual JSON rendering (serde_json pretty shape, struct field order) ---
+
+priv fn jfield(level: u64, name: str, value: str, comma: bool) -> str {
+    let tail = if comma { ",\n" } else { "\n" }
+    "${iv.pack.json_indent(level)}${iv.pack.json_string(name)}: $value$tail"
+}
+
+priv fn json_file(file: SnapshotFile, level: u64) -> str {
+    let out = "{\n"
+    out.push(jfield(level + 1, "path", iv.pack.json_string(file.path), true))
+    out.push(jfield(level + 1, "available", iv.pack.json_bool(file.available), true))
+    out.push(jfield(level + 1, "bytes", "${file.bytes}", true))
+    out.push(jfield(level + 1, "lines", "${file.lines}", true))
+    out.push(jfield(level + 1, "fnv64", iv.pack.json_string(file.fnv64), false))
+    out.push("${iv.pack.json_indent(level)}}")
+    out
+}
+
+priv fn json_commit(commit: SnapshotCommit, level: u64) -> str {
+    let out = "{\n"
+    out.push(jfield(level + 1, "sha", iv.pack.json_string(commit.sha), true))
+    out.push(jfield(level + 1, "subject", iv.pack.json_string(commit.subject), true))
+    out.push(jfield(level + 1, "included", iv.pack.json_bool(commit.included), false))
+    out.push("${iv.pack.json_indent(level)}}")
+    out
+}
+
+priv fn json_fact(f: SnapshotFact, level: u64) -> str {
+    let out = "{\n"
+    out.push(jfield(level + 1, "id", iv.pack.json_string(f.id), true))
+    out.push(jfield(level + 1, "kind", iv.pack.json_string(f.kind), true))
+    out.push(jfield(level + 1, "receipt", iv.pack.json_receipt(f.receipt, level + 1), true))
+    out.push(jfield(level + 1, "score", "${f.score}", true))
+    out.push(jfield(level + 1, "reason", iv.pack.json_string(f.reason), true))
+    out.push(jfield(level + 1, "excerpt", iv.pack.json_string(f.excerpt), true))
+    out.push(jfield(level + 1, "included", iv.pack.json_bool(f.included), true))
+    out.push(jfield(level + 1, "omitted_reason", iv.pack.json_string(f.omitted_reason), true))
+    if f.evidence.is_empty() {
+        out.push(jfield(level + 1, "evidence", "[]", true))
+    } else {
+        out.push("${iv.pack.json_indent(level + 1)}\"evidence\": [\n")
+        for i in 0..f.evidence.len() {
+            out.push("${iv.pack.json_indent(level + 2)}${iv.pack.json_string(f.evidence[i])}")
+            if i + 1 < f.evidence.len() {
+                out.push(",")
+            }
+            out.push("\n")
+        }
+        out.push("${iv.pack.json_indent(level + 1)}],\n")
+    }
+    out.push(jfield(level + 1, "evidence_note", iv.pack.json_string(f.evidence_note), false))
+    out.push("${iv.pack.json_indent(level)}}")
+    out
+}
+
+/// Infallible manual rendering, so this returns `str` where Rust returned
+/// `Result<String, serde_json::Error>`.
+pub fn snapshot_json(snap: Snapshot) -> str {
+    let out = "{\n"
+    out.push(jfield(1, "schema", "${snap.schema}", true))
+    out.push(jfield(1, "generator", iv.pack.json_string(snap.generator), true))
+    out.push(jfield(1, "toolchain", iv.pack.json_string(snap.toolchain), true))
+    out.push(jfield(1, "pack_schema", "${snap.pack_schema}", true))
+    out.push(jfield(1, "mode", iv.pack.json_string(snap.mode), true))
+    out.push(jfield(1, "task", iv.pack.json_string(snap.task), true))
+    out.push(jfield(1, "task_title", iv.pack.json_string(snap.task_title), true))
+    out.push(jfield(1, "budget", "${snap.budget}", true))
+    out.push(jfield(1, "source", iv.pack.json_source_info(snap.source, 1), true))
+    out.push(jfield(1, "stats", iv.pack.json_pack_stats(snap.stats, 1), true))
+    if snap.files.is_empty() {
+        out.push(jfield(1, "files", "[]", true))
+    } else {
+        out.push("  \"files\": [\n")
+        for i in 0..snap.files.len() {
+            out.push(iv.pack.json_indent(2))
+            out.push(json_file(snap.files[i], 2))
+            if i + 1 < snap.files.len() {
+                out.push(",")
+            }
+            out.push("\n")
+        }
+        out.push("  ],\n")
+    }
+    if snap.commits.is_empty() {
+        out.push(jfield(1, "commits", "[]", true))
+    } else {
+        out.push("  \"commits\": [\n")
+        for i in 0..snap.commits.len() {
+            out.push(iv.pack.json_indent(2))
+            out.push(json_commit(snap.commits[i], 2))
+            if i + 1 < snap.commits.len() {
+                out.push(",")
+            }
+            out.push("\n")
+        }
+        out.push("  ],\n")
+    }
+    if snap.facts.is_empty() {
+        out.push(jfield(1, "facts", "[]", false))
+    } else {
+        out.push("  \"facts\": [\n")
+        for i in 0..snap.facts.len() {
+            out.push(iv.pack.json_indent(2))
+            out.push(json_fact(snap.facts[i], 2))
+            if i + 1 < snap.facts.len() {
+                out.push(",")
+            }
+            out.push("\n")
+        }
+        out.push("  ]\n")
+    }
+    out.push("}\n")
+    out
+}
+
+pub fn snapshot_is_safe(s: Snapshot, text: str) -> bool {
+    if !iv.sanitize.is_safe_output(text) || !iv.sanitize.is_safe_output(s.generator)
+        || !iv.sanitize.is_safe_output(s.toolchain) || !iv.sanitize.is_safe_output(s.mode)
+        || !iv.sanitize.is_safe_output(s.task) || !iv.sanitize.is_safe_output(s.task_title) {
+        return false
+    }
+    if !iv.pack.source_is_safe(s.source) {
+        return false
+    }
+    for file in s.files {
+        if !iv.sanitize.is_safe_relative(file.path)
+            || !iv.sanitize.is_safe_reference(file.path)
+            || !iv.sanitize.is_safe_output(file.fnv64) {
+            return false
+        }
+    }
+    for commit in s.commits {
+        if !iv.sanitize.is_safe_output(commit.sha)
+            || !iv.sanitize.is_safe_output(commit.subject) {
+            return false
+        }
+    }
+    for f in s.facts {
+        if !iv.sanitize.is_safe_output(f.id) || !iv.sanitize.is_safe_output(f.kind)
+            || !iv.sanitize.is_safe_output(f.reason) || !iv.sanitize.is_safe_output(f.excerpt)
+            || !iv.sanitize.is_safe_output(f.omitted_reason)
+            || !iv.sanitize.is_safe_output(f.evidence_note) {
+            return false
+        }
+        if !iv.pack.receipt_is_safe(f.receipt) {
+            return false
+        }
+        for line in f.evidence {
+            if !iv.sanitize.is_safe_output(line) {
+                return false
+            }
+        }
+    }
+    true
+}

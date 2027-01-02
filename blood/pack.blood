@@ -1,0 +1,962 @@
+// Port of drip/src/pack.rs (spec section 9): budget selection, markdown
+// rendering, explain, manual field-ordered JSON, and the write gate.
+namespace iv.pack
+
+pub struct DripResult {
+    pub pack: iv.model.Pack
+    pub markdown: str
+    pub explain: Option<iv.model.ExplainInfo>
+}
+
+pub fn explain_cap() -> u64 {
+    8
+}
+
+pub fn explain_logic(question: bool) -> str {
+    let ranked = if question {
+        "ranked by keyword overlap with the question (+10 per matched keyword, at most 4; commit recency +8/+4/+1 applies only to keyword-matched commits)"
+    } else {
+        "ranked by task signals (target task file +80, task-id mentions +40 plus kind bonuses, keyword overlap +10 per matched keyword at most 4, cross-references +30, commit recency +8/+4/+1)"
+    }
+    "$ranked; included in strict rank order while the rendered markdown stays within budget; the first fact that does not fit is omitted as budget, later positive-score facts as lower_score; zero-score facts are excluded_unnecessary; repeated text is duplicate"
+}
+
+priv fn explain_entry(f: iv.model.Fact) -> iv.model.ExplainEntry {
+    iv.model.ExplainEntry {
+        id: f.id.clone(),
+        kind: f.kind.clone(),
+        score: f.score,
+        omitted_reason: f.omitted_reason.clone(),
+        reason: iv.textutil.limit(f.reason, 70),
+        reference: f.receipt.reference.clone(),
+    }
+}
+
+pub fn explain_for(facts: Vec<iv.model.Fact>, question: bool) -> iv.model.ExplainInfo {
+    let cap = explain_cap()
+    let omitted_total: u64 = 0
+    for f in facts {
+        if !f.included {
+            omitted_total += 1
+        }
+    }
+    let chosen: Vec<str> = []
+    let out: Vec<iv.model.ExplainEntry> = []
+    for f in facts {
+        if out.len() >= cap {
+            break
+        }
+        if f.included {
+            continue
+        }
+        let priority = f.omitted_reason == "budget" || f.omitted_reason == "lower_score"
+            || f.omitted_reason == "unknown_task"
+        if priority {
+            chosen.push(f.id.clone())
+            out.push(explain_entry(f))
+        }
+    }
+    for f in facts {
+        if out.len() >= cap {
+            break
+        }
+        if f.included || chosen.contains(f.id.clone()) {
+            continue
+        }
+        chosen.push(f.id.clone())
+        out.push(explain_entry(f))
+    }
+    iv.model.ExplainInfo {
+        logic: explain_logic(question),
+        omitted_cap: cap,
+        omitted_total,
+        omitted_shown: out,
+    }
+}
+
+priv fn stats_for(facts: Vec<iv.model.Fact>) -> iv.model.PackStats {
+    let included: u64 = 0
+    let budget: u64 = 0
+    let lower: u64 = 0
+    let duplicate: u64 = 0
+    let excluded: u64 = 0
+    let unknown: u64 = 0
+    for f in facts {
+        if f.included {
+            included += 1
+        } else if f.omitted_reason == "budget" {
+            budget += 1
+        } else if f.omitted_reason == "lower_score" {
+            lower += 1
+        } else if f.omitted_reason == "duplicate" {
+            duplicate += 1
+        } else if f.omitted_reason == "excluded_unnecessary" {
+            excluded += 1
+        } else if f.omitted_reason == "unknown_task" {
+            unknown += 1
+        }
+    }
+    let total = facts.len()
+    iv.model.PackStats {
+        candidates: total,
+        included,
+        omitted: total - included,
+        omit_budget: budget,
+        omit_lower_score: lower,
+        omit_duplicate: duplicate,
+        omit_excluded_unnecessary: excluded,
+        omit_unknown_task: unknown,
+    }
+}
+
+priv fn source_counts(statuses: Vec<iv.model.SourceStatus>) -> (u64, u64, u64, u64) {
+    let ok: u64 = 0
+    let empty: u64 = 0
+    let partial: u64 = 0
+    let unavailable: u64 = 0
+    for s in statuses {
+        if s.state == "ok" {
+            ok += 1
+        } else if s.state == "empty" {
+            empty += 1
+        } else if s.state == "partial" {
+            partial += 1
+        } else {
+            unavailable += 1
+        }
+    }
+    (ok, empty, partial, unavailable)
+}
+
+priv fn explain_section(facts: Vec<iv.model.Fact>, question: bool) -> str {
+    let ex = explain_for(facts, question)
+    let stats = stats_for(facts)
+    let md = "## explain\n\n"
+    md.push("Included: ${stats.included} (each fact block above carries id, kind, score and reason)\n")
+    md.push("Logic: ${ex.logic}\n")
+    md.push("Omitted candidates shown: ${ex.omitted_shown.len()} of ${ex.omitted_total} (cap ${ex.omitted_cap}; full candidate list with scores and reasons in context-pack.json)\n")
+    for e in ex.omitted_shown {
+        let r = if e.reason.is_empty() { "(no signal)" } else { e.reason.clone() }
+        md.push("- ${e.id} · ${e.kind} · score ${e.score} · ${e.omitted_reason} · $r · ${e.reference}\n")
+    }
+    md.push("\n")
+    md
+}
+
+priv struct RenderCtx {
+    task_id: str
+    title: str
+    question: bool
+    budget: u64
+    facts: Vec<iv.model.Fact>
+    statuses: Vec<iv.model.SourceStatus>
+    notes: Vec<str>
+    explain: bool
+}
+
+priv fn compose(ctx: RenderCtx, used: u64) -> str {
+    let md = "# IV context pack — ${ctx.task_id}\n"
+    if ctx.question {
+        md.push("Question: ${ctx.title}\n")
+    } else {
+        let shown = if ctx.title.is_empty() {
+            "(task file not found)"
+        } else {
+            ctx.title.clone()
+        }
+        md.push("Task: $shown\n")
+    }
+    md.push("Budget: ${ctx.budget} tokens · Used: $used tokens (estimated ceil(bytes/4))\n")
+    let counts = source_counts(ctx.statuses)
+    md.push("Sources: ${counts.0} ok, ${counts.1} empty, ${counts.2} partial, ${counts.3} unavailable\n")
+    for n in ctx.notes {
+        md.push("Note: $n\n")
+    }
+    md.push("\n")
+    let kinds: Vec<str> = ["task", "ledger", "decision", "feature", "knowledge", "note", "doc", "repo", "commit"]
+    for kind in kinds {
+        let any = false
+        for f in ctx.facts {
+            if f.included && f.kind == kind {
+                any = true
+            }
+        }
+        if !any {
+            continue
+        }
+        md.push("## $kind\n\n")
+        for f in ctx.facts {
+            if f.included && f.kind == kind {
+                md.push(iv.rank.fact_block(f))
+                md.push("\n")
+            }
+        }
+    }
+    if ctx.explain {
+        md.push(explain_section(ctx.facts, ctx.question))
+    }
+    let stats = stats_for(ctx.facts)
+    md.push("## omitted\n\n")
+    md.push("Omitted: ${stats.omitted} (budget ${stats.omit_budget}, lower_score ${stats.omit_lower_score}, duplicate ${stats.omit_duplicate}, excluded_unnecessary ${stats.omit_excluded_unnecessary}, unknown_task ${stats.omit_unknown_task})\n")
+    md
+}
+
+priv fn render_full(ctx: RenderCtx) -> str {
+    let text = compose(ctx, 0)
+    let used: u64 = 0
+    for _i in 0..8 {
+        let est = iv.rank.estimate_tokens(text.len())
+        if est == used {
+            break
+        }
+        used = est
+        text = compose(ctx, used)
+    }
+    text
+}
+
+priv fn apply_states(
+    facts: Vec<iv.model.Fact>,
+    eligible: Vec<u64>,
+    included_count: u64,
+    cutoff_set: bool,
+    cutoff_pos: u64,
+) -> Vec<iv.model.Fact> {
+    let out = facts.clone()
+    for idx in eligible {
+        out[idx].included = false
+        out[idx].omitted_reason = ""
+    }
+    for p in 0..eligible.len() {
+        let idx = eligible[p]
+        if p < included_count {
+            out[idx].included = true
+            out[idx].omitted_reason = ""
+        } else if cutoff_set && p == cutoff_pos {
+            out[idx].included = false
+            out[idx].omitted_reason = "budget"
+        } else {
+            out[idx].included = false
+            out[idx].omitted_reason = "lower_score"
+        }
+    }
+    out
+}
+
+priv fn mark_all_eligible_budget(
+    facts: Vec<iv.model.Fact>,
+    eligible: Vec<u64>,
+) -> Vec<iv.model.Fact> {
+    let out = facts.clone()
+    for idx in eligible {
+        out[idx].included = false
+        out[idx].omitted_reason = "budget"
+    }
+    out
+}
+
+priv fn omitted_list(facts: Vec<iv.model.Fact>) -> Vec<iv.model.OmittedFact> {
+    let out: Vec<iv.model.OmittedFact> = []
+    for f in facts {
+        if !f.included {
+            out.push(iv.model.OmittedFact {
+                id: f.id.clone(),
+                kind: f.kind.clone(),
+                score: f.score,
+                reference: f.receipt.reference.clone(),
+                reason: f.reason.clone(),
+                omitted_reason: f.omitted_reason.clone(),
+            })
+        }
+    }
+    out
+}
+
+priv struct FinishArgs {
+    task_id: str
+    budget: u64
+    source_name: str
+    source_display: str
+    statuses: Vec<iv.model.SourceStatus>
+    ctx: iv.rank.TaskContext
+    facts: Vec<iv.model.Fact>
+    notes: Vec<str>
+    md: str
+    budget_too_small: bool
+    explain: bool
+}
+
+priv fn finish(args: FinishArgs) -> DripResult {
+    let facts = args.facts.clone()
+    for f in mut facts {
+        f.tokens = iv.rank.estimate_tokens(iv.rank.fact_block(f).len())
+    }
+    let est = iv.rank.estimate_tokens(args.md.len())
+    let omitted = omitted_list(facts)
+    let stats = stats_for(facts)
+    let explain_info: Option<iv.model.ExplainInfo> = if args.explain {
+        .Some(explain_for(facts, args.ctx.question))
+    } else {
+        .None
+    }
+    let pack = iv.model.Pack {
+        schema: 1,
+        generator: "iv 0.1.0",
+        toolchain: iv.model.pack_toolchain(),
+        task: args.task_id.clone(),
+        task_title: iv.model.excerpt(args.ctx.title, 200),
+        task_found: args.ctx.found,
+        budget: args.budget,
+        budget_scope: "context-pack.md",
+        estimated_tokens: est,
+        pack_bytes: args.md.len(),
+        budget_too_small: args.budget_too_small,
+        notes: args.notes.clone(),
+        source: iv.model.SourceInfo {
+            name: args.source_name.clone(),
+            display: args.source_display.clone(),
+            statuses: args.statuses.clone(),
+        },
+        stats,
+        facts: facts.clone(),
+        omitted,
+    }
+    DripResult { pack, markdown: args.md.clone(), explain: explain_info }
+}
+
+priv fn adjust_statuses(
+    statuses: Vec<iv.model.SourceStatus>,
+    dropped_receipt: u64,
+    dropped_empty: u64,
+) -> Vec<iv.model.SourceStatus> {
+    let dropped = std.u64.saturating_add(dropped_receipt, dropped_empty)
+    let suffix = iv.model.drop_suffix(dropped_receipt, dropped_empty)
+    let out: Vec<iv.model.SourceStatus> = []
+    for st in statuses {
+        if dropped > 0 && st.source == "tasks" {
+            let state = if st.state == "ok" || st.state == "empty" {
+                "partial"
+            } else {
+                st.state.clone()
+            }
+            out.push(iv.model.SourceStatus.new("tasks", state, "${st.detail}$suffix"))
+        } else {
+            out.push(st.clone())
+        }
+    }
+    out
+}
+
+priv fn eligible_indices(facts: Vec<iv.model.Fact>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..facts.len() {
+        if facts[i].omitted_reason.is_empty() {
+            out.push(i)
+        }
+    }
+    out
+}
+
+priv struct Selection {
+    facts: Vec<iv.model.Fact>
+    notes: Vec<str>
+    md: str
+    budget_too_small: bool
+}
+
+// Greedy strict-prefix budget selection shared by build/build_question.
+// `too_small_needs_eligible` is the question-mode variant of the initial
+// budget_too_small condition (spec section 9).
+priv fn select_within_budget(
+    task_id: str,
+    title: str,
+    question: bool,
+    budget: u64,
+    statuses: Vec<iv.model.SourceStatus>,
+    base_notes: Vec<str>,
+    facts: Vec<iv.model.Fact>,
+    explain: bool,
+    too_small_needs_eligible: bool,
+) -> Selection {
+    let eligible = eligible_indices(facts)
+    let included_count: u64 = 0
+    while included_count < eligible.len() {
+        let trial = apply_states(facts, eligible, included_count + 1, false, 0)
+        let md_try = render_full(RenderCtx {
+            task_id: task_id.clone(),
+            title: title.clone(),
+            question,
+            budget,
+            facts: trial,
+            statuses: statuses.clone(),
+            notes: base_notes.clone(),
+            explain,
+        })
+        if iv.rank.estimate_tokens(md_try.len()) <= budget {
+            included_count += 1
+        } else {
+            break
+        }
+    }
+    let cutoff = included_count < eligible.len()
+    let final_facts = apply_states(facts, eligible, included_count, cutoff, included_count)
+    let notes = base_notes.clone()
+    let budget_too_small = cutoff && included_count == 0
+        && (!too_small_needs_eligible || !eligible.is_empty())
+    if budget_too_small {
+        notes.push("budget too small: no fact fits within $budget tokens")
+    }
+    let md = render_full(RenderCtx {
+        task_id: task_id.clone(),
+        title: title.clone(),
+        question,
+        budget,
+        facts: final_facts.clone(),
+        statuses: statuses.clone(),
+        notes: notes.clone(),
+        explain,
+    })
+    while iv.rank.estimate_tokens(md.len()) > budget && included_count > 0 {
+        included_count -= 1
+        final_facts = apply_states(facts, eligible, included_count, true, included_count)
+        md = render_full(RenderCtx {
+            task_id: task_id.clone(),
+            title: title.clone(),
+            question,
+            budget,
+            facts: final_facts.clone(),
+            statuses: statuses.clone(),
+            notes: notes.clone(),
+            explain,
+        })
+    }
+    if iv.rank.estimate_tokens(md.len()) <= budget {
+        return Selection { facts: final_facts, notes, md, budget_too_small }
+    }
+    let marker_facts = mark_all_eligible_budget(facts, eligible)
+    notes.push("budget too small: minimal pack emitted")
+    let marker = "# IV context pack — $task_id\nbudget too small: $budget tokens cannot fit the pack header\n"
+    Selection { facts: marker_facts, notes, md: marker, budget_too_small: true }
+}
+
+pub fn build(
+    task_id: str,
+    budget: u64,
+    source_name: str,
+    source_display: str,
+    statuses_in: Vec<iv.model.SourceStatus>,
+    ranked: iv.rank.Ranked,
+    explain: bool,
+) -> DripResult {
+    let ctx = ranked.ctx.clone()
+    let statuses = adjust_statuses(statuses_in, ranked.dropped_receipt, ranked.dropped_empty)
+    let base_notes: Vec<str> = []
+    let task_dropped = std.u64.saturating_add(ranked.dropped_receipt, ranked.dropped_empty)
+    if task_dropped > 0 {
+        base_notes.push("$task_dropped task candidate(s) dropped (${iv.model.drop_reason(ranked.dropped_receipt, ranked.dropped_empty)})")
+    }
+    if !ctx.found {
+        base_notes.push("task $task_id not found in source; no facts included")
+    }
+    if ranked.facts.is_empty() {
+        let counts = source_counts(statuses)
+        if counts.3 == statuses.len() && !statuses.is_empty() {
+            base_notes.push("source root unavailable; no facts ingested")
+        } else {
+            base_notes.push("no facts ingested")
+        }
+    }
+    if !ctx.found {
+        let facts = ranked.facts.clone()
+        for f in mut facts {
+            if f.omitted_reason.is_empty() {
+                f.omitted_reason = "unknown_task"
+                f.included = false
+            }
+        }
+        let md = render_full(RenderCtx {
+            task_id: task_id.clone(),
+            title: ctx.title.clone(),
+            question: false,
+            budget,
+            facts: facts.clone(),
+            statuses: statuses.clone(),
+            notes: base_notes.clone(),
+            explain,
+        })
+        if iv.rank.estimate_tokens(md.len()) <= budget {
+            return finish(FinishArgs {
+                task_id: task_id.clone(),
+                budget,
+                source_name: source_name.clone(),
+                source_display: source_display.clone(),
+                statuses: statuses.clone(),
+                ctx: ctx.clone(),
+                facts: facts.clone(),
+                notes: base_notes.clone(),
+                md: md.clone(),
+                budget_too_small: false,
+                explain,
+            })
+        }
+        for f in mut facts {
+            if f.omitted_reason == "unknown_task" {
+                f.omitted_reason = "budget"
+            }
+        }
+        let notes = base_notes.clone()
+        notes.push("budget too small: minimal pack emitted")
+        let marker = "# IV context pack — $task_id\nbudget too small: $budget tokens cannot fit the pack header\n"
+        return finish(FinishArgs {
+            task_id: task_id.clone(),
+            budget,
+            source_name: source_name.clone(),
+            source_display: source_display.clone(),
+            statuses: statuses.clone(),
+            ctx: ctx.clone(),
+            facts: facts.clone(),
+            notes,
+            md: marker,
+            budget_too_small: true,
+            explain,
+        })
+    }
+    let sel = select_within_budget(
+        task_id,
+        ctx.title,
+        false,
+        budget,
+        statuses.clone(),
+        base_notes,
+        ranked.facts.clone(),
+        explain,
+        false,
+    )
+    finish(FinishArgs {
+        task_id: task_id.clone(),
+        budget,
+        source_name: source_name.clone(),
+        source_display: source_display.clone(),
+        statuses,
+        ctx,
+        facts: sel.facts.clone(),
+        notes: sel.notes.clone(),
+        md: sel.md.clone(),
+        budget_too_small: sel.budget_too_small,
+        explain,
+    })
+}
+
+pub fn build_question(
+    question: str,
+    budget: u64,
+    source_name: str,
+    source_display: str,
+    statuses_in: Vec<iv.model.SourceStatus>,
+    ranked: iv.rank.Ranked,
+    explain: bool,
+) -> DripResult {
+    let ctx = ranked.ctx.clone()
+    let statuses = adjust_statuses(statuses_in, ranked.dropped_receipt, ranked.dropped_empty)
+    let qid = iv.rank.question_id(question)
+    let shown = iv.model.excerpt(ctx.title, 200)
+    let base_notes: Vec<str> = [
+        "question mode: facts ranked by keyword overlap with the question; no task file targeted",
+    ]
+    let task_dropped = std.u64.saturating_add(ranked.dropped_receipt, ranked.dropped_empty)
+    if task_dropped > 0 {
+        base_notes.push("$task_dropped task candidate(s) dropped (${iv.model.drop_reason(ranked.dropped_receipt, ranked.dropped_empty)})")
+    }
+    if ranked.facts.is_empty() {
+        let counts = source_counts(statuses)
+        if counts.3 == statuses.len() && !statuses.is_empty() {
+            base_notes.push("source root unavailable; no facts ingested")
+        } else {
+            base_notes.push("no facts ingested")
+        }
+    }
+    let eligible = eligible_indices(ranked.facts)
+    if eligible.is_empty() && !ranked.facts.is_empty() {
+        base_notes.push("no facts matched the question")
+    }
+    let sel = select_within_budget(
+        qid.clone(),
+        shown,
+        true,
+        budget,
+        statuses.clone(),
+        base_notes,
+        ranked.facts.clone(),
+        explain,
+        true,
+    )
+    finish(FinishArgs {
+        task_id: qid,
+        budget,
+        source_name: source_name.clone(),
+        source_display: source_display.clone(),
+        statuses,
+        ctx,
+        facts: sel.facts.clone(),
+        notes: sel.notes.clone(),
+        md: sel.md.clone(),
+        budget_too_small: sel.budget_too_small,
+        explain,
+    })
+}
+
+// --- Manual JSON rendering (serde_json pretty shape, struct field order) ---
+
+pub fn json_indent(level: u64) -> str {
+    std.text.repeat("  ", level)
+}
+
+// Quoted, escaped JSON string matching serde_json: only `"`, `\` and control
+// characters are escaped (\b \f \n \r \t, else \u00XX lowercase hex);
+// non-ASCII is emitted as literal UTF-8.
+pub fn json_string(s: str) -> str {
+    let hex = "0123456789abcdef"
+    let out = "\""
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 34u8 {
+            out.push("\\\"")
+        } else if b == 92u8 {
+            out.push("\\\\")
+        } else if b == 8u8 {
+            out.push("\\b")
+        } else if b == 12u8 {
+            out.push("\\f")
+        } else if b == 10u8 {
+            out.push("\\n")
+        } else if b == 13u8 {
+            out.push("\\r")
+        } else if b == 9u8 {
+            out.push("\\t")
+        } else if b < 32u8 {
+            let hi = (b / 16u8).to_u64()
+            let lo = (b % 16u8).to_u64()
+            out.push("\\u00")
+            out.push(hex[hi..hi + 1].clone())
+            out.push(hex[lo..lo + 1].clone())
+        } else if b < 128u8 {
+            out.push(s[i..i + 1].clone())
+        } else if s.is_char_boundary(i) {
+            // Push the whole UTF-8 character; continuation bytes are
+            // skipped when the scan reaches them.
+            let width: u64 = if b >= 240u8 {
+                4
+            } else if b >= 224u8 {
+                3
+            } else {
+                2
+            }
+            out.push(s[i..i + width].clone())
+        }
+    }
+    out.push("\"")
+    out
+}
+
+pub fn json_bool(v: bool) -> str {
+    if v { "true" } else { "false" }
+}
+
+priv fn jfield(level: u64, name: str, value: str, comma: bool) -> str {
+    let tail = if comma { ",\n" } else { "\n" }
+    "${json_indent(level)}${json_string(name)}: $value$tail"
+}
+
+pub fn json_receipt(r: iv.model.Receipt, level: u64) -> str {
+    let out = "{\n"
+    out.push(jfield(level + 1, "kind", json_string(r.kind), true))
+    out.push(jfield(level + 1, "reference", json_string(r.reference), true))
+    out.push(jfield(level + 1, "path", json_string(r.path), true))
+    out.push(jfield(level + 1, "line_start", "${r.line_start}", true))
+    out.push(jfield(level + 1, "line_end", "${r.line_end}", true))
+    out.push(jfield(level + 1, "sha", json_string(r.sha), false))
+    out.push("${json_indent(level)}}")
+    out
+}
+
+priv fn json_status(st: iv.model.SourceStatus, level: u64) -> str {
+    let out = "{\n"
+    out.push(jfield(level + 1, "source", json_string(st.source), true))
+    out.push(jfield(level + 1, "state", json_string(st.state), true))
+    out.push(jfield(level + 1, "detail", json_string(st.detail), false))
+    out.push("${json_indent(level)}}")
+    out
+}
+
+pub fn json_source_info(source: iv.model.SourceInfo, level: u64) -> str {
+    let out = "{\n"
+    out.push(jfield(level + 1, "name", json_string(source.name), true))
+    out.push(jfield(level + 1, "display", json_string(source.display), true))
+    if source.statuses.is_empty() {
+        out.push(jfield(level + 1, "statuses", "[]", false))
+    } else {
+        out.push("${json_indent(level + 1)}\"statuses\": [\n")
+        for i in 0..source.statuses.len() {
+            out.push(json_indent(level + 2))
+            out.push(json_status(source.statuses[i], level + 2))
+            if i + 1 < source.statuses.len() {
+                out.push(",")
+            }
+            out.push("\n")
+        }
+        out.push("${json_indent(level + 1)}]\n")
+    }
+    out.push("${json_indent(level)}}")
+    out
+}
+
+pub fn json_pack_stats(stats: iv.model.PackStats, level: u64) -> str {
+    let out = "{\n"
+    out.push(jfield(level + 1, "candidates", "${stats.candidates}", true))
+    out.push(jfield(level + 1, "included", "${stats.included}", true))
+    out.push(jfield(level + 1, "omitted", "${stats.omitted}", true))
+    out.push(jfield(level + 1, "omit_budget", "${stats.omit_budget}", true))
+    out.push(jfield(level + 1, "omit_lower_score", "${stats.omit_lower_score}", true))
+    out.push(jfield(level + 1, "omit_duplicate", "${stats.omit_duplicate}", true))
+    out.push(jfield(level + 1, "omit_excluded_unnecessary", "${stats.omit_excluded_unnecessary}", true))
+    out.push(jfield(level + 1, "omit_unknown_task", "${stats.omit_unknown_task}", false))
+    out.push("${json_indent(level)}}")
+    out
+}
+
+priv fn json_fact(f: iv.model.Fact, level: u64) -> str {
+    let out = "{\n"
+    out.push(jfield(level + 1, "id", json_string(f.id), true))
+    out.push(jfield(level + 1, "kind", json_string(f.kind), true))
+    out.push(jfield(level + 1, "text", json_string(f.text), true))
+    out.push(jfield(level + 1, "receipt", json_receipt(f.receipt, level + 1), true))
+    out.push(jfield(level + 1, "score", "${f.score}", true))
+    out.push(jfield(level + 1, "reason", json_string(f.reason), true))
+    out.push(jfield(level + 1, "tokens", "${f.tokens}", true))
+    out.push(jfield(level + 1, "included", json_bool(f.included), true))
+    out.push(jfield(level + 1, "omitted_reason", json_string(f.omitted_reason), false))
+    out.push("${json_indent(level)}}")
+    out
+}
+
+priv fn json_omitted(o: iv.model.OmittedFact, level: u64) -> str {
+    let out = "{\n"
+    out.push(jfield(level + 1, "id", json_string(o.id), true))
+    out.push(jfield(level + 1, "kind", json_string(o.kind), true))
+    out.push(jfield(level + 1, "score", "${o.score}", true))
+    out.push(jfield(level + 1, "reference", json_string(o.reference), true))
+    out.push(jfield(level + 1, "reason", json_string(o.reason), true))
+    out.push(jfield(level + 1, "omitted_reason", json_string(o.omitted_reason), false))
+    out.push("${json_indent(level)}}")
+    out
+}
+
+priv fn json_explain_entry(e: iv.model.ExplainEntry, level: u64) -> str {
+    let out = "{\n"
+    out.push(jfield(level + 1, "id", json_string(e.id), true))
+    out.push(jfield(level + 1, "kind", json_string(e.kind), true))
+    out.push(jfield(level + 1, "score", "${e.score}", true))
+    out.push(jfield(level + 1, "omitted_reason", json_string(e.omitted_reason), true))
+    out.push(jfield(level + 1, "reason", json_string(e.reason), true))
+    out.push(jfield(level + 1, "reference", json_string(e.reference), false))
+    out.push("${json_indent(level)}}")
+    out
+}
+
+priv fn json_explain(ex: iv.model.ExplainInfo, level: u64) -> str {
+    let out = "{\n"
+    out.push(jfield(level + 1, "logic", json_string(ex.logic), true))
+    out.push(jfield(level + 1, "omitted_cap", "${ex.omitted_cap}", true))
+    out.push(jfield(level + 1, "omitted_total", "${ex.omitted_total}", true))
+    if ex.omitted_shown.is_empty() {
+        out.push(jfield(level + 1, "omitted_shown", "[]", false))
+    } else {
+        out.push("${json_indent(level + 1)}\"omitted_shown\": [\n")
+        for i in 0..ex.omitted_shown.len() {
+            out.push(json_indent(level + 2))
+            out.push(json_explain_entry(ex.omitted_shown[i], level + 2))
+            if i + 1 < ex.omitted_shown.len() {
+                out.push(",")
+            }
+            out.push("\n")
+        }
+        out.push("${json_indent(level + 1)}]\n")
+    }
+    out.push("${json_indent(level)}}")
+    out
+}
+
+/// Serialize the pack in schema field order; `explain` is appended as the
+/// last top-level key when present (absent, not null, otherwise).
+/// Infallible manual rendering, so this returns `str` where Rust returned
+/// `Result<String, serde_json::Error>`.
+pub fn pack_json(res: DripResult) -> str {
+    let p = res.pack
+    let has_explain = res.explain is .Some(_)
+    let out = "{\n"
+    out.push(jfield(1, "schema", "${p.schema}", true))
+    out.push(jfield(1, "generator", json_string(p.generator), true))
+    out.push(jfield(1, "toolchain", json_string(p.toolchain), true))
+    out.push(jfield(1, "task", json_string(p.task), true))
+    out.push(jfield(1, "task_title", json_string(p.task_title), true))
+    out.push(jfield(1, "task_found", json_bool(p.task_found), true))
+    out.push(jfield(1, "budget", "${p.budget}", true))
+    out.push(jfield(1, "budget_scope", json_string(p.budget_scope), true))
+    out.push(jfield(1, "estimated_tokens", "${p.estimated_tokens}", true))
+    out.push(jfield(1, "pack_bytes", "${p.pack_bytes}", true))
+    out.push(jfield(1, "budget_too_small", json_bool(p.budget_too_small), true))
+    if p.notes.is_empty() {
+        out.push(jfield(1, "notes", "[]", true))
+    } else {
+        out.push("  \"notes\": [\n")
+        for i in 0..p.notes.len() {
+            out.push("    ${json_string(p.notes[i])}")
+            if i + 1 < p.notes.len() {
+                out.push(",")
+            }
+            out.push("\n")
+        }
+        out.push("  ],\n")
+    }
+    out.push(jfield(1, "source", json_source_info(p.source, 1), true))
+    out.push(jfield(1, "stats", json_pack_stats(p.stats, 1), true))
+    if p.facts.is_empty() {
+        out.push(jfield(1, "facts", "[]", true))
+    } else {
+        out.push("  \"facts\": [\n")
+        for i in 0..p.facts.len() {
+            out.push(json_indent(2))
+            out.push(json_fact(p.facts[i], 2))
+            if i + 1 < p.facts.len() {
+                out.push(",")
+            }
+            out.push("\n")
+        }
+        out.push("  ],\n")
+    }
+    if p.omitted.is_empty() {
+        out.push(jfield(1, "omitted", "[]", has_explain))
+    } else {
+        out.push("  \"omitted\": [\n")
+        for i in 0..p.omitted.len() {
+            out.push(json_indent(2))
+            out.push(json_omitted(p.omitted[i], 2))
+            if i + 1 < p.omitted.len() {
+                out.push(",")
+            }
+            out.push("\n")
+        }
+        if has_explain {
+            out.push("  ],\n")
+        } else {
+            out.push("  ]\n")
+        }
+    }
+    if res.explain is .Some(ex) {
+        out.push(jfield(1, "explain", json_explain(ex, 1), false))
+    }
+    out.push("}\n")
+    out
+}
+
+/// Check every source field (name, display and each status).
+pub fn source_is_safe(source: iv.model.SourceInfo) -> bool {
+    if !iv.sanitize.is_safe_output(source.name) {
+        return false
+    }
+    if !iv.sanitize.is_safe_output(source.display) {
+        return false
+    }
+    for st in source.statuses {
+        if !iv.sanitize.is_safe_output(st.source) || !iv.sanitize.is_safe_output(st.state)
+            || !iv.sanitize.is_safe_output(st.detail) {
+            return false
+        }
+    }
+    true
+}
+
+/// Structural receipt check shared by the pack and snapshot gates.
+pub fn receipt_is_safe(r: iv.model.Receipt) -> bool {
+    r.is_valid() && iv.sanitize.is_safe_reference(r.reference)
+        && iv.sanitize.is_safe_reference(r.path)
+}
+
+/// The write gate: both serialized streams and every content field
+/// individually, with receipts validated structurally.
+pub fn output_is_safe(res: DripResult, json_text: str) -> bool {
+    let p = res.pack
+    if !iv.sanitize.is_safe_output(res.markdown) || !iv.sanitize.is_safe_output(json_text) {
+        return false
+    }
+    if !iv.sanitize.is_safe_output(p.generator) || !iv.sanitize.is_safe_output(p.toolchain)
+        || !iv.sanitize.is_safe_output(p.task) || !iv.sanitize.is_safe_output(p.task_title)
+        || !iv.sanitize.is_safe_output(p.budget_scope) {
+        return false
+    }
+    if !source_is_safe(p.source) {
+        return false
+    }
+    for n in p.notes {
+        if !iv.sanitize.is_safe_output(n) {
+            return false
+        }
+    }
+    for f in p.facts {
+        if !iv.sanitize.is_safe_output(f.kind) || !iv.sanitize.is_safe_output(f.text)
+            || !iv.sanitize.is_safe_output(f.reason) || !iv.sanitize.is_safe_output(f.id)
+            || !iv.sanitize.is_safe_output(f.omitted_reason) {
+            return false
+        }
+        if !receipt_is_safe(f.receipt) {
+            return false
+        }
+    }
+    for o in p.omitted {
+        if !iv.sanitize.is_safe_output(o.id) || !iv.sanitize.is_safe_output(o.kind)
+            || !iv.sanitize.is_safe_output(o.reason)
+            || !iv.sanitize.is_safe_output(o.omitted_reason) {
+            return false
+        }
+        if !iv.sanitize.is_safe_reference(o.reference) {
+            return false
+        }
+    }
+    if res.explain is .Some(ex) {
+        if !iv.sanitize.is_safe_output(ex.logic) {
+            return false
+        }
+        for e in ex.omitted_shown {
+            if !iv.sanitize.is_safe_output(e.id) || !iv.sanitize.is_safe_output(e.kind)
+                || !iv.sanitize.is_safe_output(e.reason)
+                || !iv.sanitize.is_safe_output(e.omitted_reason) {
+                return false
+            }
+            if !iv.sanitize.is_safe_reference(e.reference) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+pub fn drip(
+    source: str,
+    home: str,
+    task: str,
+    question: str,
+    budget: u64,
+    explain: bool,
+    with_git: bool,
+) -> DripResult needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let c = iv.collect.collect(source, home, with_git)
+    let display = c.display.clone()
+    let statuses = c.statuses.clone()
+    let source_name = iv.textutil.basename(source)
+    if !question.is_empty() {
+        let ranked = iv.rank.rank_question(c, question)
+        return build_question(question, budget, source_name, display, statuses, ranked, explain)
+    }
+    let ranked = iv.rank.rank(c, task)
+    build(task, budget, source_name, display, statuses, ranked, explain)
+}

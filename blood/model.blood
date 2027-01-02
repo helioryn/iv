@@ -1,0 +1,352 @@
+namespace iv.model
+
+// Port of drip/src/model.rs. Field order is JSON order.
+
+@derive(std.Json, Eq)
+pub struct Receipt {
+    pub kind: str
+    pub reference: str
+    pub path: str
+    pub line_start: u64
+    pub line_end: u64
+    pub sha: str
+}
+
+priv fn is_hex40(s: str) -> bool {
+    if s.len() != 40 {
+        return false
+    }
+    for i in 0..40 {
+        let b = s.byte(i)
+        let ok = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+pub fn Receipt.file(kind: str, path: str, line_start: u64, line_end: u64) -> Option<Receipt> {
+    if kind != "file" && kind != "ledger" && kind != "decision" {
+        return .None
+    }
+    if !iv.sanitize.is_safe_relative(path) || line_start == 0 || line_end < line_start {
+        return .None
+    }
+    let reference = if line_end == line_start {
+        "$path:$line_start"
+    } else {
+        "$path:$line_start-$line_end"
+    }
+    .Some(Receipt {
+        kind: kind.clone(),
+        reference,
+        path: path.clone(),
+        line_start,
+        line_end,
+        sha: "",
+    })
+}
+
+pub fn Receipt.commit(sha: str) -> Option<Receipt> {
+    if !is_hex40(sha) {
+        return .None
+    }
+    .Some(Receipt {
+        kind: "commit",
+        reference: "commit:$sha",
+        path: "",
+        line_start: 0,
+        line_end: 0,
+        sha: sha.clone(),
+    })
+}
+
+pub fn Receipt.is_valid(r: Receipt) -> bool {
+    if r.kind == "commit" {
+        return r.path.is_empty() && r.line_start == 0 && r.line_end == 0 && is_hex40(r.sha)
+            && iv.sanitize.is_safe_reference(r.reference) && r.reference == "commit:${r.sha}"
+    }
+    if r.kind != "file" && r.kind != "ledger" && r.kind != "decision" {
+        return false
+    }
+    if !r.sha.is_empty() || !iv.sanitize.is_safe_relative(r.path) {
+        return false
+    }
+    if !iv.sanitize.is_safe_reference(r.path) || !iv.sanitize.is_safe_reference(r.reference) {
+        return false
+    }
+    if r.line_start == 0 || r.line_end < r.line_start {
+        return false
+    }
+    let want = if r.line_end == r.line_start {
+        "${r.path}:${r.line_start}"
+    } else {
+        "${r.path}:${r.line_start}-${r.line_end}"
+    }
+    r.reference == want
+}
+
+pub fn excerpt(raw: str, max: u64) -> str {
+    iv.textutil.limit(iv.textutil.collapse_ws(iv.sanitize.scrub(raw)), max)
+}
+
+@derive(std.Json, Eq)
+pub struct Candidate {
+    pub kind: str
+    pub text: str
+    pub receipt: Receipt
+    pub seq: u64
+}
+
+pub fn Candidate.new(kind: str, raw: str, receipt: Receipt) -> Option<Candidate> {
+    if !receipt.is_valid() {
+        return .None
+    }
+    let text = excerpt(raw, 420)
+    if text.is_empty() {
+        return .None
+    }
+    .Some(Candidate { kind: kind.clone(), text, receipt: receipt.clone(), seq: 0 })
+}
+
+@derive(Eq)
+pub struct Batch {
+    pub facts: Vec<Candidate>
+    pub dropped_receipt: u64
+    pub dropped_empty: u64
+}
+
+pub fn Batch.new() -> Batch {
+    Batch { facts: [], dropped_receipt: 0, dropped_empty: 0 }
+}
+
+pub fn Batch.add(mut b: Batch, kind: str, raw: str, receipt: Option<Receipt>) {
+    let added = false
+    if receipt is .Some(r) {
+        if r.is_valid() {
+            let text = excerpt(raw, 420)
+            if text.is_empty() {
+                b.dropped_empty = std.u64.saturating_add(b.dropped_empty, 1)
+            } else {
+                b.facts.push(Candidate { kind: kind.clone(), text, receipt: r.clone(), seq: 0 })
+            }
+            added = true
+        }
+    }
+    if !added {
+        b.dropped_receipt = std.u64.saturating_add(b.dropped_receipt, 1)
+    }
+}
+
+pub fn Batch.merge(mut b: Batch, other: Batch) {
+    b.facts.append_cloned(other.facts)
+    b.dropped_receipt = std.u64.saturating_add(b.dropped_receipt, other.dropped_receipt)
+    b.dropped_empty = std.u64.saturating_add(b.dropped_empty, other.dropped_empty)
+}
+
+@derive(std.Json, Eq)
+pub struct SourceStatus {
+    pub source: str
+    pub state: str
+    pub detail: str
+}
+
+pub fn SourceStatus.new(source: str, state: str, detail: str) -> SourceStatus {
+    SourceStatus {
+        source: source.clone(),
+        state: state.clone(),
+        detail: iv.sanitize.scrub(detail),
+    }
+}
+
+pub fn drop_reason(dropped_receipt: u64, dropped_empty: u64) -> str {
+    if dropped_receipt > 0 && dropped_empty > 0 {
+        "invalid receipt, empty excerpt"
+    } else if dropped_receipt > 0 {
+        "invalid receipt"
+    } else {
+        "empty excerpt"
+    }
+}
+
+pub fn drop_suffix(dropped_receipt: u64, dropped_empty: u64) -> str {
+    let total = std.u64.saturating_add(dropped_receipt, dropped_empty)
+    if total == 0 {
+        ""
+    } else {
+        ", $total dropped (${drop_reason(dropped_receipt, dropped_empty)})"
+    }
+}
+
+@derive(std.Json, Eq)
+pub struct Fact {
+    pub id: str
+    pub kind: str
+    pub text: str
+    pub receipt: Receipt
+    pub score: u64
+    pub reason: str
+    pub tokens: u64
+    pub included: bool
+    pub omitted_reason: str
+}
+
+@derive(std.Json, Eq)
+pub struct OmittedFact {
+    pub id: str
+    pub kind: str
+    pub score: u64
+    pub reference: str
+    pub reason: str
+    pub omitted_reason: str
+}
+
+@derive(std.Json, Eq)
+pub struct ExplainEntry {
+    pub id: str
+    pub kind: str
+    pub score: u64
+    pub omitted_reason: str
+    pub reason: str
+    pub reference: str
+}
+
+@derive(std.Json, Eq)
+pub struct ExplainInfo {
+    pub logic: str
+    pub omitted_cap: u64
+    pub omitted_total: u64
+    pub omitted_shown: Vec<ExplainEntry>
+}
+
+@derive(std.Json, Eq)
+pub struct PackStats {
+    pub candidates: u64
+    pub included: u64
+    pub omitted: u64
+    pub omit_budget: u64
+    pub omit_lower_score: u64
+    pub omit_duplicate: u64
+    pub omit_excluded_unnecessary: u64
+    pub omit_unknown_task: u64
+}
+
+@derive(std.Json, Eq)
+pub struct SourceInfo {
+    pub name: str
+    pub display: str
+    pub statuses: Vec<SourceStatus>
+}
+
+// Names the crate's declared minimum Rust version so pack bytes stay identical
+// across compilers (and across this port).
+pub fn pack_toolchain() -> str {
+    "rust 1.85+ (edition 2021)"
+}
+
+@derive(std.Json, Eq)
+pub struct Pack {
+    pub schema: u64
+    pub generator: str
+    pub toolchain: str
+    pub task: str
+    pub task_title: str
+    pub task_found: bool
+    pub budget: u64
+    pub budget_scope: str
+    pub estimated_tokens: u64
+    pub pack_bytes: u64
+    pub budget_too_small: bool
+    pub notes: Vec<str>
+    pub source: SourceInfo
+    pub stats: PackStats
+    pub facts: Vec<Fact>
+    pub omitted: Vec<OmittedFact>
+}
+
+test "model receipts" {
+    let r = Receipt.file("file", "work/notes/a.md", 3, 5)
+    assert r is .Some(rec) && rec.reference == "work/notes/a.md:3-5" && rec.is_valid()
+    let single = Receipt.file("ledger", "work/ledger.md", 7, 7)
+    assert single is .Some(rec) && rec.reference == "work/ledger.md:7"
+    assert Receipt.file("bogus", "a.md", 1, 1) is .None
+    assert Receipt.file("file", "/home/alice/a.md", 1, 1) is .None
+    assert Receipt.file("file", "a.md", 0, 1) is .None
+    assert Receipt.file("file", "a.md", 5, 4) is .None
+    let sha = "0123456789abcdef0123456789abcdef01234567"
+    let c = Receipt.commit(sha)
+    assert c is .Some(rec) && rec.reference == "commit:$sha" && rec.is_valid()
+    assert Receipt.commit("0123456789ABCDEF0123456789abcdef01234567") is .None
+    assert Receipt.commit("abc") is .None
+    // file() can construct a receipt is_valid() rejects (session id in path).
+    let sneaky = Receipt.file("file", "work/ses_abc123xyz.md", 1, 1)
+    assert sneaky is .Some(rec) && !rec.is_valid()
+}
+
+test "model candidate and batch" {
+    let r = Receipt.file("file", "a.md", 1, 2)
+    assert r is .Some(_)
+    let rec = r ?? Receipt {
+        kind: "file", reference: "a.md:1-2", path: "a.md", line_start: 1, line_end: 2, sha: "",
+    }
+    let cand = Candidate.new("note", "  hello   password=hunter2  world ", rec)
+    assert cand is .Some(c) && c.text == "hello [redacted] world" && c.seq == 0
+    assert Candidate.new("note", "   ", rec) is .None
+    let b = Batch.new()
+    b.add("note", "fact one", .Some(rec.clone()))
+    b.add("note", "  ", .Some(rec.clone()))
+    b.add("note", "fact two", .None)
+    assert b.facts.len() == 1 && b.dropped_empty == 1 && b.dropped_receipt == 1
+    let other = Batch.new()
+    other.add("note", "fact three", .Some(rec))
+    b.merge(other)
+    assert b.facts.len() == 2
+    assert drop_reason(1, 1) == "invalid receipt, empty excerpt"
+    assert drop_reason(1, 0) == "invalid receipt"
+    assert drop_reason(0, 0) == "empty excerpt"
+    assert drop_suffix(0, 0) == ""
+    assert drop_suffix(2, 1) == ", 3 dropped (invalid receipt, empty excerpt)"
+}
+
+test "model excerpt status toolchain" {
+    assert excerpt("a\n\n b\tc", 420) == "a b c"
+    assert excerpt("abcdef", 3) == "abc..."
+    let st = SourceStatus.new("ledger", "ok", "3 rows for /home/alice/x")
+    assert st.detail == "3 rows for ~/x"
+    assert pack_toolchain() == "rust 1.85+ (edition 2021)"
+}
+
+test "model pack json roundtrip" {
+    let pack = Pack {
+        schema: 1,
+        generator: "iv 0.1.0",
+        toolchain: pack_toolchain(),
+        task: "T-20260115-001",
+        task_title: "Title",
+        task_found: true,
+        budget: 4000,
+        budget_scope: "context-pack.md",
+        estimated_tokens: 10,
+        pack_bytes: 40,
+        budget_too_small: false,
+        notes: [],
+        source: SourceInfo { name: "proj", display: "~/proj", statuses: [] },
+        stats: PackStats {
+            candidates: 0,
+            included: 0,
+            omitted: 0,
+            omit_budget: 0,
+            omit_lower_score: 0,
+            omit_duplicate: 0,
+            omit_excluded_unnecessary: 0,
+            omit_unknown_task: 0,
+        },
+        facts: [],
+        omitted: [],
+    }
+    let json = std.json.encode(pack)
+    assert json.starts_with("{\"schema\":1,\"generator\":\"iv 0.1.0\"")
+    let back = std.json.decode<Pack>(json)?
+    assert back == pack
+}

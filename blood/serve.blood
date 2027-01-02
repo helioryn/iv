@@ -1,0 +1,571 @@
+// Port of drip/src/serve.rs (spec section 12): MCP JSON-RPC 2.0 over
+// stdio, newline-delimited. Stdout is protocol-only; diagnostics go to
+// stderr (the startup line is printed by main).
+//
+// PORT-NOTEs (deviations from the Rust original):
+// - `pack_json`/`snapshot_json` are infallible in the Blood port, so the
+//   Rust "iv: JSON error" path for those serializers is unreachable; it
+//   is kept only for the (defensive) compacting step in drip_response.
+// - `serve_io` reads stdin/writes stdout directly; Rust took generic
+//   BufRead/Write. `serve_stdio` is the same entry point.
+// - Numeric id echo approximates serde_json's f64 re-serialization
+//   (1e3 -> 1000.0); exotic float spellings may differ in exponent form.
+namespace iv.serve
+
+pub const PROTOCOL_VERSION: str = "2025-03-26"
+
+pub struct ServeCtx {
+    pub source: str
+    pub home: str
+}
+
+priv fn quote(s: str) -> str {
+    iv.pack.json_string(s)
+}
+
+priv fn error_response(id_raw: str, code: i64, message: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"error\":{\"code\":$code,\"message\":${quote(message)}}}"
+}
+
+priv fn result_response(id_raw: str, result: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"result\":$result}"
+}
+
+priv fn tool_result(id_raw: str, texts: Vec<str>, is_error: bool,
+    structured: Option<str>) -> str {
+    let content = ""
+    for i in 0..texts.len() {
+        if i > 0 {
+            content.push(",")
+        }
+        content.push("{\"type\":\"text\",\"text\":${quote(texts[i])}}")
+    }
+    let extra = if structured is .Some(s) {
+        ",\"structuredContent\":$s"
+    } else {
+        ""
+    }
+    result_response(id_raw,
+        "{\"content\":[$content],\"isError\":$is_error$extra}")
+}
+
+priv fn tool_error(id_raw: str, message: str) -> str {
+    tool_result(id_raw, [message.clone()], true, .None)
+}
+
+priv const DRIP_TOOL: str = r#"{"name":"iv_drip","description":"Drip a budgeted, receipt-backed context pack for one task or question from the source root and return it: the pack markdown as text content and the pack JSON as structured content. Exactly one of task/question. A requested snapshot is returned as an additional text content item; serve never writes files for iv_drip.","inputSchema":{"type":"object","properties":{"task":{"type":"string","description":"Task id to drip (e.g. T-20261224-177)"},"question":{"type":"string","description":"Question to drip an answer pack for"},"budget":{"type":"integer","minimum":0,"description":"Token budget for the pack markdown (required)"},"explain":{"type":"boolean","default":false,"description":"Add the explain section/object to the pack"},"snapshot":{"type":"boolean","default":false,"description":"Also return the frozen source-evidence snapshot JSON as an additional text content item"},"source":{"type":"string","description":"Source root for this call (default: the --source iv serve was launched with)"}},"required":["budget"]}}"#
+
+priv const PACK_TOOL: str = r#"{"name":"iv_pack","description":"Write the pack markdown as one session-start recipe file at the exact out path given (e.g. an AGENTS.md or CLAUDE.md a harness reads at session start). An existing target is refused unless force is set. Returns a confirmation with pack stats, not the pack content. Exactly one of task/question.","inputSchema":{"type":"object","properties":{"task":{"type":"string","description":"Task id to drip (e.g. T-20261224-177)"},"question":{"type":"string","description":"Question to drip an answer pack for"},"budget":{"type":"integer","minimum":0,"description":"Token budget for the pack markdown (required)"},"out":{"type":"string","description":"The one recipe file to write (required)"},"force":{"type":"boolean","default":false,"description":"Overwrite the target file if it already exists (default: refuse)"},"source":{"type":"string","description":"Source root for this call (default: the --source iv serve was launched with)"}},"required":["budget","out"]}}"#
+
+priv fn tools_list() -> str {
+    "{\"tools\":[$DRIP_TOOL,$PACK_TOOL]}"
+}
+
+// --- JSON value helpers --------------------------------------------------
+// `get_view` resolves duplicate keys to the last occurrence, matching
+// serde_json's Value map.
+
+priv fn field(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    if v.get_view(key) is .Some(found) {
+        return .Some(found.to_owned())
+    }
+    .None
+}
+
+priv fn has_field(v: std.json.Value, key: str) -> bool {
+    v.get_view(key).is_some()
+}
+
+priv fn field_str(v: std.json.Value, key: str) -> Option<str> {
+    if field(v, key) is .Some(found) {
+        return found.as_str()
+    }
+    .None
+}
+
+priv fn arg_str(args: std.json.Value, key: str) -> Result<str, str> {
+    if field(args, key) is .Some(found) {
+        if found.as_str() is .Some(s) {
+            return .Ok(s)
+        }
+        return .Err("iv: $key must be a string")
+    }
+    .Ok("")
+}
+
+priv fn arg_bool(args: std.json.Value, key: str) -> Result<bool, str> {
+    if field(args, key) is .Some(found) {
+        if found.as_bool() is .Some(b) {
+            return .Ok(b)
+        }
+        return .Err("iv: $key must be a boolean")
+    }
+    .Ok(false)
+}
+
+priv struct ToolArgs {
+    task: str
+    question: str
+    budget: u64
+    source: str
+}
+
+priv fn validate_args(args: std.json.Value, ctx: ServeCtx)
+    -> Result<ToolArgs, str> {
+    let task_raw = match arg_str(args, "task") {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let question_raw = match arg_str(args, "question") {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let source_raw = match arg_str(args, "source") {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let task = task_raw.trim()
+    let question = question_raw.trim()
+    if !task.is_empty() && !question.is_empty() {
+        return .Err("iv: pass exactly one of --task or --question, not both")
+    }
+    if task.is_empty() && question.is_empty() {
+        return .Err(
+            "iv: --task is required (e.g. --task T-20261224-177) or pass --question \"...\"")
+    }
+    // Budget must be a JSON number whose decimal string passes
+    // parse_budget. The raw number text passes exactly when serde_json's
+    // re-serialization would: only a plain 1-15 digit integer passes, and
+    // every other spelling (fraction, exponent, sign) fails both ways.
+    let budget: Option<u64> = if field(args, "budget") is .Some(found)
+        && found.is_number() {
+        match found {
+            .Number(n) => iv.output.parse_budget(n.text),
+            _ => .None,
+        }
+    } else {
+        .None
+    }
+    let .Some(budget_value) = budget else {
+        return .Err("iv: --budget is required and must be a non-negative integer")
+    }
+    let source = if source_raw.is_empty() {
+        ctx.source.clone()
+    } else {
+        iv.textutil.expand_home(source_raw, ctx.home)
+    }
+    .Ok(ToolArgs { task, question, budget: budget_value, source })
+}
+
+priv fn build_pack(ctx: ServeCtx, ta: ToolArgs, explain: bool)
+    -> iv.pack.DripResult
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    iv.pack.drip(ta.source, ctx.home, ta.task, ta.question, ta.budget,
+        explain, true)
+}
+
+/// Compact form of a pretty JSON text: drop structural whitespace outside
+/// strings. Exact for pack_json output (serde compact separators).
+priv fn compact_json(text: str) -> str {
+    let out = ""
+    let in_string = false
+    let escaped = false
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if in_string {
+            out.push(text[i..i + 1].clone())
+            if escaped {
+                escaped = false
+            } else if b == '\\' {
+                escaped = true
+            } else if b == '"' {
+                in_string = false
+            }
+        } else if b == '"' {
+            in_string = true
+            out.push("\"")
+        } else if b != ' ' && b != '\n' && b != '\r' && b != '\t' {
+            out.push(text[i..i + 1].clone())
+        }
+    }
+    out
+}
+
+/// Gate a built pack and assemble the `iv_drip` result; a refusal carries
+/// no pack content and no structuredContent.
+pub fn drip_response(id_raw: str, res: iv.pack.DripResult,
+    snap_text: Option<str>) -> str {
+    let json_text = iv.pack.pack_json(res)
+    let structured = compact_json(json_text)
+    let parsed: Option<std.json.Value> = try std.json.Value.parse(structured.clone())
+    if parsed is .None {
+        return tool_error(id_raw, "iv: JSON error")
+    }
+    if !iv.pack.output_is_safe(res, json_text) {
+        return tool_error(id_raw,
+            "iv: refusing to return pack: output failed safety check")
+    }
+    let texts: Vec<str> = [res.markdown.clone()]
+    if snap_text is .Some(snap) {
+        texts.push(snap.clone())
+    }
+    tool_result(id_raw, texts, false, .Some(structured))
+}
+
+priv fn call_drip(id_raw: str, args: std.json.Value, ctx: ServeCtx)
+    -> Result<str, str>
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let explain = match arg_bool(args, "explain") {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let snapshot = match arg_bool(args, "snapshot") {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let ta = match validate_args(args, ctx) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let res = build_pack(ctx, ta, explain)
+    let snap_text: Option<str> = .None
+    if snapshot {
+        let snap = iv.snapshot.build(ta.source, res.pack, !ta.question.is_empty())
+        let text = iv.snapshot.snapshot_json(snap)
+        if !iv.snapshot.snapshot_is_safe(snap, text) {
+            return .Err(
+                "iv: refusing to return pack: snapshot failed safety check")
+        }
+        snap_text = .Some(text.trim())
+    }
+    .Ok(drip_response(id_raw, res, snap_text))
+}
+
+priv fn call_pack(id_raw: str, args: std.json.Value, ctx: ServeCtx)
+    -> Result<str, str>
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let force = match arg_bool(args, "force") {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let out = match arg_str(args, "out") {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let ta = match validate_args(args, ctx) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    if out.trim().is_empty() {
+        return .Err(
+            "iv: --out FILE is required for pack (the one recipe file to write, e.g. --out AGENTS.md)")
+    }
+    let out_file = iv.textutil.expand_home(out, ctx.home)
+    let res = build_pack(ctx, ta, false)
+    let written: Result<iv.output.Written, iv.output.Error> =
+        try iv.output.write_pack_file(res, out_file, force)
+    match written {
+        .Err(e) => .Err(e.message.clone()),
+        .Ok(iv.output.Written.Refused) => .Err(
+            "iv: refusing to write recipe: output failed safety check"),
+        .Ok(iv.output.Written.Exists) => .Err(
+            "iv: refusing to write recipe: $out_file already exists (pass --force to overwrite)"),
+        .Ok(iv.output.Written.Ok) => .Ok(tool_result(id_raw,
+            [iv.output.recipe_summary(res.pack, out_file, !ta.question.is_empty())],
+            false, .None)),
+    }
+}
+
+// --- id echo -------------------------------------------------------------
+// serde_json re-serializes the id Value: object keys sorted (BTreeMap),
+// duplicate keys last-wins, numbers normalized (1e3 -> 1000.0).
+
+priv fn normalize_number(raw: str) -> str {
+    if raw == "-0" {
+        return "-0.0"
+    }
+    let start: u64 = if raw.starts_with("-") { 1 } else { 0 }
+    let digits = raw[start..raw.len()].clone()
+    let all_digits = !digits.is_empty()
+    for i in 0..digits.len() {
+        if !std.text.is_ascii_digit(digits.byte(i)) {
+            all_digits = false
+        }
+    }
+    if all_digits {
+        // Integers that fit i64/u64 echo verbatim; larger integers were
+        // parsed as f64 by serde_json and re-serialize as floats.
+        let limit = if start == 1 {
+            "9223372036854775808"
+        } else {
+            "18446744073709551615"
+        }
+        if digits.len() < limit.len()
+            || (digits.len() == limit.len() && digits <= limit) {
+            return raw.clone()
+        }
+    }
+    let parsed: Option<f64> = try std.num.parse_f64(raw.clone())
+    let .Some(value) = parsed else { return raw.clone() }
+    if !value.is_finite() {
+        return raw.clone()
+    }
+    let out = ""
+    std.text.push_f64_shortest(mut out, value)
+    if !out.contains(".") && !out.contains("e") && !out.contains("E") {
+        out.push(".0")
+    }
+    out
+}
+
+priv fn canonical_json(v: std.json.Value) -> str {
+    match v {
+        .Null => "null",
+        .Bool(b) => "$b",
+        .Number(n) => normalize_number(n.text),
+        .Str(s) => quote(s),
+        .List(items) => {
+            let out = "["
+            for i in 0..items.len() {
+                if i > 0 {
+                    out.push(",")
+                }
+                out.push(canonical_json(items[i].clone()))
+            }
+            out.push("]")
+            out
+        },
+        .Object { keys, values } => {
+            let entries: Vec<(str, std.json.Value)> = []
+            for i in 0..keys.len() {
+                let later_duplicate = false
+                for j in i + 1..keys.len() {
+                    if keys[j] == keys[i] {
+                        later_duplicate = true
+                    }
+                }
+                if !later_duplicate {
+                    entries.push((keys[i].clone(), values[i].clone()))
+                }
+            }
+            entries.sort_by { (a: (str, std.json.Value),
+                b: (str, std.json.Value)) -> Ordering => a.0.cmp(b.0) }
+            let out = "{"
+            for i in 0..entries.len() {
+                if i > 0 {
+                    out.push(",")
+                }
+                out.push(quote(entries[i].0))
+                out.push(":")
+                out.push(canonical_json(entries[i].1.clone()))
+            }
+            out.push("}")
+            out
+        },
+    }
+}
+
+/// Handle one newline-delimited message. Returns None for blank lines and
+/// notifications (no `id` member), else the one-line response.
+pub fn handle_line(line: str, ctx: ServeCtx) -> Option<str>
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let trimmed = line.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let parsed: Option<std.json.Value> = try std.json.Value.parse(trimmed.clone())
+    let .Some(v) = parsed else {
+        return .Some(error_response("null", -32700, "Parse error"))
+    }
+    if !v.is_object() {
+        return .Some(error_response("null", -32600,
+            "Invalid Request: expected a JSON-RPC object"))
+    }
+    if !has_field(v, "id") {
+        return .None
+    }
+    let id_raw = canonical_json(field(v, "id") ?? std.json.Value.Null)
+    let .Some(method) = field_str(v, "method") else {
+        return .Some(error_response(id_raw, -32600,
+            "Invalid Request: method must be a string"))
+    }
+    if field_str(v, "jsonrpc") is .Some(version) && version != "2.0" {
+        return .Some(error_response(id_raw, -32600,
+            "Invalid Request: jsonrpc must be \"2.0\""))
+    }
+    match method {
+        "initialize" => {
+            let requested = if field(v, "params") is .Some(params) {
+                field_str(params, "protocolVersion") ?? ""
+            } else {
+                ""
+            }
+            let negotiated = if requested == "2025-03-26"
+                || requested == "2024-11-05" {
+                requested
+            } else {
+                PROTOCOL_VERSION
+            }
+            .Some(result_response(id_raw,
+                "{\"protocolVersion\":${quote(negotiated)},\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"iv\",\"version\":\"0.1.0\"}}"))
+        },
+        "ping" => .Some(result_response(id_raw, "{}")),
+        "tools/list" => .Some(result_response(id_raw, tools_list())),
+        "tools/call" => {
+            let .Some(params) = field(v, "params") else {
+                return .Some(error_response(id_raw, -32602,
+                    "Invalid params: tools/call requires params"))
+            }
+            let .Some(name) = field_str(params, "name") else {
+                return .Some(error_response(id_raw, -32602,
+                    "Invalid params: tools/call requires a string name"))
+            }
+            if name != "iv_drip" && name != "iv_pack" {
+                return .Some(error_response(id_raw, -32602,
+                    "Invalid params: unknown tool $name"))
+            }
+            let .Some(args) = field(params, "arguments") else {
+                return .Some(error_response(id_raw, -32602,
+                    "Invalid params: tools/call requires an arguments object"))
+            }
+            if !args.is_object() {
+                return .Some(error_response(id_raw, -32602,
+                    "Invalid params: arguments must be an object"))
+            }
+            let result = if name == "iv_drip" {
+                call_drip(id_raw, args, ctx)
+            } else {
+                call_pack(id_raw, args, ctx)
+            }
+            match result {
+                .Ok(response) => .Some(response),
+                .Err(message) => .Some(tool_error(id_raw, message)),
+            }
+        },
+        _ => .Some(error_response(id_raw, -32601,
+            "Method not found: $method")),
+    }
+}
+
+priv fn serve_line_bytes(line: std.bytes.Bytes, ctx: ServeCtx)
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env }
+    fails { std.sys.IoError } {
+    let decoded: Option<str> = try line.to_str()
+    let response: Option<str> = if decoded is .Some(text) {
+        handle_line(text, ctx)
+    } else {
+        .Some(error_response("null", -32700, "Parse error"))
+    }
+    if response is .Some(resp) {
+        std.sys.Stdio.write_out("$resp\n")?
+    }
+}
+
+/// Serve newline-delimited JSON-RPC on stdio until EOF. A trailing
+/// partial line at EOF is handled as a final message; a line that is not
+/// valid UTF-8 earns a parse error. Each response is written immediately
+/// as one line.
+pub fn serve_io(ctx: ServeCtx)
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env }
+    fails { std.sys.IoError } {
+    let pending = std.bytes.Bytes.new()
+    let chunk = std.bytes.Bytes.new()
+    while true {
+        chunk.clear()
+        let n = std.sys.Stdio.read_in(mut chunk)?
+        if n == 0 {
+            if !pending.is_empty() {
+                serve_line_bytes(pending, ctx)?
+            }
+            return
+        }
+        pending.push_bytes(chunk.view_of())
+        while true {
+            let newline: i64 = -1
+            for i in 0..pending.len() {
+                if pending.byte(i) == '\n' {
+                    newline = i.to_i64()
+                    break
+                }
+            }
+            if newline < 0 {
+                break
+            }
+            let cut = newline.to_u64() + 1
+            let line = std.bytes.Bytes.new()
+            for i in 0..cut {
+                line.push_byte(pending.byte(i))
+            }
+            pending.consume(cut)
+            serve_line_bytes(line, ctx)?
+        }
+    }
+}
+
+pub fn serve_stdio(ctx: ServeCtx)
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env }
+    fails { std.sys.IoError } {
+    serve_io(ctx)?
+}
+
+test "serve handshake, ping, and notifications" {
+    provide { std.sys.Host } {
+        let ctx = ServeCtx { source: "/nonexistent", home: "/nonexistent" }
+        assert handle_line("", ctx) is .None
+        assert handle_line(
+            "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}",
+            ctx) is .None
+        let ping = handle_line(
+            "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"ping\"}", ctx) ?? ""
+        assert ping == "{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{}}"
+        let init = handle_line(
+            "{\"jsonrpc\":\"2.0\",\"id\":\"a\",\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\"}}",
+            ctx) ?? ""
+        assert init.contains("\"protocolVersion\":\"2024-11-05\"")
+        let init_new = handle_line(
+            "{\"jsonrpc\":\"2.0\",\"id\":1e3,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"1999-01-01\"}}",
+            ctx) ?? ""
+        assert init_new.contains("\"id\":1000.0")
+        assert init_new.contains("\"protocolVersion\":\"2025-03-26\"")
+        let list = handle_line(
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}", ctx) ?? ""
+        assert list.contains("\"name\":\"iv_drip\"")
+        assert list.contains("\"name\":\"iv_pack\"")
+        assert list.contains("\"required\":[\"budget\",\"out\"]")
+    }
+}
+
+test "serve protocol and argument errors" {
+    provide { std.sys.Host } {
+        let ctx = ServeCtx { source: "/nonexistent", home: "/nonexistent" }
+        let parse = handle_line("not json", ctx) ?? ""
+        assert parse.contains("\"code\":-32700")
+        let non_object = handle_line("[1]", ctx) ?? ""
+        assert non_object.contains("\"code\":-32600")
+        let bad_method = handle_line("{\"id\":1}", ctx) ?? ""
+        assert bad_method.contains("method must be a string")
+        let bad_version = handle_line(
+            "{\"id\":1,\"jsonrpc\":\"1.0\",\"method\":\"ping\"}", ctx) ?? ""
+        assert bad_version.contains("jsonrpc must be")
+        let unknown = handle_line(
+            "{\"id\":1,\"method\":\"resources/list\"}", ctx) ?? ""
+        assert unknown.contains("\"code\":-32601")
+        assert unknown.contains("Method not found: resources/list")
+        let no_params = handle_line(
+            "{\"id\":1,\"method\":\"tools/call\"}", ctx) ?? ""
+        assert no_params.contains("\"code\":-32602")
+        let unknown_tool = handle_line(
+            "{\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"nope\"}}",
+            ctx) ?? ""
+        assert unknown_tool.contains("unknown tool nope")
+        let bad_budget = handle_line(
+            "{\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"iv_drip\",\"arguments\":{\"task\":\"T-1\",\"budget\":1.5}}}",
+            ctx) ?? ""
+        assert bad_budget.contains("\"isError\":true")
+        assert bad_budget.contains("--budget is required")
+        let both = handle_line(
+            "{\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"iv_drip\",\"arguments\":{\"task\":\"T-1\",\"question\":\"q\",\"budget\":10}}}",
+            ctx) ?? ""
+        assert both.contains("exactly one of --task or --question")
+    }
+}

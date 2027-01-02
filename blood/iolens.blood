@@ -1,0 +1,995 @@
+// Port of io-lens/src/tokens.rs (cockpit spec section 8): model token
+// usage from agent JSONL transcripts (Claude-style, Codex token_count, and
+// generic OpenAI-style usage records), grouped by model/session/day/file.
+//
+// PORT-NOTEs (deviations from the Rust original):
+// - Paths are `str`, not PathBuf; non-UTF-8 paths/names cannot be named.
+// - Aggregation uses saturating addition where Rust used plain `+`
+//   (which panics on overflow in debug builds and wraps in release).
+// - `validate_since` and the day-prefix fallback require exact
+//   YYYY-MM-DD shape; chrono's `%Y-%m-%d` also accepts some looser forms.
+// - File mtime is always present (Blood Stat), where Rust's
+//   `metadata.modified()` could fail and yield no mtime day.
+namespace iv.iolens
+
+pub struct BucketAgg {
+    pub bucket: str
+    pub calls: u64
+    pub input: u64
+    pub output: u64
+    pub cache_read: u64
+    pub cache_write: u64
+    pub total: u64
+}
+
+pub struct Totals {
+    pub calls: u64
+    pub input: u64
+    pub output: u64
+    pub cache_read: u64
+    pub cache_write: u64
+    pub total: u64
+}
+
+pub struct TokensReport {
+    pub by: str
+    pub buckets: Vec<BucketAgg>
+    pub totals: Totals
+}
+
+priv struct Usage {
+    input: u64
+    output: u64
+    cache_read: u64
+    cache_write: u64
+    total: Option<u64>
+}
+
+priv fn usage_resolved_total(u: Usage) -> u64 {
+    if u.total is .Some(t) {
+        return t
+    }
+    let sum = std.u64.saturating_add(u.input, u.output)
+    let sum = std.u64.saturating_add(sum, u.cache_read)
+    std.u64.saturating_add(sum, u.cache_write)
+}
+
+priv struct TokenRecord {
+    model: str
+    session: str
+    day: str
+    file: str
+    usage: Usage
+}
+
+@derive(Copy)
+priv struct CumTotals {
+    input: u64
+    output: u64
+    cache_read: u64
+    cache_write: u64
+    total: u64
+}
+
+priv struct FileAgg {
+    len: u64
+    modified_ns: i64
+    has_modified: bool
+    buckets: Map<str, BucketAgg>
+    seen_ids: Set<str>
+    cum_totals: Map<str, CumTotals>
+}
+
+/// Incremental scan state for watch mode: per-file aggregates keyed by
+/// path, reused while a file's length and mtime are unchanged.
+pub struct ScanState {
+    priv files: Map<str, FileAgg>
+}
+
+pub fn ScanState.new() -> ScanState {
+    ScanState { files: Map.new() }
+}
+
+priv fn empty_bucket(bucket: str) -> BucketAgg {
+    BucketAgg {
+        bucket: bucket.clone(),
+        calls: 0,
+        input: 0,
+        output: 0,
+        cache_read: 0,
+        cache_write: 0,
+        total: 0,
+    }
+}
+
+priv fn add_into(mut dst: BucketAgg, src: BucketAgg) {
+    dst.calls = std.u64.saturating_add(dst.calls, src.calls)
+    dst.input = std.u64.saturating_add(dst.input, src.input)
+    dst.output = std.u64.saturating_add(dst.output, src.output)
+    dst.cache_read = std.u64.saturating_add(dst.cache_read, src.cache_read)
+    dst.cache_write = std.u64.saturating_add(dst.cache_write, src.cache_write)
+    dst.total = std.u64.saturating_add(dst.total, src.total)
+}
+
+priv fn basename_of(path: str) -> str {
+    let start: u64 = 0
+    for i in 0..path.len() {
+        if path.byte(i) == '/' {
+            start = i + 1
+        }
+    }
+    path[start..path.len()].clone()
+}
+
+priv fn join_path(dir: str, name: str) -> str {
+    if dir.is_empty() {
+        return name.clone()
+    }
+    if dir.ends_with("/") {
+        return "$dir$name"
+    }
+    "$dir/$name"
+}
+
+priv fn is_jsonl(path: str) -> bool {
+    let name = basename_of(path)
+    let dot: i64 = -1
+    for i in 0..name.len() {
+        if name.byte(i) == '.' {
+            dot = i.to_i64()
+        }
+    }
+    if dot <= 0 {
+        return false
+    }
+    name[dot.to_u64() + 1..name.len()].clone() == "jsonl"
+}
+
+priv fn collect_jsonl_files(path: str, mut out: Vec<str>) needs { std.sys.Fs } {
+    let found: Option<std.sys.Stat> = try std.sys.Fs.stat(path.clone())
+    if found is .Some(meta) && meta.kind is .File {
+        if is_jsonl(path) {
+            out.push(path.clone())
+        }
+        return
+    }
+    if found is .Some(meta) && meta.kind is .Dir {
+        let listed: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(path.clone())
+        let .Some(entries) = listed else { return }
+        entries.sort_by { (a: std.sys.DirEntry, b: std.sys.DirEntry) -> Ordering =>
+            a.name.cmp(b.name) }
+        for i in 0..entries.len() {
+            let child = join_path(path, entries[i].name)
+            let child_meta: Option<std.sys.Stat> = try std.sys.Fs.stat(child.clone())
+            if child_meta is .Some(m) && m.kind is .Dir {
+                collect_jsonl_files(child, mut out)
+            } else if is_jsonl(child) {
+                out.push(child.clone())
+            }
+        }
+        return
+    }
+    // Missing/unreadable paths are skipped gracefully.
+}
+
+/// Scan `paths` (files or directories, walked recursively for `.jsonl`)
+/// into `state`, reusing unchanged files and dropping vanished ones.
+/// Never fails: unreadable files are skipped, as in the Rust original.
+pub fn scan_paths(paths: Vec<str>, by: str, since: Option<str>, mut state: ScanState)
+    -> Result<(), str> needs { std.sys.Fs } {
+    let expanded: Vec<str> = []
+    for i in 0..paths.len() {
+        collect_jsonl_files(paths[i], mut expanded)
+    }
+    let seen: Set<str> = Set.new()
+    for i in 0..expanded.len() {
+        let file = expanded[i].clone()
+        seen.insert(file.clone())
+        let found: Option<std.sys.Stat> = try std.sys.Fs.stat(file.clone())
+        let .Some(meta) = found else { continue }
+        let prev = state.files.lookup(file.clone())
+        if prev is .Some(old) && old.len == meta.len && old.has_modified
+            && old.modified_ns == meta.modified.ns {
+            continue
+        }
+        let agg = scan_file(file, by, since, meta.modified.ns, true)
+        state.files.insert(file.clone(), move agg)
+    }
+    state.files.retain { k, _v => seen.contains(k.clone()) }
+    .Ok(())
+}
+
+pub fn collect_tokens(paths: Vec<str>, by: str, since: Option<str>)
+    -> Result<TokensReport, str> needs { std.sys.Fs } {
+    let state = ScanState.new()
+    let scanned = scan_paths(paths, by, since, mut state)
+    if scanned is .Err(e) {
+        return .Err(e)
+    }
+    .Ok(build_report(by, state))
+}
+
+priv fn scan_file(path: str, by: str, since: Option<str>, modified_ns: i64,
+    has_modified: bool) -> FileAgg needs { std.sys.Fs } {
+    let found: Option<std.sys.Stat> = try std.sys.Fs.stat(path.clone())
+    let len: u64 = if found is .Some(meta) { meta.len } else { 0 }
+    let buckets: Map<str, BucketAgg> = Map.new()
+    let seen_ids: Set<str> = Set.new()
+    let cum_totals: Map<str, CumTotals> = Map.new()
+    let data: Option<Vec<u8>> = try std.sys.Fs.read(path.clone())
+    if data is .Some(bytes) {
+        let name = basename_of(path)
+        let file_name = if name.is_empty() || name == "." || name == ".." {
+            "unknown"
+        } else {
+            name
+        }
+        let mtime_day: Option<str> = if has_modified {
+            .Some(day_from_ns(modified_ns))
+        } else {
+            .None
+        }
+        // Split on \n bytes; a line that is not valid UTF-8 is skipped,
+        // matching BufRead::lines error handling in the Rust original.
+        let line = std.bytes.Bytes.new()
+        for i in 0..=bytes.len() {
+            if i == bytes.len() || bytes[i] == '\n' {
+                if !line.is_empty() {
+                    scan_line(line, file_name, mtime_day, by, since,
+                        mut buckets, mut seen_ids, mut cum_totals)
+                    line.clear()
+                }
+            } else {
+                line.push_byte(bytes[i])
+            }
+        }
+    }
+    FileAgg {
+        len,
+        modified_ns,
+        has_modified,
+        buckets: move buckets,
+        seen_ids: move seen_ids,
+        cum_totals: move cum_totals,
+    }
+}
+
+priv fn scan_line(line: std.bytes.Bytes, file_name: str, mtime_day: Option<str>,
+    by: str, since: Option<str>, mut buckets: Map<str, BucketAgg>,
+    mut seen_ids: Set<str>, mut cum_totals: Map<str, CumTotals>) {
+    let decoded: Option<str> = try line.to_str()
+    let .Some(text) = decoded else { return }
+    let trimmed = text.trim()
+    if trimmed.is_empty() {
+        return
+    }
+    let parsed: Option<std.json.Value> = try std.json.Value.parse(trimmed.clone())
+    let .Some(value) = parsed else { return }
+    let rec = parse_record_with_seen(value, file_name, mtime_day,
+        mut seen_ids, mut cum_totals)
+    if rec is .Some(record) {
+        if since is .Some(since_day)
+            && (record.day == "unknown" || record.day < since_day) {
+            return
+        }
+        add_record(mut buckets, by, record)
+    }
+}
+
+priv fn add_record(mut buckets: Map<str, BucketAgg>, by: str, rec: TokenRecord) {
+    let key = match by {
+        "session" => rec.session.clone(),
+        "day" => rec.day.clone(),
+        "file" => rec.file.clone(),
+        _ => rec.model.clone(),
+    }
+    let entry = buckets.lookup(key.clone()) ?? empty_bucket(key)
+    entry.calls = std.u64.saturating_add(entry.calls, 1)
+    entry.input = std.u64.saturating_add(entry.input, rec.usage.input)
+    entry.output = std.u64.saturating_add(entry.output, rec.usage.output)
+    entry.cache_read = std.u64.saturating_add(entry.cache_read, rec.usage.cache_read)
+    entry.cache_write = std.u64.saturating_add(entry.cache_write, rec.usage.cache_write)
+    entry.total = std.u64.saturating_add(entry.total, usage_resolved_total(rec.usage))
+    buckets.insert(key.clone(), move entry)
+}
+
+pub fn build_report_from_state(by: str, state: ScanState) -> TokensReport {
+    build_report(by, state)
+}
+
+priv fn build_report(by: str, state: ScanState) -> TokensReport {
+    let merged: Map<str, BucketAgg> = Map.new()
+    let files = state.files.entries()
+    for i in 0..files.len() {
+        let file_buckets = files[i].1.buckets.entries()
+        for j in 0..file_buckets.len() {
+            let key = file_buckets[j].0.clone()
+            let entry = merged.lookup(key.clone()) ?? empty_bucket(key)
+            add_into(mut entry, file_buckets[j].1)
+            merged.insert(key.clone(), move entry)
+        }
+    }
+    let buckets: Vec<BucketAgg> = []
+    let merged_entries = merged.entries()
+    for i in 0..merged_entries.len() {
+        buckets.push(merged_entries[i].1.clone())
+    }
+    buckets.sort_by { (a: BucketAgg, b: BucketAgg) -> Ordering =>
+        a.bucket.cmp(b.bucket) }
+    let totals = Totals {
+        calls: 0,
+        input: 0,
+        output: 0,
+        cache_read: 0,
+        cache_write: 0,
+        total: 0,
+    }
+    for i in 0..buckets.len() {
+        totals.calls = std.u64.saturating_add(totals.calls, buckets[i].calls)
+        totals.input = std.u64.saturating_add(totals.input, buckets[i].input)
+        totals.output = std.u64.saturating_add(totals.output, buckets[i].output)
+        totals.cache_read = std.u64.saturating_add(totals.cache_read, buckets[i].cache_read)
+        totals.cache_write = std.u64.saturating_add(totals.cache_write, buckets[i].cache_write)
+        totals.total = std.u64.saturating_add(totals.total, buckets[i].total)
+    }
+    TokensReport { by: by.clone(), buckets: move buckets, totals }
+}
+
+// --- JSON value helpers -------------------------------------------------
+// `get_view` resolves duplicate keys to the last occurrence, matching
+// serde_json's Value map.
+
+priv fn field(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    if v.get_view(key) is .Some(found) {
+        return .Some(found.to_owned())
+    }
+    .None
+}
+
+priv fn has_field(v: std.json.Value, key: str) -> bool {
+    v.get_view(key).is_some()
+}
+
+priv fn field_str(v: std.json.Value, key: str) -> Option<str> {
+    if field(v, key) is .Some(found) {
+        return found.as_str()
+    }
+    .None
+}
+
+/// First present key wins even if its value is not a string (then the
+/// fallback is used), matching Rust's `get(a).or_else(|| get(b))` chains.
+priv fn session_of(v: std.json.Value, keys: Vec<str>, fallback: str) -> str {
+    for i in 0..keys.len() {
+        if field(v, keys[i]) is .Some(found) {
+            return found.as_str() ?? fallback.clone()
+        }
+    }
+    fallback.clone()
+}
+
+priv fn number_text(v: std.json.Value) -> Option<str> {
+    match v {
+        .Number(n) => .Some(n.text.clone()),
+        _ => .None,
+    }
+}
+
+/// serde_json `as_u64`: only a non-negative integer that fits in u64.
+/// Floats (including 1e3), negatives, and overflow all yield None.
+priv fn value_u64(v: std.json.Value) -> Option<u64> {
+    let .Some(text) = number_text(v) else { return .None }
+    if text.is_empty() {
+        return .None
+    }
+    for i in 0..text.len() {
+        if !std.text.is_ascii_digit(text.byte(i)) {
+            return .None
+        }
+    }
+    let parsed: Option<u64> = try std.num.parse_u64(text)
+    parsed
+}
+
+priv fn get_u64(v: std.json.Value, key: str) -> u64 {
+    if field(v, key) is .Some(found) {
+        return value_u64(found) ?? 0
+    }
+    0
+}
+
+priv fn opt_u64(v: std.json.Value, key: str) -> Option<u64> {
+    if field(v, key) is .Some(found) {
+        return value_u64(found)
+    }
+    .None
+}
+
+// --- Record parsers ------------------------------------------------------
+
+priv fn parse_record_with_seen(v: std.json.Value, file_name: str,
+    mtime_day: Option<str>, mut seen_ids: Set<str>,
+    mut cum_totals: Map<str, CumTotals>) -> Option<TokenRecord> {
+    let claude = parse_claude(v, file_name, mtime_day, mut seen_ids)
+    if claude is .Some(_) {
+        return claude
+    }
+    let codex = parse_codex(v, file_name, mtime_day, mut seen_ids, mut cum_totals)
+    if codex is .Some(_) {
+        return codex
+    }
+    parse_generic(v, file_name, mtime_day)
+}
+
+priv fn first_day(days: [Option<str>]) -> Option<str> {
+    for d in days {
+        if d is .Some(x) {
+            return .Some(x.clone())
+        }
+    }
+    .None
+}
+
+priv fn day_or_mtime(day: Option<str>, mtime_day: Option<str>) -> str {
+    if day is .Some(d) {
+        return d.clone()
+    }
+    if mtime_day is .Some(d) {
+        return d.clone()
+    }
+    "unknown"
+}
+
+priv fn parse_claude(v: std.json.Value, file_name: str, mtime_day: Option<str>,
+    mut seen_ids: Set<str>) -> Option<TokenRecord> {
+    let .Some(msg) = field(v, "message") else { return .None }
+    let .Some(usage_val) = field(msg, "usage") else { return .None }
+    if !usage_val.is_object() {
+        return .None
+    }
+    let type_ok = if field_str(v, "type") is .Some(t) {
+        t == "assistant"
+    } else if field_str(msg, "role") is .Some(role) {
+        role == "assistant"
+    } else {
+        has_field(msg, "model")
+    }
+    if !type_ok {
+        return .None
+    }
+    let has_usage_field = has_field(usage_val, "input_tokens")
+        || has_field(usage_val, "output_tokens")
+        || has_field(usage_val, "cache_creation_input_tokens")
+        || has_field(usage_val, "cache_read_input_tokens")
+    if !has_usage_field {
+        return .None
+    }
+    if field_str(msg, "id") is .Some(id) {
+        if !seen_ids.insert("msg:$id") {
+            return .None
+        }
+    }
+    .Some(TokenRecord {
+        model: field_str(msg, "model") ?? "unknown",
+        session: session_of(v, ["sessionId", "session_id"], file_name),
+        day: day_or_mtime(extract_day(field(v, "timestamp")), mtime_day),
+        file: file_name.clone(),
+        usage: Usage {
+            input: get_u64(usage_val, "input_tokens"),
+            output: get_u64(usage_val, "output_tokens"),
+            cache_read: get_u64(usage_val, "cache_read_input_tokens"),
+            cache_write: get_u64(usage_val, "cache_creation_input_tokens"),
+            total: .None,
+        },
+    })
+}
+
+priv fn parse_codex(v: std.json.Value, file_name: str, mtime_day: Option<str>,
+    mut seen_ids: Set<str>, mut cum_totals: Map<str, CumTotals>)
+    -> Option<TokenRecord> {
+    let .Some(info) = find_codex_info(v) else { return .None }
+    let usage_val = if field(info, "last_token_usage") is .Some(last) {
+        last
+    } else if field(info, "total_token_usage") is .Some(total_usage) {
+        total_usage
+    } else {
+        return .None
+    }
+    let is_delta = field(info, "last_token_usage").is_some()
+    if !usage_val.is_object() {
+        return .None
+    }
+    let has_any = has_field(usage_val, "input_tokens")
+        || has_field(usage_val, "output_tokens")
+        || has_field(usage_val, "total_tokens")
+        || has_field(usage_val, "cached_input_tokens")
+        || has_field(usage_val, "prompt_tokens")
+        || has_field(usage_val, "completion_tokens")
+    if !has_any {
+        return .None
+    }
+    let input = get_u64(usage_val, "input_tokens")
+    let output = get_u64(usage_val, "output_tokens")
+    let cache_read = std.u64.saturating_add(
+        get_u64(usage_val, "cached_input_tokens"),
+        get_u64(usage_val, "cache_read_input_tokens"))
+    let cache_write = get_u64(usage_val, "cache_creation_input_tokens")
+    let total = opt_u64(usage_val, "total_tokens")
+    let model = extract_model(v) ?? "unknown"
+    let session = session_of(v, ["session_id", "sessionId"], file_name)
+    let day = day_or_mtime(
+        first_day([extract_day(field(v, "timestamp")), extract_day(field(v, "time"))]),
+        mtime_day)
+    let usage = Usage { input: 0, output: 0, cache_read: 0, cache_write: 0, total: .None }
+    if !is_delta {
+        // Cumulative-only: emit the delta from the previous cumulative
+        // snapshot for this session/file.
+        let cum_key = "$file_name|$session"
+        let prev = cum_totals.lookup(cum_key.clone()) ?? CumTotals {
+            input: 0,
+            output: 0,
+            cache_read: 0,
+            cache_write: 0,
+            total: 0,
+        }
+        let cur_total = total ?? usage_resolved_total(Usage {
+            input,
+            output,
+            cache_read,
+            cache_write,
+            total: .None,
+        })
+        let cur = CumTotals { input, output, cache_read, cache_write, total: cur_total }
+        let delta = CumTotals { input: 0, output: 0, cache_read: 0, cache_write: 0, total: 0 }
+        if cur.input >= prev.input && cur.output >= prev.output
+            && cur.total >= prev.total {
+            delta = CumTotals {
+                input: cur.input - prev.input,
+                output: cur.output - prev.output,
+                cache_read: std.u64.saturating_sub(cur.cache_read, prev.cache_read),
+                cache_write: std.u64.saturating_sub(cur.cache_write, prev.cache_write),
+                total: cur.total - prev.total,
+            }
+        } else {
+            // Cumulative went backwards (reset/rotation): fresh delta.
+            delta = cur
+        }
+        cum_totals.insert(cum_key.clone(), cur)
+        if delta.input == 0 && delta.output == 0 && delta.cache_read == 0
+            && delta.cache_write == 0 && delta.total == 0 {
+            return .None
+        }
+        usage = Usage {
+            input: delta.input,
+            output: delta.output,
+            cache_read: delta.cache_read,
+            cache_write: delta.cache_write,
+            total: .Some(delta.total),
+        }
+    } else {
+        if field_str(v, "id") is .Some(id) {
+            if !seen_ids.insert("codex-id:$id") {
+                return .None
+            }
+        }
+        if field(v, "message") is .Some(msg) && field_str(msg, "id") is .Some(id) {
+            if !seen_ids.insert("msg:$id") {
+                return .None
+            }
+        }
+        usage = Usage { input, output, cache_read, cache_write, total }
+    }
+    .Some(TokenRecord {
+        model,
+        session,
+        day,
+        file: file_name.clone(),
+        usage,
+    })
+}
+
+priv fn is_token_count_event(v: std.json.Value) -> bool {
+    let t = field_str(v, "type") ?? ""
+    if t != "token_count" && t != "token_count_event" && t != "event_msg" {
+        return false
+    }
+    if t == "token_count" || t == "token_count_event" {
+        return true
+    }
+    if field(v, "payload") is .Some(payload)
+        && (field_str(payload, "type") ?? "") == "token_count" {
+        return true
+    }
+    has_field(v, "info")
+}
+
+priv fn info_with_usage(v: std.json.Value) -> Option<std.json.Value> {
+    if field(v, "info") is .Some(info)
+        && (has_field(info, "last_token_usage") || has_field(info, "total_token_usage")) {
+        return .Some(info)
+    }
+    .None
+}
+
+priv fn find_codex_info(v: std.json.Value) -> Option<std.json.Value> {
+    if is_token_count_event(v) {
+        let info = info_with_usage(v)
+        if info is .Some(_) {
+            return info
+        }
+        if has_field(v, "last_token_usage") || has_field(v, "total_token_usage") {
+            return .Some(v.clone())
+        }
+    }
+    if field(v, "payload") is .Some(payload) {
+        if is_token_count_event(payload) {
+            let info = info_with_usage(payload)
+            if info is .Some(_) {
+                return info
+            }
+            if has_field(payload, "last_token_usage")
+                || has_field(payload, "total_token_usage") {
+                return .Some(payload)
+            }
+        }
+        let info = info_with_usage(payload)
+        if info is .Some(_) {
+            return info
+        }
+    }
+    info_with_usage(v)
+}
+
+priv fn parse_generic(v: std.json.Value, file_name: str, mtime_day: Option<str>)
+    -> Option<TokenRecord> {
+    let .Some(usage_val) = find_generic_usage(v) else { return .None }
+    let .Some(usage) = extract_generic_usage(usage_val) else { return .None }
+    let day = first_day([extract_day(field(v, "timestamp")),
+        extract_day(field(v, "created_at")), extract_day(field(v, "time"))])
+    .Some(TokenRecord {
+        model: extract_model(v) ?? "unknown",
+        session: session_of(v, ["session_id", "sessionId", "session"], file_name),
+        day: day_or_mtime(day, mtime_day),
+        file: file_name.clone(),
+        usage,
+    })
+}
+
+priv fn is_generic_usage_obj(v: std.json.Value) -> bool {
+    v.is_object()
+        && (has_field(v, "prompt_tokens")
+            || has_field(v, "completion_tokens")
+            || (has_field(v, "input_tokens") && has_field(v, "output_tokens"))
+            || has_field(v, "total_tokens"))
+}
+
+priv fn find_generic_usage(v: std.json.Value) -> Option<std.json.Value> {
+    if field(v, "usage") is .Some(u) && is_generic_usage_obj(u) {
+        return .Some(u)
+    }
+    if field(v, "response") is .Some(resp)
+        && field(resp, "usage") is .Some(u) && is_generic_usage_obj(u) {
+        return .Some(u)
+    }
+    if is_generic_usage_obj(v) && has_field(v, "model") {
+        return .Some(v.clone())
+    }
+    .None
+}
+
+priv fn extract_generic_usage(v: std.json.Value) -> Option<Usage> {
+    let has_any = has_field(v, "prompt_tokens")
+        || has_field(v, "completion_tokens")
+        || has_field(v, "input_tokens")
+        || has_field(v, "output_tokens")
+        || has_field(v, "total_tokens")
+    if !has_any {
+        return .None
+    }
+    .Some(Usage {
+        input: if has_field(v, "prompt_tokens") {
+            get_u64(v, "prompt_tokens")
+        } else {
+            get_u64(v, "input_tokens")
+        },
+        output: if has_field(v, "completion_tokens") {
+            get_u64(v, "completion_tokens")
+        } else {
+            get_u64(v, "output_tokens")
+        },
+        cache_read: std.u64.saturating_add(
+            get_u64(v, "cached_input_tokens"),
+            get_u64(v, "cache_read_input_tokens")),
+        cache_write: get_u64(v, "cache_creation_input_tokens"),
+        total: opt_u64(v, "total_tokens"),
+    })
+}
+
+priv fn extract_model(v: std.json.Value) -> Option<str> {
+    let direct = field_str(v, "model")
+    if direct is .Some(_) {
+        return direct
+    }
+    if field(v, "message") is .Some(msg) {
+        let from_msg = field_str(msg, "model")
+        if from_msg is .Some(_) {
+            return from_msg
+        }
+    }
+    if field(v, "response") is .Some(resp) {
+        return field_str(resp, "model")
+    }
+    .None
+}
+
+// --- Days ----------------------------------------------------------------
+
+priv fn day_from_ns(ns: i64) -> str {
+    let ts = std.time.Timestamp { ns }
+    std.time.format_date(std.time.utc(ts).date)
+}
+
+priv fn is_day_shape(s: str) -> bool {
+    if s.len() != 10 || s.byte(4) != '-' || s.byte(7) != '-' {
+        return false
+    }
+    for i in 0..10 {
+        if i != 4 && i != 7 && !std.text.is_ascii_digit(s.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn valid_day(s: str) -> bool {
+    if !is_day_shape(s) {
+        return false
+    }
+    let parsed: Option<std.time.Date> = try std.time.parse_date(s.clone())
+    parsed.is_some()
+}
+
+priv fn extract_day(ts: Option<std.json.Value>) -> Option<str> {
+    let .Some(value) = ts else { return .None }
+    let .Some(s) = value.as_str() else { return .None }
+    let parsed: Option<std.time.Timestamp> = try std.time.parse_rfc3339(s.clone())
+    if parsed is .Some(instant) {
+        return .Some(std.time.format_date(std.time.utc(instant).date))
+    }
+    if s.len() >= 10 {
+        let prefix = s[0..10].clone()
+        if valid_day(prefix) {
+            return .Some(prefix)
+        }
+    }
+    .None
+}
+
+pub fn validate_by(by: str) -> Result<(), str> {
+    match by {
+        "model" | "session" | "day" | "file" => .Ok(()),
+        _ => .Err("invalid --by value '$by': expected model|session|day|file"),
+    }
+}
+
+pub fn validate_since(since: str) -> Result<(), str> {
+    if valid_day(since) {
+        return .Ok(())
+    }
+    .Err("invalid --since value '$since': expected YYYY-MM-DD")
+}
+
+// --- Rendering -----------------------------------------------------------
+
+priv fn char_count(s: str) -> u64 {
+    let n: u64 = 0
+    for _c in s.chars() {
+        n += 1
+    }
+    n
+}
+
+priv fn truncate_chars(s: str, max: u64) -> str {
+    if char_count(s) <= max {
+        return s.clone()
+    }
+    let limit: u64 = if max <= 3 { max } else { max - 3 }
+    let out = ""
+    let taken: u64 = 0
+    for c in s.chars() {
+        if taken >= limit {
+            break
+        }
+        std.text.push_char(mut out, c)
+        taken += 1
+    }
+    if max > 3 {
+        out.push("...")
+    }
+    out
+}
+
+priv fn pad_end(s: str, width: u64) -> str {
+    let out = s.clone()
+    let n = char_count(s)
+    while n < width {
+        out.push(" ")
+        n += 1
+    }
+    out
+}
+
+priv fn pad_start_num(n: u64, width: u64) -> str {
+    let digits = "$n"
+    let out = ""
+    let len = digits.len()
+    while len < width {
+        out.push(" ")
+        len += 1
+    }
+    out.push(digits)
+    out
+}
+
+priv fn render_row(name: str, bucket_w: u64, calls: u64, input: u64,
+    output: u64, cache_read: u64, cache_write: u64, total: u64) -> str {
+    let row = pad_end(name, bucket_w)
+    row.push(" ")
+    row.push(pad_start_num(calls, 7))
+    row.push(" ")
+    row.push(pad_start_num(input, 12))
+    row.push(" ")
+    row.push(pad_start_num(output, 12))
+    row.push(" ")
+    row.push(pad_start_num(cache_read, 12))
+    row.push(" ")
+    row.push(pad_start_num(cache_write, 12))
+    row.push(" ")
+    row.push(pad_start_num(total, 12))
+    row
+}
+
+pub fn render_text(report: TokensReport) -> str {
+    let header = match report.by {
+        "session" => "SESSION",
+        "day" => "DAY",
+        "file" => "FILE",
+        _ => "MODEL",
+    }
+    let bucket_w = header.len()
+    for i in 0..report.buckets.len() {
+        if report.buckets[i].bucket.len() > bucket_w {
+            bucket_w = report.buckets[i].bucket.len()
+        }
+    }
+    if bucket_w < 5 {
+        bucket_w = 5
+    }
+    if bucket_w > 60 {
+        bucket_w = 60
+    }
+    let lines: Vec<str> = []
+    lines.push(render_header(header, bucket_w))
+    for i in 0..report.buckets.len() {
+        let b = report.buckets[i]
+        lines.push(render_row(truncate_chars(b.bucket, bucket_w), bucket_w,
+            b.calls, b.input, b.output, b.cache_read, b.cache_write, b.total))
+    }
+    let t = report.totals
+    lines.push(render_row("TOTAL", bucket_w, t.calls, t.input, t.output,
+        t.cache_read, t.cache_write, t.total))
+    std.text.join(lines, "\n")
+}
+
+priv fn render_header(header: str, bucket_w: u64) -> str {
+    let row = pad_end(header, bucket_w)
+    row.push(" ")
+    row.push(pad_start_str("CALLS", 7))
+    row.push(" ")
+    row.push(pad_start_str("INPUT", 12))
+    row.push(" ")
+    row.push(pad_start_str("OUTPUT", 12))
+    row.push(" ")
+    row.push(pad_start_str("CACHE_READ", 12))
+    row.push(" ")
+    row.push(pad_start_str("CACHE_WRITE", 12))
+    row.push(" ")
+    row.push(pad_start_str("TOTAL", 12))
+    row
+}
+
+priv fn pad_start_str(s: str, width: u64) -> str {
+    let out = ""
+    let n = char_count(s)
+    while n < width {
+        out.push(" ")
+        n += 1
+    }
+    out.push(s.clone())
+    out
+}
+
+pub fn render_json(report: TokensReport) -> str {
+    let out = "{\"by\":"
+    out.push(iv.pack.json_string(report.by))
+    out.push(",\"buckets\":[")
+    for i in 0..report.buckets.len() {
+        if i > 0 {
+            out.push(",")
+        }
+        let b = report.buckets[i]
+        out.push("{\"bucket\":")
+        out.push(iv.pack.json_string(b.bucket))
+        out.push(",\"calls\":${b.calls},\"input\":${b.input},\"output\":${b.output}")
+        out.push(",\"cache_read\":${b.cache_read},\"cache_write\":${b.cache_write}")
+        out.push(",\"total\":${b.total}}")
+    }
+    let t = report.totals
+    out.push("],\"totals\":{\"calls\":${t.calls},\"input\":${t.input}")
+    out.push(",\"output\":${t.output},\"cache_read\":${t.cache_read}")
+    out.push(",\"cache_write\":${t.cache_write},\"total\":${t.total}}}")
+    out
+}
+
+test "iolens claude dedupe and codex cumulative" {
+    let seen: Set<str> = Set.new()
+    let cum: Map<str, CumTotals> = Map.new()
+    let line = "{\"type\":\"assistant\",\"message\":{\"model\":\"m1\",\"id\":\"msg_1\",\"usage\":{\"input_tokens\":100,\"output_tokens\":50,\"cache_creation_input_tokens\":10,\"cache_read_input_tokens\":5}},\"sessionId\":\"sess-a\",\"timestamp\":\"2026-03-01T10:00:00Z\"}"
+    let v = std.json.Value.parse(line)?
+    let rec = parse_record_with_seen(v, "claude.jsonl", .None, mut seen, mut cum)
+    assert rec is .Some(r) && r.model == "m1" && r.session == "sess-a"
+        && r.day == "2026-03-01" && usage_resolved_total(r.usage) == 165
+    let again = parse_record_with_seen(v, "claude.jsonl", .None, mut seen, mut cum)
+    assert again is .None
+    let cum_line = "{\"type\":\"token_count\",\"info\":{\"total_token_usage\":{\"input_tokens\":100,\"output_tokens\":20,\"total_tokens\":120}},\"timestamp\":\"2026-03-02T00:00:00Z\",\"session_id\":\"s1\"}"
+    let cv = std.json.Value.parse(cum_line)?
+    let first = parse_record_with_seen(cv, "codex.jsonl", .None, mut seen, mut cum)
+    assert first is .Some(r) && r.usage.input == 100 && r.usage.total == .Some(120)
+    let repeat = parse_record_with_seen(cv, "codex.jsonl", .None, mut seen, mut cum)
+    assert repeat is .None
+}
+
+test "iolens generic usage and day offset" {
+    let seen: Set<str> = Set.new()
+    let cum: Map<str, CumTotals> = Map.new()
+    let v = std.json.Value.parse(
+        "{\"model\":\"gpt-4o\",\"usage\":{\"prompt_tokens\":300,\"completion_tokens\":100,\"total_tokens\":400},\"timestamp\":\"2026-03-03T01:00:00+02:00\",\"session_id\":\"chat-1\"}")?
+    let rec = parse_record_with_seen(v, "generic.jsonl", .None, mut seen, mut cum)
+    assert rec is .Some(r) && r.model == "gpt-4o" && r.day == "2026-03-02"
+        && usage_resolved_total(r.usage) == 400
+    assert validate_by("model") is .Ok(_)
+    assert validate_by("nope") is .Err(_)
+    assert validate_since("2026-03-05") is .Ok(_)
+    assert validate_since("2026-02-30") is .Err(_)
+    assert is_jsonl("a/b.jsonl")
+    assert !is_jsonl("a/.jsonl")
+    assert !is_jsonl("a/b.json")
+}
+
+test "iolens render json and text" {
+    let report = TokensReport {
+        by: "model",
+        buckets: [BucketAgg {
+            bucket: "m1",
+            calls: 1,
+            input: 1,
+            output: 2,
+            cache_read: 4,
+            cache_write: 3,
+            total: 10,
+        }],
+        totals: Totals {
+            calls: 1,
+            input: 1,
+            output: 2,
+            cache_read: 4,
+            cache_write: 3,
+            total: 10,
+        },
+    }
+    assert render_json(report)
+        == "{\"by\":\"model\",\"buckets\":[{\"bucket\":\"m1\",\"calls\":1,\"input\":1,\"output\":2,\"cache_read\":4,\"cache_write\":3,\"total\":10}],\"totals\":{\"calls\":1,\"input\":1,\"output\":2,\"cache_read\":4,\"cache_write\":3,\"total\":10}}"
+    let text = render_text(report)
+    assert text.starts_with("MODEL")
+    assert text.contains("TOTAL")
+}

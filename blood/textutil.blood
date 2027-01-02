@@ -1,0 +1,270 @@
+namespace iv.textutil
+
+// Port of drip/src/textutil.rs. All lengths are bytes; case folding is ASCII-only.
+
+pub fn ascii_lower(s: str) -> str {
+    std.text.ascii_lower_str(s)
+}
+
+priv fn is_word_byte(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == '_'
+}
+
+priv fn is_digit(b: u8) -> bool {
+    std.text.is_ascii_digit(b)
+}
+
+pub fn contains_token_ci(haystack: str, token: str) -> bool {
+    let h = ascii_lower(haystack)
+    let t = ascii_lower(token)
+    if t.is_empty() || t.len() > h.len() {
+        return false
+    }
+    let last = h.len() - t.len()
+    for i in 0..=last {
+        if std.text.matches_at(h, i, t) {
+            let left_ok = i == 0 || !is_word_byte(h.byte(i - 1))
+            let right = i + t.len()
+            let right_ok = right >= h.len() || !is_word_byte(h.byte(right))
+            if left_ok && right_ok {
+                return true
+            }
+        }
+    }
+    false
+}
+
+pub fn limit(s: str, max: u64) -> str {
+    if s.len() <= max {
+        return s.clone()
+    }
+    let cut = s.floor_char_boundary(max)
+    let out = s[0..cut].clone()
+    out.push("...")
+    out
+}
+
+pub fn collapse_ws(s: str) -> str {
+    let out = ""
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && (s.byte(i) == ' ' || s.byte(i) == '\t' || s.byte(i) == '\n' || s.byte(i) == '\r') {
+            i += 1
+        }
+        let start = i
+        while i < n && s.byte(i) != ' ' && s.byte(i) != '\t' && s.byte(i) != '\n' && s.byte(i) != '\r' {
+            i += 1
+        }
+        if start < i {
+            if !out.is_empty() {
+                out.push(" ")
+            }
+            out.push(s[start..i].clone())
+        }
+    }
+    out
+}
+
+pub fn basename(path: str) -> str {
+    let start: u64 = 0
+    for i in 0..path.len() {
+        if path.byte(i) == '/' {
+            start = i + 1
+        }
+    }
+    path[start..path.len()].clone()
+}
+
+pub fn basename_no_md(path: str) -> str {
+    let name = basename(path)
+    if name.ends_with(".md") {
+        name[0..name.len() - 3].clone()
+    } else {
+        name
+    }
+}
+
+pub fn expand_home(path: str, home: str) -> str {
+    if path == "~" {
+        return home.clone()
+    }
+    if path.starts_with("~/") {
+        let out = home.clone()
+        out.push("/")
+        out.push(path[2..path.len()].clone())
+        return out
+    }
+    path.clone()
+}
+
+pub fn pad4(n: u64) -> str {
+    let digits = "$n"
+    let out = ""
+    let i = digits.len()
+    while i < 4 {
+        out.push("0")
+        i += 1
+    }
+    out.push(digits)
+    out
+}
+
+priv fn is_stopword(w: str) -> bool {
+    if w.len() < 2 {
+        return true
+    }
+    match w {
+        "the" | "and" | "for" | "with" | "from" | "that" | "this" | "into" | "over" | "under"
+        | "onto" | "via" | "each" | "not" | "are" | "was" | "were" | "has" | "have" | "had"
+        | "its" | "our" | "your" | "their" | "all" | "any" | "only" | "when" | "then" | "than"
+        | "also" | "more" | "most" | "less" | "new" | "one" | "two" | "but" | "can" | "will"
+        | "should" | "would" | "could" | "about" | "after" | "before" | "every" | "other"
+        | "some" | "such" | "them" | "they" | "these" | "those" | "what" | "which" | "while"
+        | "within" | "without" | "per" | "out" | "off" | "yes" | "use" | "using" | "used"
+        | "add" | "added" | "run" | "runs" | "make" | "made" | "keep" | "keeps" | "kept"
+        | "still" | "just" | "now" | "here" | "there" | "how" | "why" | "who" | "may" | "might"
+        | "must" | "need" | "needs" | "needed" | "where" | "to" | "of" | "on" | "in" | "by"
+        | "is" | "it" | "as" | "at" | "be" | "or" | "an" | "if" | "no" | "so" | "we" | "do"
+        | "up" | "id" | "ids" | "a" | "i" => true,
+        _ => false,
+    }
+}
+
+pub fn keywords(text: str, max: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let cur = ""
+    let n = text.len()
+    for i in 0..=n {
+        let is_word = i < n && is_word_byte(text.byte(i))
+        if is_word {
+            cur.push(ascii_lower(text[i..i + 1].clone()))
+        } else if !cur.is_empty() {
+            let w = cur.clone()
+            cur = ""
+            let all_digits = true
+            for j in 0..w.len() {
+                if !is_digit(w.byte(j)) {
+                    all_digits = false
+                }
+            }
+            if !all_digits && !is_stopword(w) && out.len() < max && !out.contains(w.clone()) {
+                out.push(move w)
+            }
+        }
+    }
+    out
+}
+
+pub fn task_ids(text: str, exclude: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = text.len()
+    let i: u64 = 0
+    while i + 4 < n {
+        if text.byte(i) == 'T' && text.byte(i + 1) == '-' && is_digit(text.byte(i + 2)) {
+            let left_ok = i == 0 || !is_word_byte(text.byte(i - 1))
+            let j = i + 2
+            let digits: u64 = 0
+            while j < n && digits < 8 && is_digit(text.byte(j)) {
+                digits += 1
+                j += 1
+            }
+            if left_ok && digits == 8 && j < n && text.byte(j) == '-' {
+                j += 1
+                let num_start = j
+                while j < n && j - num_start < 4 && is_digit(text.byte(j)) {
+                    j += 1
+                }
+                let right_ok = j > num_start && (j >= n || !is_word_byte(text.byte(j)))
+                if right_ok {
+                    let id = text[i..j].clone()
+                    if id != exclude && !out.contains(id.clone()) {
+                        out.push(move id)
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+pub fn fnv1a64(bytes: [u8]) -> u64 {
+    let h: u64 = 14695981039346656037
+    for i in 0..bytes.len() {
+        h ^= bytes[i].to_u64()
+        h = std.u64.wrapping_mul(h, 1099511628211)
+    }
+    h
+}
+
+pub fn hex16(n: u64) -> str {
+    let digits = "0123456789abcdef"
+    let out = ""
+    let shift: u64 = 60
+    while true {
+        let nib = (n >> shift) & 15
+        out.push(digits[nib..nib + 1].clone())
+        if shift == 0 {
+            break
+        }
+        shift -= 4
+    }
+    out
+}
+
+test "textutil fnv check value" {
+    assert hex16(fnv1a64(std.bytes.of_str("a"))) == "af63dc4c8601ec8c"
+    assert hex16(fnv1a64(std.bytes.of_str(""))) == "cbf29ce484222325"
+    assert hex16(0) == "0000000000000000"
+}
+
+test "textutil limit" {
+    assert limit("abcdef", 3) == "abc..."
+    assert limit("abc", 3) == "abc"
+    assert limit("aé", 2) == "a..."
+    assert limit("", 0) == ""
+    assert limit("ab", 0) == "..."
+}
+
+test "textutil collapse and basename" {
+    assert collapse_ws("  a \t\n b\r\nc  ") == "a b c"
+    assert collapse_ws("") == ""
+    assert basename("work/tasks/T-1.md") == "T-1.md"
+    assert basename("work/") == ""
+    assert basename_no_md("a/b.md") == "b"
+    assert basename_no_md("a/b.md.md") == "b.md"
+    assert expand_home("~", "/h") == "/h"
+    assert expand_home("~/x", "/h") == "/h/x"
+    assert expand_home("~user/x", "/h") == "~user/x"
+    assert pad4(7) == "0007"
+    assert pad4(12345) == "12345"
+}
+
+test "textutil contains_token_ci" {
+    assert contains_token_ci("see T-20260115-001 done", "t-20260115-001")
+    assert !contains_token_ci("xT-20260115-001", "T-20260115-001")
+    assert !contains_token_ci("tokenize", "token")
+    assert contains_token_ci("a token, b", "TOKEN")
+    assert !contains_token_ci("abc", "")
+}
+
+test "textutil keywords" {
+    let ks = keywords("The IV CLI and the token-budget T-20260115-001 iv", 14)
+    assert ks.len() == 4
+    assert ks[0] == "iv"
+    assert ks[1] == "cli"
+    assert ks[2] == "token"
+    assert ks[3] == "budget"
+    assert keywords("alpha beta gamma", 2).len() == 2
+    assert keywords("123 45x", 14).len() == 1
+}
+
+test "textutil task_ids" {
+    let ids = task_ids("T-20261221-119-app-audit and T-20260115-001 T-20260115-001", "T-20260115-001")
+    assert ids.len() == 1
+    assert ids[0] == "T-20261221-119"
+    assert task_ids("T-202601150-001", "").len() == 0
+    assert task_ids("T-20260115-00001", "").len() == 0
+    assert task_ids("xT-20260115-001", "").len() == 0
+}

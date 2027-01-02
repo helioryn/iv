@@ -6,9 +6,14 @@ token budget. Owner: Helioryn. Project owner/author: Studio Master (`studio`). B
 `~/Projects/studio/policy/autonomy.md` (green → worktree → PR → independent reviewer → master merges;
 amber/red → owner decision).
 
-## Main language: Rust
+## Main language: Blood (port in progress)
 
-Everything IV owns is written in **Rust**. Owner instruction 2026-12-28: no Blood; change IV to Rust.
+Owner instruction 2027-01-01: port IV to **Blood** ("check out the IV project, port it all to
+blood, then check it back in"), superseding the 2026-12-28 "no Blood; change IV to Rust"
+instruction. The port lives in `blood/` on branch `port/blood`; see `blood/PORTING.md` for
+per-module status. Rust originals (`drip/`, `cockpit/`, `io-lens/`) stay intact until the Blood
+port is verified equivalent; Tauri desktop shell and React UI stay as-is (daemon drops in).
+Blood is early pre-alpha (0.0.30): no back-compat pre-1.0, unaudited pure-Blood crypto/TLS.
 
 - Context drip crate: `drip/` (`cargo test`, `cargo clippy --all-targets -- -D warnings`, `cargo fmt`).
 - Cockpit: `cockpit/` workspace. I/O lens: `io-lens/`.

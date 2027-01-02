@@ -1,0 +1,538 @@
+// Port of cockpit/crates/iv-adapter-{opencode,claude,codex}/src/lib.rs
+// (cockpit spec section 2): harness identities/capabilities, detect and
+// run command specs, version checks, and the stdout JSONL normalizers.
+// Nothing here spawns a process: a runner executes the CommandSpec and
+// feeds stdout lines back to the normalizers.
+//
+// PORT-NOTEs (deviations from the Rust originals):
+// - detect()/start() subprocess calls become detect_command() /
+//   *_run_command() specs plus pure version-output parsing; the caller
+//   runs them. Timestamps are injected `ts` strings, not Utc::now.
+// - opencode payloads are NOT scrubbed, matching the Rust adapter
+//   (claude/codex scrub; opencode never did). EventLog append scrubs
+//   again before storage either way.
+// - The duplicate FakeAdapter struct in the opencode crate (no Adapter
+//   impl) is covered by iv.adapter.FakeAdapter.
+// - Duplicate JSON object keys: field lookup takes the last occurrence
+//   (serde_json Value behavior); payloads keep member order.
+namespace iv.harness
+
+pub struct Error {
+    pub message: str
+}
+
+// --- Adapter identities -------------------------------------------------
+
+pub fn opencode(command: str) -> iv.adapter.AdapterSpec {
+    iv.adapter.AdapterSpec {
+        id: "opencode",
+        command: command.clone(),
+        capabilities: iv.adapter.AdapterCapabilities {
+            streaming: true,
+            interrupt: true,
+            permission_prompts: true,
+            resume: false,
+        },
+    }
+}
+
+pub fn claude(command: str) -> iv.adapter.AdapterSpec {
+    iv.adapter.AdapterSpec {
+        id: "claude-code",
+        command: command.clone(),
+        capabilities: iv.adapter.AdapterCapabilities {
+            streaming: true,
+            interrupt: true,
+            permission_prompts: true,
+            resume: true,
+        },
+    }
+}
+
+pub fn codex(command: str) -> iv.adapter.AdapterSpec {
+    iv.adapter.AdapterSpec {
+        id: "codex",
+        command: command.clone(),
+        capabilities: iv.adapter.AdapterCapabilities {
+            streaming: true,
+            interrupt: true,
+            permission_prompts: true,
+            resume: false,
+        },
+    }
+}
+
+/// Every adapter detects with `<command> --version`.
+pub fn detect_command(spec: iv.adapter.AdapterSpec) -> iv.adapter.CommandSpec {
+    iv.adapter.CommandSpec {
+        program: spec.command.clone(),
+        args: ["--version"],
+        cwd: "",
+    }
+}
+
+/// `opencode run` rejects permission prompts unless `--auto` is set.
+/// Supervised and plan-only stay without it so asks are refused; auto,
+/// auto-accept and full access pass `--auto`. OpenCode has no finer
+/// CLI mapping for those three modes.
+pub fn opencode_mode_args(mode: iv.adapter.PermissionMode) -> Vec<str> {
+    match mode {
+        .Auto | .AutoAccept | .FullAccess => ["--auto"],
+        .Supervised | .PlanOnly => [],
+    }
+}
+
+pub fn codex_mode_args(mode: iv.adapter.PermissionMode) -> Vec<str> {
+    match mode {
+        .FullAccess => ["--sandbox", "danger-full-access"],
+        .PlanOnly => ["--sandbox", "read-only"],
+        .Supervised | .AutoAccept | .Auto => ["--sandbox", "workspace-write"],
+    }
+}
+
+pub fn opencode_run_command(command: str,
+    request: iv.adapter.RunRequest) -> iv.adapter.CommandSpec {
+    let args: Vec<str> = ["run"]
+    for arg in opencode_mode_args(request.mode) {
+        args.push(arg.clone())
+    }
+    args.push(request.prompt.clone())
+    iv.adapter.CommandSpec {
+        program: command.clone(),
+        args: move args,
+        cwd: request.cwd.clone(),
+    }
+}
+
+pub fn claude_run_command(command: str,
+    request: iv.adapter.RunRequest) -> iv.adapter.CommandSpec {
+    let args: Vec<str> = ["-p", request.prompt.clone(),
+        "--output-format", "stream-json"]
+    for arg in iv.adapter.permission_cli_args(request.mode) {
+        args.push(arg.clone())
+    }
+    iv.adapter.CommandSpec {
+        program: command.clone(),
+        args: move args,
+        cwd: request.cwd.clone(),
+    }
+}
+
+pub fn codex_run_command(command: str,
+    request: iv.adapter.RunRequest) -> iv.adapter.CommandSpec {
+    let args: Vec<str> = ["exec", "--json"]
+    for arg in codex_mode_args(request.mode) {
+        args.push(arg.clone())
+    }
+    args.push(request.prompt.clone())
+    iv.adapter.CommandSpec {
+        program: command.clone(),
+        args: move args,
+        cwd: request.cwd.clone(),
+    }
+}
+
+// --- Detect output parsing ----------------------------------------------
+
+/// opencode detect: trimmed stdout, even when empty.
+pub fn opencode_detect_version(stdout: str) -> str {
+    stdout.trim()
+}
+
+/// claude detect: trimmed stdout, else trimmed stderr, else error.
+pub fn claude_detect_version(stdout: str, stderr: str) -> str
+    fails { Error } {
+    detect_version(stdout, stderr, "unable to detect claude-code version")?
+}
+
+/// codex detect: trimmed stdout, else trimmed stderr, else error.
+pub fn codex_detect_version(stdout: str, stderr: str) -> str
+    fails { Error } {
+    detect_version(stdout, stderr, "unable to detect codex version")?
+}
+
+priv fn detect_version(stdout: str, stderr: str, message: str) -> str
+    fails { Error } {
+    let version = stdout.trim()
+    if !version.is_empty() {
+        return version
+    }
+    let fallback = stderr.trim()
+    if fallback.is_empty() {
+        fail Error { message: message.clone() }
+    }
+    fallback
+}
+
+/// Supported CLI version markers. Empty/unknown versions are rejected
+/// with a clear error (claude and codex share this check).
+pub fn is_supported_version(version: str) -> bool {
+    !version.trim().is_empty()
+}
+
+/// The start() gate: detect output must name a supported version.
+pub fn check_supported_version(id: str, version: str) fails { Error } {
+    if !is_supported_version(version) {
+        fail Error {
+            message: "unsupported mode: $id version '$version' is not supported",
+        }
+    }
+}
+
+/// external_session_ref as the Rust adapters built it: `<id>-<pid>`.
+pub fn session_ref(id: str, pid: u64) -> str {
+    "$id-$pid"
+}
+
+pub fn adapter_run(id: str, pid: u64,
+    events: Vec<iv.adapter.NormalizedEvent>,
+    exit_code: Option<i64>) -> iv.adapter.AdapterRun {
+    iv.adapter.AdapterRun {
+        external_session_ref: session_ref(id, pid),
+        events: events.clone(),
+        exit_code,
+    }
+}
+
+// --- JSON helpers -------------------------------------------------------
+
+priv fn field(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    if v.get_view(key) is .Some(found) {
+        return .Some(found.to_owned())
+    }
+    .None
+}
+
+priv fn field_str(v: std.json.Value, key: str) -> Option<str> {
+    if field(v, key) is .Some(found) {
+        return found.as_str()
+    }
+    .None
+}
+
+priv fn object_payload(pairs: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let keys: buf<str> = std.buf.new()
+    let values: buf<std.json.Value> = std.buf.new()
+    for i in 0..pairs.len() {
+        keys.push(pairs[i].0.clone())
+        values.push(pairs[i].1.clone())
+    }
+    std.json.Value.Object { keys, values }
+}
+
+priv fn event(ts: str, event_type: iv.adapter.EventType, actor: str,
+    payload: std.json.Value) -> iv.adapter.NormalizedEvent {
+    iv.adapter.NormalizedEvent.new(ts, event_type, actor, payload)
+}
+
+priv fn parse_line(trimmed: str) -> Option<std.json.Value> {
+    let parsed: Option<std.json.Value> = try std.json.Value.parse(trimmed)
+    parsed
+}
+
+// --- opencode normalizer ------------------------------------------------
+
+/// One stdout line as the controlled runner normalized it: always one
+/// assistant_message, JSON payload kept as-is, text fallback otherwise.
+pub fn opencode_normalize_line(line: str,
+    ts: str) -> Vec<iv.adapter.NormalizedEvent> {
+    let events: Vec<iv.adapter.NormalizedEvent> = [
+        event(ts, .AssistantMessage, "opencode",
+            iv.adapter.line_payload(line)),
+    ]
+    iv.adapter.seq_events(mut events)
+    events
+}
+
+/// Collect-all normalization: blank lines skipped, the rest as above.
+pub fn opencode_normalize_lines(lines: Vec<str>,
+    ts: str) -> Vec<iv.adapter.NormalizedEvent> {
+    let events: Vec<iv.adapter.NormalizedEvent> = []
+    for i in 0..lines.len() {
+        if lines[i].trim().is_empty() {
+            continue
+        }
+        events.push(event(ts, .AssistantMessage, "opencode",
+            iv.adapter.line_payload(lines[i])))
+    }
+    iv.adapter.seq_events(mut events)
+    events
+}
+
+// --- claude normalizer --------------------------------------------------
+
+pub fn claude_normalize_line(line: str,
+    ts: str) -> Vec<iv.adapter.NormalizedEvent> {
+    claude_normalize_lines([line.clone()], ts)
+}
+
+pub fn claude_normalize_lines(lines: Vec<str>,
+    ts: str) -> Vec<iv.adapter.NormalizedEvent> {
+    let events: Vec<iv.adapter.NormalizedEvent> = []
+    for i in 0..lines.len() {
+        let trimmed = lines[i].trim()
+        if trimmed.is_empty() {
+            continue
+        }
+        let parsed = parse_line(trimmed)
+        if parsed is .None {
+            events.push(event(ts, .AssistantMessage, "claude-code",
+                iv.adapter.text_payload(trimmed)))
+            continue
+        }
+        let v = parsed ?? std.json.Value.Null
+        let ty = field_str(v, "type") ?? ""
+        match ty {
+            "system" => events.push(event(ts, .System, "claude-code",
+                iv.adapter.scrub_payload(v))),
+            "assistant" => claude_assistant(mut events, ts, v),
+            "user" => claude_user(mut events, ts, v),
+            "permission_request" => events.push(event(ts,
+                .PermissionRequest, "claude-code",
+                iv.adapter.scrub_payload(v))),
+            "result" => {
+                let usage = field(v, "usage") ?? std.json.Value.Null
+                let result = field(v, "result") ?? std.json.Value.Null
+                events.push(event(ts, .Usage, "claude-code",
+                    iv.adapter.scrub_payload(object_payload(
+                        [("usage", usage), ("result", result)]))))
+            },
+            _ => events.push(event(ts, .System, "claude-code",
+                iv.adapter.scrub_payload(v))),
+        }
+    }
+    iv.adapter.seq_events(mut events)
+    events
+}
+
+priv fn message_content(v: std.json.Value) -> Option<Vec<std.json.Value>> {
+    let message = field(v, "message")
+    let .Some(message) = message else { return .None }
+    let content = field(message, "content")
+    let .Some(content) = content else { return .None }
+    match content {
+        .List { items } => {
+            let out: Vec<std.json.Value> = []
+            for i in 0..items.len() {
+                out.push(items[i].clone())
+            }
+            .Some(out)
+        },
+        _ => .None,
+    }
+}
+
+priv fn claude_assistant(mut events: Vec<iv.adapter.NormalizedEvent>,
+    ts: str, v: std.json.Value) {
+    let content = message_content(v)
+    if content is .Some(items) {
+        for i in 0..items.len() {
+            let item_type = field_str(items[i], "type") ?? ""
+            let kind: iv.adapter.EventType = if item_type == "tool_use" {
+                .ToolCall
+            } else {
+                .AssistantMessage
+            }
+            events.push(event(ts, kind, "claude-code",
+                iv.adapter.scrub_payload(items[i].clone())))
+        }
+    } else {
+        events.push(event(ts, .AssistantMessage, "claude-code",
+            iv.adapter.scrub_payload(v)))
+    }
+}
+
+priv fn claude_user(mut events: Vec<iv.adapter.NormalizedEvent>,
+    ts: str, v: std.json.Value) {
+    let content = message_content(v)
+    if content is .Some(items) {
+        for i in 0..items.len() {
+            if field_str(items[i], "type") == .Some("tool_result") {
+                events.push(event(ts, .ToolResult, "claude-code",
+                    iv.adapter.scrub_payload(items[i].clone())))
+            }
+        }
+    }
+}
+
+// --- codex normalizer ---------------------------------------------------
+
+pub fn codex_normalize_line(line: str,
+    ts: str) -> Vec<iv.adapter.NormalizedEvent> {
+    codex_normalize_lines([line.clone()], ts)
+}
+
+pub fn codex_normalize_lines(lines: Vec<str>,
+    ts: str) -> Vec<iv.adapter.NormalizedEvent> {
+    let events: Vec<iv.adapter.NormalizedEvent> = []
+    for i in 0..lines.len() {
+        let trimmed = lines[i].trim()
+        if trimmed.is_empty() {
+            continue
+        }
+        let parsed = parse_line(trimmed)
+        if parsed is .None {
+            events.push(event(ts, .AssistantMessage, "codex",
+                iv.adapter.text_payload(trimmed)))
+            continue
+        }
+        let v = parsed ?? std.json.Value.Null
+        let ty = field_str(v, "type") ?? ""
+        match ty {
+            "thread.started" | "turn.started" => events.push(event(ts,
+                .System, "codex", iv.adapter.scrub_payload(v))),
+            "item.completed" => codex_item(mut events, ts, v),
+            "approval.requested" | "permission_request" => events.push(
+                event(ts, .PermissionRequest, "codex",
+                    iv.adapter.scrub_payload(v))),
+            "turn.completed" => {
+                let usage = field(v, "usage") ?? std.json.Value.Null
+                events.push(event(ts, .Usage, "codex",
+                    iv.adapter.scrub_payload(object_payload(
+                        [("usage", usage)]))))
+            },
+            _ => events.push(event(ts, .System, "codex",
+                iv.adapter.scrub_payload(v))),
+        }
+    }
+    iv.adapter.seq_events(mut events)
+    events
+}
+
+priv fn codex_item(mut events: Vec<iv.adapter.NormalizedEvent>,
+    ts: str, v: std.json.Value) {
+    let item = field(v, "item") ?? std.json.Value.Null
+    let item_type = field_str(item, "type") ?? ""
+    match item_type {
+        "agent_message" => events.push(event(ts, .AssistantMessage, "codex",
+            iv.adapter.scrub_payload(item))),
+        "command_execution" => {
+            events.push(event(ts, .ToolCall, "codex",
+                iv.adapter.scrub_payload(item)))
+            let output = field(item, "aggregated_output")
+                ?? std.json.Value.Null
+            let exit_code = field(item, "exit_code") ?? std.json.Value.Null
+            events.push(event(ts, .ToolResult, "codex",
+                iv.adapter.scrub_payload(object_payload(
+                    [("output", output), ("exit_code", exit_code)]))))
+        },
+        _ => events.push(event(ts, .System, "codex",
+            iv.adapter.scrub_payload(item))),
+    }
+}
+
+// --- Tests --------------------------------------------------------------
+
+priv fn request(mode: iv.adapter.PermissionMode) -> iv.adapter.RunRequest {
+    iv.adapter.RunRequest { prompt: "do it", cwd: "/wt", mode }
+}
+
+test "harness specs and detect commands" {
+    assert opencode("opencode").id == "opencode"
+    assert !opencode("opencode").capabilities.resume
+    assert claude("claude").id == "claude-code"
+    assert claude("claude").capabilities.resume
+    assert codex("codex").capabilities.streaming
+    let detect = detect_command(claude("/bin/claude"))
+    assert detect.program == "/bin/claude" && detect.args == ["--version"]
+}
+
+test "harness run command specs" {
+    let oc = opencode_run_command("opencode", request(.Auto))
+    assert oc.args == ["run", "--auto", "do it"] && oc.cwd == "/wt"
+    assert opencode_run_command("opencode", request(.Supervised)).args
+        == ["run", "do it"]
+    assert opencode_run_command("opencode", request(.PlanOnly)).args
+        == ["run", "do it"]
+    assert claude_run_command("claude", request(.AutoAccept)).args
+        == ["-p", "do it", "--output-format", "stream-json",
+            "--permission-mode", "acceptEdits"]
+    assert codex_run_command("codex", request(.Supervised)).args
+        == ["exec", "--json", "--sandbox", "workspace-write", "do it"]
+    assert codex_run_command("codex", request(.PlanOnly)).args
+        == ["exec", "--json", "--sandbox", "read-only", "do it"]
+    assert codex_run_command("codex", request(.FullAccess)).args
+        == ["exec", "--json", "--sandbox", "danger-full-access", "do it"]
+}
+
+test "harness detect version parsing" {
+    assert opencode_detect_version(" 1.2.3\n") == "1.2.3"
+    assert opencode_detect_version("") == ""
+    let from_stderr: Option<str> = try claude_detect_version("", " 2.0 ")
+    assert from_stderr == .Some("2.0")
+    let missing: Result<str, Error> = try codex_detect_version(" ", "")
+    assert missing is .Err(e)
+        && e.message == "unable to detect codex version"
+    assert is_supported_version("1.0") && !is_supported_version("  ")
+    let gate: Result<(), Error> = try check_supported_version("codex", "")
+    assert gate is .Err(e)
+        && e.message == "unsupported mode: codex version '' is not supported"
+    assert session_ref("opencode", 42) == "opencode-42"
+    let run = adapter_run("codex", 7, [], .Some(0))
+    assert run.external_session_ref == "codex-7" && run.events.is_empty()
+}
+
+test "harness opencode normalize" {
+    let events = opencode_normalize_lines(
+        ["", "  ", "{\"type\":\"text\"}", "plain line"],
+        "2027-01-01T00:00:00Z")
+    assert events.len() == 2
+    assert events[0].seq == 1 && events[1].seq == 2
+    assert events[0].event_type == .AssistantMessage
+    assert events[0].actor == "opencode"
+    assert events[0].payload.encode() == "{\"type\":\"text\"}"
+    assert events[1].payload.encode() == "{\"text\":\"plain line\"}"
+    // Controlled line path keeps blank lines as text events.
+    let single = opencode_normalize_line("", "2027-01-01T00:00:00Z")
+    assert single.len() == 1
+        && single[0].payload.encode() == "{\"text\":\"\"}"
+}
+
+test "harness claude normalize fixture" {
+    let events = claude_normalize_lines([
+        "{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"sess-1\",\"model\":\"claude-sonnet-4-5\"}",
+        "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"Hello from Claude\"}]}}",
+        "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"Bash\",\"input\":{\"command\":\"ls -la\"}}]}}",
+        "{\"type\":\"user\",\"message\":{\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"toolu_1\",\"content\":\"README.md\"}]}}",
+        "{\"type\":\"result\",\"result\":\"done\",\"usage\":{\"input_tokens\":12,\"output_tokens\":4}}",
+    ], "2027-01-01T00:00:00Z")
+    assert events.len() == 5
+    assert events[0].event_type == .System
+    assert events[1].event_type == .AssistantMessage
+    assert events[2].event_type == .ToolCall
+    assert events[3].event_type == .ToolResult
+    assert events[4].event_type == .Usage
+    assert events[4].seq == 5 && events[4].actor == "claude-code"
+    // scrub_payload drops *_tokens keys (they contain "token"), in
+    // the Rust original too, so usage arrives empty.
+    assert events[4].payload.encode()
+        == "{\"usage\":{},\"result\":\"done\"}"
+    let fallback = claude_normalize_lines(["not json", ""],
+        "2027-01-01T00:00:00Z")
+    assert fallback.len() == 1
+        && fallback[0].payload.encode() == "{\"text\":\"not json\"}"
+}
+
+test "harness codex normalize fixture" {
+    let events = codex_normalize_lines([
+        "{\"type\":\"thread.started\",\"thread_id\":\"thr-1\"}",
+        "{\"type\":\"turn.started\"}",
+        "{\"type\":\"item.completed\",\"item\":{\"id\":\"i1\",\"type\":\"agent_message\",\"text\":\"Hello from Codex\"}}",
+        "{\"type\":\"item.completed\",\"item\":{\"id\":\"i2\",\"type\":\"command_execution\",\"command\":\"ls\",\"aggregated_output\":\"README.md\",\"exit_code\":0}}",
+        "{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":3,\"output_tokens\":7}}",
+    ], "2027-01-01T00:00:00Z")
+    assert events.len() == 6
+    assert events[0].event_type == .System
+    assert events[1].event_type == .System
+    assert events[2].event_type == .AssistantMessage
+    assert events[3].event_type == .ToolCall
+    assert events[4].event_type == .ToolResult
+    assert events[4].payload.encode()
+        == "{\"output\":\"README.md\",\"exit_code\":0}"
+    assert events[5].event_type == .Usage && events[5].seq == 6
+    assert events[5].payload.encode() == "{\"usage\":{}}"
+    let approval = codex_normalize_line(
+        "{\"type\":\"approval.requested\"}", "2027-01-01T00:00:00Z")
+    assert approval.len() == 1
+        && approval[0].event_type == .PermissionRequest
+}

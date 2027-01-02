@@ -1,0 +1,662 @@
+// Port of the pure core of cockpit/crates/iv-cockpit-core/src/
+// {project,thread,events,roles,policy}.rs (cockpit spec section 3):
+// record types plus the logic that does not touch SQLite. Persistence
+// (inserts, queries, seq allocation against the table, role seeding)
+// stays with a future storage layer; ids and timestamps are injected
+// by the caller instead of uuid::new_v4 / Utc::now.
+//
+// PORT-NOTEs (deviations from the Rust original):
+// - Project.new absolutizes against an explicit `cwd` (Rust
+//   std::path::absolute read the process cwd). "." components and
+//   duplicate/trailing slashes are dropped; ".." is kept, matching
+//   std::path::absolute. source_root joins without normalization,
+//   matching PathBuf::join.
+// - Event rows are built by append_event / append_json_event from the
+//   table's current max seq; the caller persists the returned row.
+//   event_type keeps the stored debug-lowercase spelling (see
+//   iv.adapter.EventType.stored_name).
+// - sort_projects / sort_events reproduce the SQL ORDER BY (name /
+//   seq); list filtering preserves caller order (created_at order is
+//   the storage layer's).
+// - seed_roles is not ported (SQLite insert); roster() is the data it
+//   seeded, in seed order.
+namespace iv.cockpit
+
+pub struct Error {
+    pub message: str
+}
+
+// --- project.rs ---------------------------------------------------------
+
+@derive(std.Eq)
+pub struct Project {
+    pub id: str
+    pub name: str
+    pub path: str
+    pub default_branch: str
+    pub source_root: Option<str>
+}
+
+priv fn absolutize(path: str, cwd: str) -> str {
+    let joined = if path.starts_with("/") {
+        path.clone()
+    } else if path.is_empty() {
+        cwd.clone()
+    } else if cwd.ends_with("/") {
+        "$cwd$path"
+    } else {
+        "$cwd/$path"
+    }
+    let parts: Vec<str> = []
+    for part in joined.split("/") {
+        if !part.is_empty() && part != "." {
+            parts.push(part.clone())
+        }
+    }
+    if parts.is_empty() {
+        return "/"
+    }
+    let out = ""
+    for i in 0..parts.len() {
+        out.push("/")
+        out.push(parts[i])
+    }
+    out
+}
+
+priv fn join_raw(base: str, child: str) -> str {
+    if child.starts_with("/") {
+        return child.clone()
+    }
+    if base.ends_with("/") {
+        return "$base$child"
+    }
+    "$base/$child"
+}
+
+/// Project::add_with_source minus the insert: absolute paths stored,
+/// a relative source_root resolved against the project path.
+pub fn Project.new(id: str, name: str, path: str, default_branch: str,
+    source_root: Option<str>, cwd: str) -> Project {
+    let abs = absolutize(path, cwd)
+    let resolved: Option<str> = .None
+    if source_root is .Some(source) {
+        resolved = .Some(join_raw(abs, source))
+    }
+    Project {
+        id: id.clone(),
+        name: name.clone(),
+        path: abs,
+        default_branch: default_branch.clone(),
+        source_root: resolved,
+    }
+}
+
+/// Project::list ordering (ORDER BY name).
+pub fn sort_projects(mut projects: Vec<Project>) {
+    projects.sort_by { (a: Project, b: Project) -> Ordering =>
+        a.name.cmp(b.name) }
+}
+
+// --- thread.rs ----------------------------------------------------------
+
+@derive(std.Eq)
+pub struct Thread {
+    pub id: str
+    pub project_id: str
+    pub title: str
+    pub status: str
+    pub worktree_path: Option<str>
+    pub branch: Option<str>
+    pub base_ref: Option<str>
+    pub permission_mode: str
+}
+
+/// Thread::create minus the insert: status active, mode supervised.
+pub fn Thread.new(id: str, project_id: str, title: str,
+    worktree_path: Option<str>, branch: Option<str>,
+    base_ref: Option<str>) -> Thread {
+    Thread {
+        id: id.clone(),
+        project_id: project_id.clone(),
+        title: title.clone(),
+        status: "active",
+        worktree_path: worktree_path.clone(),
+        branch: branch.clone(),
+        base_ref: base_ref.clone(),
+        permission_mode: "supervised",
+    }
+}
+
+pub fn Thread.archive(mut thread: Thread) {
+    thread.status = "archived"
+}
+
+pub fn Thread.set_permission_mode(mut thread: Thread, mode: str) {
+    thread.permission_mode = mode.clone()
+}
+
+/// Thread::list filter; order is the caller's (created_at in SQL).
+pub fn filter_threads(threads: Vec<Thread>,
+    project_id: Option<str>) -> Vec<Thread> {
+    let out: Vec<Thread> = []
+    for i in 0..threads.len() {
+        let keep = project_id is .None
+        if project_id is .Some(pid) {
+            keep = threads[i].project_id == pid
+        }
+        if keep {
+            out.push(threads[i].clone())
+        }
+    }
+    out
+}
+
+// --- events.rs ----------------------------------------------------------
+
+@derive(std.Eq)
+pub struct Event {
+    pub id: str
+    pub thread_id: str
+    pub session_id: Option<str>
+    pub seq: u64
+    pub ts: str
+    pub event_type: str
+    pub actor: str
+    pub payload_json: str
+    pub receipt_refs: Vec<str>
+}
+
+/// EventLog::append row: seq is monotonic per thread, trusting the
+/// table's max over the event's own seq unless the event's is higher.
+/// Payload is scrubbed before it is encoded for storage.
+pub fn append_event(id: str, thread_id: str, session_id: Option<str>,
+    ev: iv.adapter.NormalizedEvent, max_seq: u64) -> Event {
+    let next_seq = max_seq + 1
+    Event {
+        id: id.clone(),
+        thread_id: thread_id.clone(),
+        session_id: session_id.clone(),
+        seq: if next_seq > ev.seq { next_seq } else { ev.seq },
+        ts: ev.ts.clone(),
+        event_type: ev.event_type.stored_name(),
+        actor: ev.actor.clone(),
+        payload_json: iv.adapter.scrub_payload(ev.payload.clone()).encode(),
+        receipt_refs: [],
+    }
+}
+
+/// EventLog::append_json_with_receipts row: free-form event_type,
+/// no session, seq always the table's next.
+pub fn append_json_event(id: str, thread_id: str, ts: str,
+    event_type: str, actor: str, payload: std.json.Value,
+    receipt_refs: Vec<str>, max_seq: u64) -> Event {
+    Event {
+        id: id.clone(),
+        thread_id: thread_id.clone(),
+        session_id: .None,
+        seq: max_seq + 1,
+        ts: ts.clone(),
+        event_type: event_type.clone(),
+        actor: actor.clone(),
+        payload_json: iv.adapter.scrub_payload(payload).encode(),
+        receipt_refs: receipt_refs.clone(),
+    }
+}
+
+/// Stored receipt_refs column: a JSON array of strings, anything else
+/// (NULL, malformed, non-string members) reads back empty.
+pub fn parse_receipt_refs(stored: Option<str>) -> Vec<str> {
+    let .Some(text) = stored else { return [] }
+    let parsed: Option<std.json.Value> = try std.json.Value.parse(text.clone())
+    let .Some(value) = parsed else { return [] }
+    match value {
+        .List { items } => {
+            let out: Vec<str> = []
+            for i in 0..items.len() {
+                let member = items[i].clone().as_str()
+                let .Some(ref) = member else { return [] }
+                out.push(ref)
+            }
+            out
+        },
+        _ => [],
+    }
+}
+
+/// EventLog::list ordering (ORDER BY seq).
+pub fn sort_events(mut events: Vec<Event>) {
+    events.sort_by { (a: Event, b: Event) -> Ordering => a.seq.cmp(b.seq) }
+}
+
+// --- roles.rs -----------------------------------------------------------
+
+@derive(std.Eq)
+pub struct RoleDef {
+    pub id: str
+    pub brief: str
+    pub default_permission_mode: str
+    pub can_edit: bool
+    pub can_commit: bool
+    pub can_push: bool
+    pub can_review: bool
+    pub can_merge: bool
+    pub can_approve: bool
+    pub read_only_checkout: bool
+}
+
+priv fn role(id: str, brief: str, can_edit: bool, can_commit: bool,
+    can_push: bool, can_review: bool, can_merge: bool, can_approve: bool,
+    read_only_checkout: bool) -> RoleDef {
+    RoleDef {
+        id: id.clone(),
+        brief: brief.clone(),
+        default_permission_mode: "supervised",
+        can_edit,
+        can_commit,
+        can_push,
+        can_review,
+        can_merge,
+        can_approve,
+        read_only_checkout,
+    }
+}
+
+/// Default IV roster. Reviewer is isolated and read-only; merge stays
+/// master-only.
+pub fn roster() -> Vec<RoleDef> {
+    [
+        role("master",
+            "Coordinates the roster, records owner decisions, and performs explicit merges after independent review.",
+            true, true, true, false, true, true, false),
+        role("chief",
+            "Plans slices, assigns roster cells, and keeps the ledger current.",
+            true, true, true, false, false, true, false),
+        role("engineer",
+            "Implements the assigned task in a thread worktree.",
+            true, true, true, false, false, false, false),
+        role("reviewer",
+            "Independently reviews a change in a read-only checkout. Cannot edit files or approve their own work.",
+            false, false, false, true, false, false, true),
+        role("webmaster",
+            "Maintains local UI copy and cockpit presentation within the worktree.",
+            true, true, true, false, false, false, false),
+        role("uiux",
+            "Shapes the IV / The Drip interface from real event data.",
+            true, true, true, false, false, false, false),
+        role("radar",
+            "Watches checks, receipts, and replay; reports status without editing.",
+            false, false, false, false, false, false, true),
+    ]
+}
+
+pub fn role_by_id(id: str) -> Option<RoleDef> {
+    let key = std.text.ascii_lower_str(id.trim())
+    let roles = roster()
+    for i in 0..roles.len() {
+        if roles[i].id == key {
+            return .Some(roles[i].clone())
+        }
+    }
+    .None
+}
+
+pub fn is_known_role(id: str) -> bool {
+    role_by_id(id).is_some()
+}
+
+pub fn role_can_edit(id: str) -> bool {
+    if role_by_id(id) is .Some(def) {
+        return def.can_edit
+    }
+    false
+}
+
+pub fn role_is_read_only(id: str) -> bool {
+    if role_by_id(id) is .Some(def) {
+        return def.read_only_checkout || !def.can_edit
+    }
+    false
+}
+
+/// Enforce role constraints for a named action. Unknown roles are
+/// treated as engineer-like only when empty (legacy threads);
+/// otherwise they are refused.
+pub fn enforce_role_action(role_id: Option<str>, action: str)
+    fails { Error } {
+    let trimmed = role_id ?? ""
+    let name = trimmed.trim()
+    if name.is_empty() {
+        return
+    }
+    let found = role_by_id(name)
+    let .Some(def) = found else {
+        fail Error { message: "unknown role: $name" }
+    }
+    let write_action = match action {
+        "edit" | "write" | "file_edit" | "apply_patch" | "commit"
+            | "push" | "pr" | "merge" | "delete" => true,
+        _ => false,
+    }
+    if write_action && (!def.can_edit || def.read_only_checkout) {
+        fail Error {
+            message: "role ${def.id} is read-only and cannot perform $action",
+        }
+    }
+    if action == "commit" && !def.can_commit {
+        fail Error { message: "role ${def.id} cannot commit" }
+    }
+    if action == "push" && !def.can_push {
+        fail Error { message: "role ${def.id} cannot push" }
+    }
+    if action == "review" && !def.can_review {
+        fail Error {
+            message: "role ${def.id} cannot submit a review verdict",
+        }
+    }
+    if action == "merge" && !def.can_merge {
+        fail Error { message: "role ${def.id} cannot merge" }
+    }
+    if action == "approve" && !def.can_approve {
+        fail Error { message: "role ${def.id} cannot approve" }
+    }
+}
+
+// --- policy.rs ----------------------------------------------------------
+
+pub fn hard_blocks() -> Vec<str> {
+    ["commit_default_branch", "force_push", "expose_secret", "auto_merge",
+        "delete_dirty_worktree", "push_default_branch"]
+}
+
+pub fn canonical_modes() -> Vec<str> {
+    ["supervised", "auto_accept", "auto", "full_access"]
+}
+
+pub fn is_hard_blocked(action: str) -> bool {
+    hard_blocks().contains(action.clone())
+}
+
+@derive(std.Eq)
+pub struct PolicyDecision {
+    pub id: str
+    pub allowed: bool
+    pub reason: str
+    pub risk_tier: str
+    pub mode: str
+}
+
+priv fn decide(mode: str, action: str, risk_tier: str) -> bool {
+    match mode {
+        "full_access" => risk_tier == "green" || risk_tier == "amber",
+        "auto" => risk_tier == "green",
+        "auto_accept" => risk_tier == "green"
+            && iv.adapter.is_worktree_edit_action(action),
+        "plan_only" => false,
+        _ => false,
+    }
+}
+
+/// PolicyEngine::evaluate_with_mode minus the insert.
+pub fn evaluate_policy(id: str, action: str, risk_tier: str,
+    mode: str) -> PolicyDecision {
+    let mode = normalize_mode(mode)
+    let hard_blocked = is_hard_blocked(action)
+    let allowed = if hard_blocked || risk_tier == "red" {
+        false
+    } else {
+        decide(mode, action, risk_tier)
+    }
+    let reason = if hard_blocked {
+        "hard block: $action"
+    } else if risk_tier == "red" {
+        "red actions are blocked"
+    } else if allowed {
+        "allowed by policy"
+    } else {
+        "requires approval / denied"
+    }
+    PolicyDecision {
+        id: id.clone(),
+        allowed,
+        reason,
+        risk_tier: risk_tier.clone(),
+        mode,
+    }
+}
+
+/// PolicyEngine::mode_for_thread: the thread's stored mode normalized,
+/// supervised when there is no thread (or no row, in the SQL original).
+pub fn mode_for_thread(thread_mode: Option<str>) -> str {
+    if thread_mode is .Some(mode) {
+        return normalize_mode(mode)
+    }
+    "supervised"
+}
+
+@derive(std.Eq)
+pub struct Approval {
+    pub id: str
+    pub decision_id: Option<str>
+    pub thread_id: Option<str>
+    pub project_id: Option<str>
+    pub requester: str
+    pub action: str
+    pub risk_tier: str
+    pub status: str
+    pub approver: str
+    pub decided_at: str
+    pub note: Option<str>
+}
+
+/// PolicyEngine::record_approval minus the insert. Hard-blocked and
+/// red actions cannot be approved; the note is redacted.
+pub fn record_approval(id: str, decided_at: str,
+    decision_id: Option<str>, thread_id: Option<str>,
+    project_id: Option<str>, requester: str, action: str,
+    risk_tier: str, approver: str, note: Option<str>) -> Approval
+    fails { Error } {
+    if is_hard_blocked(action) || risk_tier == "red" {
+        fail Error {
+            message: "cannot approve hard-blocked/red action: $action",
+        }
+    }
+    let redacted: Option<str> = .None
+    if note is .Some(text) {
+        redacted = .Some(iv.adapter.redact_text(text))
+    }
+    Approval {
+        id: id.clone(),
+        decision_id: decision_id.clone(),
+        thread_id: thread_id.clone(),
+        project_id: project_id.clone(),
+        requester: requester.clone(),
+        action: action.clone(),
+        risk_tier: risk_tier.clone(),
+        status: "approved",
+        approver: approver.clone(),
+        decided_at: decided_at.clone(),
+        note: redacted,
+    }
+}
+
+@derive(std.Eq)
+pub struct AuditEvent {
+    pub id: str
+    pub thread_id: Option<str>
+    pub project_id: Option<str>
+    pub actor: str
+    pub action: str
+    pub outcome: str
+    pub detail: Option<str>
+    pub ts: str
+}
+
+/// PolicyEngine::record_audit minus the insert; detail is redacted.
+pub fn record_audit(id: str, ts: str, thread_id: Option<str>,
+    project_id: Option<str>, actor: str, action: str, outcome: str,
+    detail: Option<str>) -> AuditEvent {
+    let redacted: Option<str> = .None
+    if detail is .Some(text) {
+        redacted = .Some(iv.adapter.redact_text(text))
+    }
+    AuditEvent {
+        id: id.clone(),
+        thread_id: thread_id.clone(),
+        project_id: project_id.clone(),
+        actor: actor.clone(),
+        action: action.clone(),
+        outcome: outcome.clone(),
+        detail: redacted,
+        ts: ts.clone(),
+    }
+}
+
+pub fn normalize_mode(mode: str) -> str {
+    let t = std.text.ascii_lower_str(mode.trim()).replace("-", "_")
+    match t {
+        "supervised" => "supervised",
+        "auto_edit" | "autoedit" | "autoaccept" | "auto_accept" => "auto_accept",
+        "auto" => "auto",
+        "plan_only" | "planonly" => "plan_only",
+        "full_access" | "fullaccess" => "full_access",
+        _ => t,
+    }
+}
+
+pub fn is_canonical_mode(mode: str) -> bool {
+    canonical_modes().contains(normalize_mode(mode))
+}
+
+pub fn mode_from_permission_mode(mode: str) -> str {
+    normalize_mode(mode)
+}
+
+// --- Tests --------------------------------------------------------------
+
+test "cockpit project absolutizes paths" {
+    let p = Project.new("p1", "beta", "work/iv", "main", .Some("src"),
+        "/home/amy")
+    assert p.path == "/home/amy/work/iv"
+    assert p.source_root == .Some("/home/amy/work/iv/src")
+    let q = Project.new("p2", "alpha", "/abs/./repo/", "main",
+        .Some("/elsewhere"), "/home/amy")
+    assert q.path == "/abs/repo"
+    assert q.source_root == .Some("/elsewhere")
+    let r = Project.new("p3", "iv", "../up", "main", .None, "/home/amy")
+    assert r.path == "/home/amy/../up"
+    assert r.source_root.is_none()
+    let projects: Vec<Project> = [p, q]
+    sort_projects(mut projects)
+    assert projects[0].id == "p2" && projects[1].id == "p1"
+}
+
+test "cockpit thread lifecycle and filter" {
+    let t = Thread.new("t1", "p1", "slice", .Some("/wt"), .Some("feat"),
+        .Some("main"))
+    assert t.status == "active" && t.permission_mode == "supervised"
+    let u = Thread.new("t2", "p2", "other", .None, .None, .None)
+    assert filter_threads([t.clone(), u.clone()], .Some("p1")).len() == 1
+    assert filter_threads([t.clone(), u], .None).len() == 2
+    t.set_permission_mode("auto")
+    assert t.permission_mode == "auto"
+    t.archive()
+    assert t.status == "archived"
+}
+
+test "cockpit append event seq and scrub" {
+    let ev = iv.adapter.NormalizedEvent.new("2027-01-01T00:00:00Z",
+        .AssistantMessage, "opencode",
+        iv.adapter.text_payload("hi /home/amy/x"))
+    let row = append_event("e1", "t1", .Some("s1"), ev, 4)
+    assert row.seq == 5
+    assert row.event_type == "assistantmessage"
+    assert row.payload_json == "{\"text\":\"hi ~/x\"}"
+    assert row.receipt_refs.is_empty()
+    let ahead = iv.adapter.NormalizedEvent.new("2027-01-01T00:00:00Z",
+        .System, "iv", std.json.Value.Null)
+    ahead.seq = 9
+    assert append_event("e2", "t1", .None, ahead, 4).seq == 9
+    let json_row = append_json_event("e3", "t1", "2027-01-01T00:00:00Z",
+        "note", "iv", iv.adapter.text_payload("n"), ["commit:abc"], 9)
+    assert json_row.seq == 10 && json_row.session_id.is_none()
+    assert json_row.receipt_refs == ["commit:abc"]
+    let rows: Vec<Event> = [json_row, row]
+    sort_events(mut rows)
+    assert rows[0].seq == 5 && rows[1].seq == 10
+}
+
+test "cockpit parse receipt refs" {
+    assert parse_receipt_refs(.Some("[\"a\",\"b\"]")) == ["a", "b"]
+    assert parse_receipt_refs(.None).is_empty()
+    assert parse_receipt_refs(.Some("nope")).is_empty()
+    assert parse_receipt_refs(.Some("[1]")).is_empty()
+    assert parse_receipt_refs(.Some("{}")).is_empty()
+}
+
+test "cockpit reviewer is read only" {
+    let found = role_by_id(" Reviewer ")
+    assert found is .Some(r) && !r.can_edit && r.read_only_checkout
+        && r.can_review && !r.can_merge
+    assert role_is_read_only("radar")
+    assert role_can_edit("engineer")
+    assert !role_can_edit("nobody")
+    assert is_known_role("chief") && !is_known_role("nobody")
+    let denied: Option<()> = try enforce_role_action(.Some("reviewer"), "edit")
+    assert denied.is_none()
+    let allowed: Option<()> = try enforce_role_action(.Some("reviewer"), "review")
+    assert allowed.is_some()
+}
+
+test "cockpit master can merge engineer cannot" {
+    let ok: Option<()> = try enforce_role_action(.Some("master"), "merge")
+    assert ok.is_some()
+    let denied: Result<(), Error> =
+        try enforce_role_action(.Some("engineer"), "merge")
+    assert denied is .Err(e) && e.message == "role engineer cannot merge"
+    let legacy: Option<()> = try enforce_role_action(.None, "merge")
+    assert legacy.is_some()
+    let blank: Option<()> = try enforce_role_action(.Some("  "), "edit")
+    assert blank.is_some()
+    let unknown: Result<(), Error> =
+        try enforce_role_action(.Some("wizard"), "edit")
+    assert unknown is .Err(e) && e.message == "unknown role: wizard"
+    assert roster().len() == 7
+}
+
+test "cockpit policy evaluation" {
+    let hard = evaluate_policy("d1", "force_push", "green", "full_access")
+    assert !hard.allowed && hard.reason == "hard block: force_push"
+    let red = evaluate_policy("d2", "edit", "red", "full_access")
+    assert !red.allowed && red.reason == "red actions are blocked"
+    assert evaluate_policy("d3", "edit", "green", "auto-accept").allowed
+    assert !evaluate_policy("d4", "bash", "green", "auto_accept").allowed
+    assert evaluate_policy("d5", "bash", "amber", "full_access").allowed
+    assert !evaluate_policy("d6", "bash", "amber", "auto").allowed
+    let supervised = evaluate_policy("d7", "edit", "green", "supervised")
+    assert !supervised.allowed
+        && supervised.reason == "requires approval / denied"
+    assert supervised.mode == "supervised"
+    assert normalize_mode(" AutoEdit ") == "auto_accept"
+    assert normalize_mode("weird") == "weird"
+    assert is_canonical_mode("full-access")
+    assert !is_canonical_mode("plan_only")
+    assert mode_for_thread(.None) == "supervised"
+    assert mode_for_thread(.Some("AUTO")) == "auto"
+}
+
+test "cockpit approval and audit records" {
+    let approval: Result<Approval, Error> = try record_approval("a1",
+        "2027-01-01T00:00:00Z", .Some("d1"), .Some("t1"), .None, "chief",
+        "edit", "amber", "master", .Some("key ghp_abc123 ok"))
+    assert approval is .Ok(a) && a.status == "approved"
+        && a.note == .Some("key [redacted] ok")
+    let blocked: Result<Approval, Error> = try record_approval("a2",
+        "2027-01-01T00:00:00Z", .None, .None, .None, "chief",
+        "auto_merge", "green", "master", .None)
+    assert blocked is .Err(e)
+        && e.message == "cannot approve hard-blocked/red action: auto_merge"
+    let audit = record_audit("au1", "2027-01-01T00:00:00Z", .Some("t1"),
+        .None, "iv", "edit", "allowed", .Some("at /home/amy/x"))
+    assert audit.detail == .Some("at ~/x")
+}

@@ -15,7 +15,7 @@
 
 # IV — the context drip
 
-**IV** is a Rust-native local context service for AI agents: it keeps a curated long-term memory of a
+**IV** is a local context service (Blood port in progress on `port/blood`, see `blood/PORTING.md`; Rust originals intact) for AI agents: it keeps a curated long-term memory of a
 project and **drips only the right facts into each agent session, within a token budget**.
 
 *Intravenous: direct into the bloodstream of your workflow.*

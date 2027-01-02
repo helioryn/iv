@@ -1,0 +1,1567 @@
+namespace iv.sanitize
+
+// Port of drip/src/sanitize.rs: the privacy boundary. Hand-rolled byte scanners, no regex.
+// "Wordish" = ASCII [A-Za-z0-9_]. All indices are byte offsets.
+
+priv fn is_wordish(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == '_'
+}
+
+priv fn is_digit(b: u8) -> bool {
+    std.text.is_ascii_digit(b)
+}
+
+priv fn is_alpha(b: u8) -> bool {
+    std.text.is_ascii_alpha(b)
+}
+
+priv fn lower_byte(b: u8) -> u8 {
+    std.text.ascii_lower(b)
+}
+
+priv fn find_from(s: str, needle: str, from: u64) -> Option<u64> {
+    let i = from
+    while i + needle.len() <= s.len() {
+        if std.text.matches_at(s, i, needle) {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn starts_with_at(s: str, at: u64, needle: str) -> bool {
+    at + needle.len() <= s.len() && std.text.matches_at(s, at, needle)
+}
+
+priv fn starts_with_at_ci(s: str, at: u64, needle_low: str) -> bool {
+    if at + needle_low.len() > s.len() {
+        return false
+    }
+    for i in 0..needle_low.len() {
+        if lower_byte(s.byte(at + i)) != needle_low.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_delim(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == '"' || b == '\'' || b == '`'
+        || b == ')' || b == ']' || b == '}' || b == ',' || b == ';' || b == '<' || b == '>'
+        || b == '(' || b == '['
+}
+
+priv fn skip_token(s: str, at: u64) -> u64 {
+    let i = at
+    while i < s.len() && !is_delim(s.byte(i)) {
+        i += 1
+    }
+    i
+}
+
+// --- home paths ---
+
+priv fn scrub_home_paths(text: str) -> str {
+    let out = ""
+    let n = text.len()
+    let rest: u64 = 0
+    while true {
+        let home = find_from(text, "/home/", rest)
+        let users = find_from(text, "/Users/", rest)
+        let at: u64 = 0
+        let found = false
+        if home is .Some(h) && users is .Some(u) {
+            at = if h < u { h } else { u }
+            found = true
+        } else if home is .Some(h) {
+            at = h
+            found = true
+        } else if users is .Some(u) {
+            at = u
+            found = true
+        }
+        if !found {
+            break
+        }
+        let prefix_len: u64 = if starts_with_at(text, at, "/home/") { 6 } else { 7 }
+        out.push(text[rest..at].clone())
+        out.push(if out.ends_with("~") { "/" } else { "~/" })
+        let after = at + prefix_len
+        if find_from(text, "/", after) is .Some(s) {
+            rest = s + 1
+        } else {
+            rest = after
+        }
+        while starts_with_at(text, rest, "home/") || starts_with_at(text, rest, "Users/") {
+            let tail = rest + (if starts_with_at(text, rest, "home/") { 5 } else { 6 })
+            if find_from(text, "/", tail) is .Some(s) {
+                rest = s + 1
+            } else {
+                rest = tail
+                break
+            }
+        }
+    }
+    out.push(text[rest..n].clone())
+    out
+}
+
+priv fn is_path_sep(b: u8) -> bool {
+    b == '\\' || b == '/'
+}
+
+priv fn sep_end(s: str, pos: u64) -> Option<u64> {
+    if pos >= s.len() {
+        return .None
+    }
+    let b = s.byte(pos)
+    if b == '/' {
+        return .Some(pos + 1)
+    }
+    if b == '\\' {
+        if pos + 1 < s.len() && s.byte(pos + 1) == '\\' {
+            return .Some(pos + 2)
+        }
+        return .Some(pos + 1)
+    }
+    .None
+}
+
+priv fn users_at(s: str, at: u64) -> bool {
+    starts_with_at_ci(s, at, "users")
+}
+
+priv fn user_component_end(s: str, users_pos: u64) -> Option<u64> {
+    if !users_at(s, users_pos) {
+        return .None
+    }
+    let user_start = sep_end(s, users_pos + 5) ?? return .None
+    let j = user_start
+    while j < s.len() && !is_path_sep(s.byte(j)) {
+        j += 1
+    }
+    .Some(sep_end(s, j) ?? user_start)
+}
+
+priv fn win_home_match(s: str, pos: u64) -> Option<u64> {
+    if pos + 3 > s.len() || !is_alpha(s.byte(pos)) || s.byte(pos + 1) != ':' {
+        return .None
+    }
+    let after = sep_end(s, pos + 2) ?? return .None
+    user_component_end(s, after)
+}
+
+priv fn unc_prefix_end(s: str, pos: u64) -> Option<u64> {
+    if pos + 1 >= s.len() {
+        return .None
+    }
+    let b = s.byte(pos)
+    if !is_path_sep(b) || s.byte(pos + 1) != b {
+        return .None
+    }
+    if pos + 2 < s.len() && s.byte(pos + 2) == b {
+        if pos + 3 < s.len() && s.byte(pos + 3) == b
+            && !(pos + 4 < s.len() && s.byte(pos + 4) == b) {
+            return .Some(pos + 4)
+        }
+        return .None
+    }
+    .Some(pos + 2)
+}
+
+priv fn unc_home_match(s: str, pos: u64) -> Option<u64> {
+    if pos > 0 {
+        let prev = s.byte(pos - 1)
+        if is_wordish(prev) || prev == ':' || is_path_sep(prev) {
+            return .None
+        }
+    }
+    let server_start = unc_prefix_end(s, pos) ?? return .None
+    let j = server_start
+    while j < s.len() && !is_path_sep(s.byte(j)) {
+        j += 1
+    }
+    if j == server_start {
+        return .None
+    }
+    let after = sep_end(s, j) ?? return .None
+    user_component_end(s, after)
+}
+
+priv fn windows_home_match(s: str, pos: u64) -> Option<u64> {
+    let w = win_home_match(s, pos)
+    if w is .Some(_) {
+        return w
+    }
+    unc_home_match(s, pos)
+}
+
+priv fn scrub_windows_home_paths(text: str) -> str {
+    let out = ""
+    let seg: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        if windows_home_match(text, i) is .Some(end) {
+            out.push(text[seg..i].clone())
+            out.push("~/")
+            seg = end
+            i = end
+        } else {
+            i += 1
+        }
+    }
+    out.push(text[seg..text.len()].clone())
+    out
+}
+
+pub fn contains_windows_home_path(text: str) -> bool {
+    for i in 0..text.len() {
+        if windows_home_match(text, i) is .Some(_) {
+            return true
+        }
+    }
+    false
+}
+
+// --- credential prefixes ---
+
+priv fn prefixes() -> Vec<str> {
+    [
+        "ghp_", "gho_", "ghs_", "ghu_", "ghr_", "github_pat_", "xoxb-", "akia",
+        "begin rsa private key", "begin ec private key", "begin openssh private key",
+        "begin encrypted private key", "begin private key", "sk-", "re_", "bearer ",
+    ]
+}
+
+priv fn pem_prefixes() -> Vec<str> {
+    [
+        "begin rsa private key", "begin ec private key", "begin openssh private key",
+        "begin encrypted private key", "begin private key",
+    ]
+}
+
+priv fn prefix_match_ok(s: str, pos: u64, prefix: str) -> bool {
+    if pos > 0 && is_wordish(s.byte(pos - 1)) {
+        return false
+    }
+    if prefix == "re_" {
+        let start = pos + prefix.len()
+        let end = skip_token(s, start)
+        let tail = end - start
+        if tail >= 16 {
+            return true
+        }
+        if tail >= 8 {
+            for i in start..end {
+                if is_digit(s.byte(i)) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+    true
+}
+
+priv fn pem_end(s: str, low: str, pos: u64, prefix: str) -> u64 {
+    let needle = "end "
+    needle.push(prefix[6..prefix.len()].clone())
+    if find_from(low, needle, pos + prefix.len()) is .Some(at) {
+        let i = at + needle.len()
+        while i < s.len() && (s.byte(i) == '-' || s.byte(i) == ' ' || s.byte(i) == '\t') {
+            i += 1
+        }
+        return i
+    }
+    s.len()
+}
+
+priv fn redact_prefix_ci(text: str, prefix: str) -> str {
+    let low = iv.textutil.ascii_lower(text)
+    if !low.contains(prefix) {
+        return text.clone()
+    }
+    let pem = prefix.starts_with("begin ") && prefix.ends_with("private key")
+    let out = ""
+    let seg: u64 = 0
+    let from: u64 = 0
+    while find_from(low, prefix, from) is .Some(pos) {
+        if !prefix_match_ok(text, pos, prefix) {
+            from = pos + 1
+        } else {
+            let end = if pem {
+                pem_end(text, low, pos, prefix)
+            } else {
+                skip_token(text, pos + prefix.len())
+            }
+            out.push(text[seg..pos].clone())
+            out.push("[redacted]")
+            seg = end
+            from = end
+        }
+    }
+    out.push(text[seg..text.len()].clone())
+    out
+}
+
+priv fn contains_sensitive_prefix(text: str) -> bool {
+    let low = iv.textutil.ascii_lower(text)
+    for p in prefixes() {
+        let from: u64 = 0
+        while find_from(low, p, from) is .Some(pos) {
+            if prefix_match_ok(text, pos, p) {
+                return true
+            }
+            from = pos + 1
+        }
+    }
+    false
+}
+
+// --- sessions ---
+
+priv fn session_match_end(s: str, pos: u64) -> Option<u64> {
+    if pos > 0 && is_wordish(s.byte(pos - 1)) {
+        return .None
+    }
+    let start = pos + 4
+    let i = start
+    while i < s.len() && is_wordish(s.byte(i)) {
+        i += 1
+    }
+    if i - start >= 6 {
+        .Some(i)
+    } else {
+        .None
+    }
+}
+
+priv fn redact_sessions(text: str) -> str {
+    let out = ""
+    let seg: u64 = 0
+    let from: u64 = 0
+    while find_from(text, "ses_", from) is .Some(pos) {
+        if session_match_end(text, pos) is .Some(end) {
+            out.push(text[seg..pos].clone())
+            out.push("[redacted-session]")
+            seg = end
+            from = end
+        } else {
+            from = pos + 1
+        }
+    }
+    out.push(text[seg..text.len()].clone())
+    out
+}
+
+pub fn contains_session(text: str) -> bool {
+    let from: u64 = 0
+    while find_from(text, "ses_", from) is .Some(pos) {
+        if session_match_end(text, pos) is .Some(_) {
+            return true
+        }
+        from = pos + 1
+    }
+    false
+}
+
+// --- JWTs ---
+
+priv fn is_base64url(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == '-' || b == '_'
+}
+
+priv fn jwt_match_end(s: str, pos: u64) -> Option<u64> {
+    if pos > 0 {
+        let prev = s.byte(pos - 1)
+        if is_wordish(prev) || prev == '-' || prev == '.' {
+            return .None
+        }
+    }
+    let i = pos
+    for seg in 0..3 {
+        let start = i
+        while i < s.len() && is_base64url(s.byte(i)) {
+            i += 1
+        }
+        if i - start < 4 {
+            return .None
+        }
+        if seg < 2 {
+            if i >= s.len() || s.byte(i) != '.' {
+                return .None
+            }
+            i += 1
+        }
+    }
+    .Some(i)
+}
+
+priv fn redact_jwts(text: str) -> str {
+    let out = ""
+    let seg: u64 = 0
+    let from: u64 = 0
+    while find_from(text, "eyJ", from) is .Some(pos) {
+        if jwt_match_end(text, pos) is .Some(end) {
+            out.push(text[seg..pos].clone())
+            out.push("[redacted]")
+            seg = end
+            from = end
+        } else {
+            from = pos + 1
+        }
+    }
+    out.push(text[seg..text.len()].clone())
+    out
+}
+
+pub fn contains_jwt(text: str) -> bool {
+    let from: u64 = 0
+    while find_from(text, "eyJ", from) is .Some(pos) {
+        if jwt_match_end(text, pos) is .Some(_) {
+            return true
+        }
+        from = pos + 1
+    }
+    false
+}
+
+// --- emails ---
+
+priv fn is_email_local(b: u8) -> bool {
+    is_wordish(b) || b == '.' || b == '%' || b == '+' || b == '-'
+}
+
+priv fn is_email_domain_char(b: u8) -> bool {
+    is_wordish(b) || b == '.' || b == '-'
+}
+
+priv fn is_email_domain(s: str, start: u64, end: u64) -> bool {
+    if end <= start || s.byte(start) == '.' || s.byte(end - 1) == '.' {
+        return false
+    }
+    let dot: u64 = 0
+    let has_dot = false
+    for i in start..end {
+        if s.byte(i) == '@' {
+            return false
+        }
+        if s.byte(i) == '.' {
+            if i + 1 < end && s.byte(i + 1) == '.' {
+                return false
+            }
+            dot = i
+            has_dot = true
+        }
+    }
+    if !has_dot {
+        return false
+    }
+    if end - (dot + 1) < 2 {
+        return false
+    }
+    for i in (dot + 1)..end {
+        if !is_alpha(s.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn email_at(s: str, i: u64, floor: u64) -> Option<(u64, u64)> {
+    let left = i
+    while left > floor && is_email_local(s.byte(left - 1)) {
+        left -= 1
+    }
+    let right = i + 1
+    while right < s.len() && is_email_domain_char(s.byte(right)) {
+        right += 1
+    }
+    while right > i + 1 && s.byte(right - 1) == '.' {
+        right -= 1
+    }
+    if left < i && right > i + 1 && is_email_domain(s, i + 1, right) {
+        .Some((left, right))
+    } else {
+        .None
+    }
+}
+
+priv fn redact_emails(text: str) -> str {
+    let out = ""
+    let seg: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let matched = false
+        if text.byte(i) == '@' {
+            if email_at(text, i, seg) is .Some(span) {
+                out.push(text[seg..span.0].clone())
+                out.push("[redacted-email]")
+                seg = span.1
+                i = span.1
+                matched = true
+            }
+        }
+        if !matched {
+            i += 1
+        }
+    }
+    out.push(text[seg..text.len()].clone())
+    out
+}
+
+pub fn contains_email(text: str) -> bool {
+    for i in 0..text.len() {
+        if text.byte(i) == '@' && email_at(text, i, 0) is .Some(_) {
+            return true
+        }
+    }
+    false
+}
+
+// --- phones ---
+
+priv fn digits_at(s: str, at: u64, count: u64) -> bool {
+    if at + count > s.len() {
+        return false
+    }
+    for i in at..(at + count) {
+        if !is_digit(s.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn phone_sep(b: u8) -> bool {
+    b == '-' || b == '.' || b == ' '
+}
+
+priv fn bounded_end(s: str, end: u64) -> Option<u64> {
+    if end < s.len() && is_wordish(s.byte(end)) {
+        .None
+    } else {
+        .Some(end)
+    }
+}
+
+priv fn match_3_4(s: str, at: u64) -> Option<u64> {
+    if at + 8 > s.len() || !digits_at(s, at, 3) || !phone_sep(s.byte(at + 3))
+        || !digits_at(s, at + 4, 4) {
+        return .None
+    }
+    bounded_end(s, at + 8)
+}
+
+priv fn match_3_3_4(s: str, at: u64) -> Option<u64> {
+    if at + 12 > s.len() || !digits_at(s, at, 3) || !phone_sep(s.byte(at + 3))
+        || !digits_at(s, at + 4, 3) || !phone_sep(s.byte(at + 7)) || !digits_at(s, at + 8, 4) {
+        return .None
+    }
+    bounded_end(s, at + 12)
+}
+
+priv fn phone_match_end(s: str, i: u64) -> Option<u64> {
+    let b = s.byte(i)
+    if !(b == '+' || b == '(' || is_digit(b)) {
+        return .None
+    }
+    if i > 0 && is_wordish(s.byte(i - 1)) {
+        return .None
+    }
+    let n = s.len()
+    if b == '+' {
+        if i + 1 >= n || !is_digit(s.byte(i + 1)) {
+            return .None
+        }
+        let j = i + 1
+        let digits: u64 = 0
+        let last_end = i + 1
+        while j < n {
+            let c = s.byte(j)
+            if is_digit(c) {
+                digits += 1
+                j += 1
+                last_end = j
+            } else if phone_sep(c) || c == '(' || c == ')' {
+                j += 1
+            } else {
+                break
+            }
+        }
+        if digits >= 10 && digits <= 15 {
+            return .Some(last_end)
+        }
+        return .None
+    }
+    if b == '(' {
+        if i + 5 > n || !digits_at(s, i + 1, 3) || s.byte(i + 4) != ')' {
+            return .None
+        }
+        let k = i + 5
+        let k2 = if k < n && phone_sep(s.byte(k)) { k + 1 } else { k }
+        return match_3_4(s, k2)
+    }
+    match_3_3_4(s, i)
+}
+
+priv fn redact_phones(text: str) -> str {
+    let out = ""
+    let seg: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        if phone_match_end(text, i) is .Some(end) {
+            out.push(text[seg..i].clone())
+            out.push("[redacted-phone]")
+            seg = end
+            i = end
+        } else {
+            i += 1
+        }
+    }
+    out.push(text[seg..text.len()].clone())
+    out
+}
+
+pub fn contains_phone(text: str) -> bool {
+    for i in 0..text.len() {
+        if phone_match_end(text, i) is .Some(_) {
+            return true
+        }
+    }
+    false
+}
+
+// --- key/value assignments ---
+
+priv fn is_key_char(b: u8) -> bool {
+    is_wordish(b) || b == '-' || b == '.'
+}
+
+priv fn sensitive_key(low: str) -> bool {
+    if low.is_empty() || low.contains("/") || low.contains("\\") {
+        return false
+    }
+    for e in [
+        ".md", ".json", ".jsonc", ".txt", ".yml", ".yaml", ".toml", ".js", ".ts", ".mjs",
+        ".cjs", ".jsx", ".tsx", ".py", ".sh", ".conf", ".ini", ".xml", ".sql", ".html", ".css",
+        ".blood", ".plist", ".swift", ".kt", ".java", ".c", ".h", ".cc", ".rs", ".go", ".rb",
+        ".m",
+    ] {
+        if low.ends_with(e) {
+            return false
+        }
+    }
+    for c in [
+        "_count", "-count", "_budget", "-budget", "_limit", "-limit", "_usage", "-usage",
+    ] {
+        if low.ends_with(c) {
+            return false
+        }
+    }
+    if low.contains("token") && !low.contains("tokens") {
+        return true
+    }
+    for p in [
+        "password", "passwd", "secret", "api_key", "apikey", "api-key", "access_key",
+        "access-key", "private_key", "private-key", "authorization", "auth_key", "auth-key",
+        "credential",
+    ] {
+        if low.contains(p) {
+            return true
+        }
+    }
+    low == "auth" || low == "cookie" || low == "www-authenticate" || low.ends_with("-cookie")
+}
+
+priv fn is_header_key(low: str) -> bool {
+    low.contains("authorization") || low.ends_with("-cookie") || low == "cookie"
+        || low == "x-api-key" || low == "www-authenticate" || low == "x-auth-token"
+}
+
+priv fn benign_value(low: str) -> bool {
+    match low {
+        "" | "ok" | "none" | "true" | "false" | "null" | "yes" | "no" | "pending" | "not"
+        | "really" | "na" | "n/a" | "unknown" | "unset" | "empty" | "maybe" | "on" | "off"
+        | "auto" | "default" | "enabled" | "disabled" | "required" | "optional" => true,
+        _ => false,
+    }
+}
+
+priv fn line_end_at(s: str, p: u64) -> u64 {
+    let i = p
+    while i < s.len() && s.byte(i) != '\n' && s.byte(i) != '\r' {
+        i += 1
+    }
+    i
+}
+
+priv fn next_line_start(s: str, p: u64) -> u64 {
+    let i = p
+    if i < s.len() && s.byte(i) == '\r' {
+        i += 1
+    }
+    if i < s.len() && s.byte(i) == '\n' {
+        i += 1
+    }
+    i
+}
+
+priv fn line_start_of(s: str, at: u64) -> u64 {
+    let i = at
+    while i > 0 && s.byte(i - 1) != '\n' {
+        i -= 1
+    }
+    i
+}
+
+priv fn block_scalar_end(s: str, v: u64, key_indent: u64) -> u64 {
+    let n = s.len()
+    let pos = line_end_at(s, v)
+    if pos >= n {
+        return n
+    }
+    let body_end = v
+    let lp = next_line_start(s, pos)
+    while lp < n {
+        let le = line_end_at(s, lp)
+        let k = lp
+        while k < le && (s.byte(k) == ' ' || s.byte(k) == '\t') {
+            k += 1
+        }
+        if k < le {
+            if k - lp <= key_indent {
+                break
+            }
+            body_end = le
+        }
+        lp = next_line_start(s, le)
+    }
+    body_end
+}
+
+// Cache making nested-block masking linear-time: smallest indent resolved on the
+// current line and the block end it produced.
+@derive(Copy)
+priv struct Blocks {
+    line_start: u64
+    line_end: u64
+    has_best: bool
+    best_indent: u64
+    best_end: u64
+}
+
+priv fn blocks_seek(s: str, mut blocks: Blocks, p: u64) {
+    if p > blocks.line_end {
+        blocks.line_start = line_start_of(s, p)
+        blocks.line_end = line_end_at(s, p)
+        blocks.has_best = false
+    }
+}
+
+priv fn blocks_start_of(s: str, blocks: Blocks, at: u64) -> u64 {
+    if at >= blocks.line_start {
+        blocks.line_start
+    } else {
+        line_start_of(s, at)
+    }
+}
+
+priv fn blocks_end(s: str, mut blocks: Blocks, v: u64, indent: u64) -> u64 {
+    if blocks.has_best && indent >= blocks.best_indent && blocks.best_end >= v {
+        return blocks.best_end
+    }
+    let end = block_scalar_end(s, v, indent)
+    blocks.has_best = true
+    blocks.best_indent = indent
+    blocks.best_end = end
+    end
+}
+
+priv fn assignment_with(
+    text: str,
+    p: u64,
+    use_blocks: bool,
+    mut blocks: Blocks,
+) -> Option<(u64, u64)> {
+    let n = text.len()
+    let q = p
+    while q > 0 && (text.byte(q - 1) == ' ' || text.byte(q - 1) == '\t') {
+        q -= 1
+    }
+    if q == 0 {
+        return .None
+    }
+    let last = text.byte(q - 1)
+    let replace_start: u64 = 0
+    let key_start: u64 = 0
+    let key_end: u64 = 0
+    if last == '"' || last == '\'' {
+        let k = q - 1
+        let found = false
+        while k > 0 {
+            k -= 1
+            if text.byte(k) == last {
+                found = true
+                break
+            }
+        }
+        if !found {
+            return .None
+        }
+        replace_start = k
+        key_start = k + 1
+        key_end = q - 1
+    } else {
+        let k = q
+        while k > 0 && is_key_char(text.byte(k - 1)) {
+            k -= 1
+        }
+        replace_start = k
+        key_start = k
+        key_end = q
+    }
+    if key_end <= key_start {
+        return .None
+    }
+    let raw_end = key_end
+    while raw_end > key_start && (text.byte(raw_end - 1) == '\\' || text.byte(raw_end - 1) == '"') {
+        raw_end -= 1
+    }
+    let key_low = iv.textutil.ascii_lower(text[key_start..raw_end].clone())
+    if !sensitive_key(key_low) {
+        return .None
+    }
+    let v = p + 1
+    while v < n && (text.byte(v) == ' ' || text.byte(v) == '\t') {
+        v += 1
+    }
+    if v >= n || text.byte(v) == '\n' || text.byte(v) == '\r' || text.byte(v) == '|'
+        || text.byte(v) == '>' {
+        let end = if use_blocks {
+            let indent = replace_start - blocks_start_of(text, blocks, replace_start)
+            blocks_end(text, mut blocks, v, indent)
+        } else {
+            block_scalar_end(text, v, replace_start - line_start_of(text, replace_start))
+        }
+        return .Some((replace_start, end))
+    }
+    let first = text.byte(v)
+    if first == '"' || first == '\'' {
+        let end = v + 1
+        while end < n {
+            let c = text.byte(end)
+            if c == '\\' {
+                end = if end + 2 < n { end + 2 } else { n }
+            } else if c == first {
+                end += 1
+                break
+            } else if c == '\n' || c == '\r' {
+                break
+            } else {
+                end += 1
+            }
+        }
+        while end < n && !text.is_char_boundary(end) {
+            end += 1
+        }
+        return .Some((replace_start, end))
+    }
+    let header = is_header_key(key_low)
+    let end = v
+    while end < n {
+        let c = text.byte(end)
+        if c == '\n' || c == '\r' {
+            break
+        }
+        if !header && (c == ' ' || c == '\t' || c == ',' || c == ';' || c == '}' || c == ')'
+            || c == '"' || c == '\'') {
+            break
+        }
+        end += 1
+    }
+    let value_low = iv.textutil.ascii_lower(iv.textutil.collapse_ws(text[v..end].clone()))
+    if benign_value(value_low) {
+        return .None
+    }
+    .Some((replace_start, end))
+}
+
+priv fn dummy_blocks(text: str) -> Blocks {
+    Blocks {
+        line_start: 0,
+        line_end: line_end_at(text, 0),
+        has_best: false,
+        best_indent: 0,
+        best_end: 0,
+    }
+}
+
+priv fn assignment_end(text: str, p: u64) -> Option<(u64, u64)> {
+    let blocks = dummy_blocks(text)
+    assignment_with(text, p, false, mut blocks)
+}
+
+priv fn redact_assignments(text: str) -> str {
+    let out = ""
+    let seg: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let matched = false
+        if text.byte(i) == '=' || text.byte(i) == ':' {
+            if assignment_end(text, i) is .Some(span) {
+                if span.0 >= seg {
+                    out.push(text[seg..span.0].clone())
+                    out.push("[redacted]")
+                    seg = span.1
+                    i = span.1
+                    matched = true
+                }
+            }
+        }
+        if !matched {
+            i += 1
+        }
+    }
+    out.push(text[seg..text.len()].clone())
+    out
+}
+
+pub fn contains_sensitive_assignment(text: str) -> bool {
+    for i in 0..text.len() {
+        if (text.byte(i) == '=' || text.byte(i) == ':') && assignment_end(text, i) is .Some(_) {
+            return true
+        }
+    }
+    false
+}
+
+// --- control bytes / noise ---
+
+priv fn is_control_byte(b: u8) -> bool {
+    (b < 32 && b != 9 && b != 10 && b != 13) || b == 127
+}
+
+priv fn has_control(text: str) -> bool {
+    for i in 0..text.len() {
+        if is_control_byte(text.byte(i)) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn strip_control_bytes(text: str) -> str {
+    let out = ""
+    let n = text.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && is_control_byte(text.byte(i)) {
+            i += 1
+        }
+        let start = i
+        while i < n && !is_control_byte(text.byte(i)) {
+            i += 1
+        }
+        if start < i {
+            out.push(text[start..i].clone())
+        }
+    }
+    out
+}
+
+priv fn remainder_is_pem_prefix(text: str, at: u64) -> bool {
+    for p in pem_prefixes() {
+        if starts_with_at_ci(text, at, p) {
+            return true
+        }
+    }
+    false
+}
+
+// Drop control bytes and ANSI CSI sequences. Join a split `password=value`, but keep a
+// delimiter when the text after the noise is a PEM marker.
+priv fn strip_noise(text: str) -> str {
+    let out = ""
+    let n = text.len()
+    let seg: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let b = text.byte(i)
+        if b == 27 || is_control_byte(b) {
+            out.push(text[seg..i].clone())
+            let j = i + 1
+            if b == 27 && j < n && text.byte(j) == '[' {
+                j += 1
+                while j < n && (is_digit(text.byte(j)) || text.byte(j) == ';'
+                    || text.byte(j) == '?' || text.byte(j) == ':') {
+                    j += 1
+                }
+                if j < n && is_alpha(text.byte(j)) {
+                    j += 1
+                }
+            }
+            let left_wordish = out.len() > 0 && is_wordish(out.byte(out.len() - 1))
+            if left_wordish && remainder_is_pem_prefix(text, j) {
+                out.push(" ")
+            }
+            seg = j
+            i = j
+        } else {
+            i += 1
+        }
+    }
+    out.push(text[seg..n].clone())
+    out
+}
+
+// --- multiline masking ---
+
+priv fn bold_block_end(text: str, p: u64, mut blocks: Blocks) -> Option<(u64, u64)> {
+    if !starts_with_at(text, p + 1, "**") {
+        return .None
+    }
+    let key_end = p
+    let k = key_end
+    while k > 0 && is_key_char(text.byte(k - 1)) {
+        k -= 1
+    }
+    if k == key_end || k < 2 || !starts_with_at(text, k - 2, "**") {
+        return .None
+    }
+    if !sensitive_key(iv.textutil.ascii_lower(text[k..key_end].clone())) {
+        return .None
+    }
+    let v = p + 3
+    while v < text.len() && (text.byte(v) == ' ' || text.byte(v) == '\t') {
+        v += 1
+    }
+    if v >= text.len() || !(text.byte(v) == '\n' || text.byte(v) == '\r' || text.byte(v) == '|'
+        || text.byte(v) == '>') {
+        return .None
+    }
+    let line_start = blocks_start_of(text, blocks, k)
+    let indent: u64 = 0
+    while line_start + indent < text.len()
+        && (text.byte(line_start + indent) == ' ' || text.byte(line_start + indent) == '\t') {
+        indent += 1
+    }
+    .Some((k - 2, blocks_end(text, mut blocks, v, indent)))
+}
+
+priv fn multiline_spans(text: str) -> Vec<(u64, u64)> {
+    let spans: Vec<(u64, u64)> = []
+    let low = iv.textutil.ascii_lower(text)
+    for p in pem_prefixes() {
+        let from: u64 = 0
+        while find_from(low, p, from) is .Some(pos) {
+            if prefix_match_ok(text, pos, p) {
+                let end = pem_end(text, low, pos, p)
+                spans.push((pos, end))
+                from = end
+            } else {
+                from = pos + 1
+            }
+        }
+    }
+    let blocks = dummy_blocks(text)
+    let covered: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        if i < covered && i > blocks.line_end {
+            i = covered
+            continue
+        }
+        let b = text.byte(i)
+        if b == '=' || b == ':' {
+            blocks_seek(text, mut blocks, i)
+            let found = assignment_with(text, i, true, mut blocks)
+            let bold = bold_block_end(text, i, mut blocks)
+            if found is .Some(span) {
+                if span.0 < span.1 && span.1 <= text.len()
+                    && text[span.0..span.1].contains("\n") {
+                    if span.1 > blocks.line_end && span.1 > covered {
+                        covered = span.1
+                    }
+                    spans.push(span)
+                }
+            }
+            if bold is .Some(span) {
+                if span.0 < span.1 && span.1 <= text.len()
+                    && text[span.0..span.1].contains("\n") {
+                    if span.1 > blocks.line_end && span.1 > covered {
+                        covered = span.1
+                    }
+                    spans.push(span)
+                }
+            }
+        }
+        i += 1
+    }
+    spans.sort()
+    spans
+}
+
+priv fn apply_mask(text: str, spans: Vec<(u64, u64)>) -> str {
+    let out = ""
+    let seg: u64 = 0
+    for span in spans {
+        if span.1 <= seg {
+            continue
+        }
+        let start = if span.0 > seg { span.0 } else { seg }
+        out.push(text[seg..start].clone())
+        let i = start
+        while true {
+            let le = i
+            while le < span.1 && text.byte(le) != '\n' {
+                le += 1
+            }
+            let line = text[i..le].clone()
+            if line.trim().is_empty() {
+                out.push(line)
+            } else {
+                out.push("[redacted]")
+            }
+            if le >= span.1 {
+                break
+            }
+            out.push("\n")
+            i = le + 1
+        }
+        seg = span.1
+    }
+    out.push(text[seg..text.len()].clone())
+    out
+}
+
+priv fn controls_to_spaces(text: str) -> str {
+    let out = ""
+    let n = text.len()
+    let i: u64 = 0
+    while i < n {
+        let start = i
+        while i < n && !is_control_byte(text.byte(i)) {
+            i += 1
+        }
+        if start < i {
+            out.push(text[start..i].clone())
+        }
+        while i < n && is_control_byte(text.byte(i)) {
+            out.push(" ")
+            i += 1
+        }
+    }
+    out
+}
+
+pub fn mask_multiline_secrets(text: str) -> str {
+    let base = text.clone()
+    if has_control(text) {
+        let spaced = controls_to_spaces(text)
+        let spans = multiline_spans(spaced)
+        base = strip_control_bytes(apply_mask(text, spans))
+    }
+    let spans = multiline_spans(base)
+    if spans.is_empty() {
+        base
+    } else {
+        apply_mask(base, spans)
+    }
+}
+
+// --- RedactedTail (streaming) ---
+
+pub struct RedactedTail {
+    priv pending: Vec<u8>
+    priv tail: str
+    priv limit: u64
+    priv skipping: bool
+}
+
+pub fn RedactedTail.new(limit: u64) -> RedactedTail {
+    RedactedTail { pending: [], tail: "", limit, skipping: false }
+}
+
+priv fn tail_keep(mut t: RedactedTail, raw: str) {
+    let cleaned = strip_noise(raw)
+    t.tail.push(scrub(mask_multiline_secrets(cleaned)))
+    if t.tail.len() > t.limit {
+        let cut = t.tail.len() - t.limit
+        while cut < t.tail.len() && !t.tail.is_char_boundary(cut) {
+            cut += 1
+        }
+        t.tail = t.tail[cut..t.tail.len()].clone()
+    }
+}
+
+priv fn earliest_open_secret(text: str) -> Option<u64> {
+    let body_end = text.trim_end().len()
+    let start: Option<u64> = .None
+    for span in multiline_spans(text) {
+        if span.1 >= body_end {
+            if start is .Some(cur) {
+                if span.0 < cur {
+                    start = .Some(span.0)
+                }
+            } else {
+                start = .Some(span.0)
+            }
+        }
+    }
+    for i in 0..text.len() {
+        if text.byte(i) == '=' || text.byte(i) == ':' {
+            if assignment_end(text, i) is .Some(span) {
+                if span.1 >= body_end && text[span.0..span.1].contains("\n") {
+                    if start is .Some(cur) {
+                        if span.0 < cur {
+                            start = .Some(span.0)
+                        }
+                    } else {
+                        start = .Some(span.0)
+                    }
+                }
+            }
+        }
+    }
+    start
+}
+
+priv fn looks_like_pem_body_line(line: str) -> bool {
+    let body = line.trim()
+    if body.is_empty() {
+        return false
+    }
+    let compact_len: u64 = 0
+    for i in 0..body.len() {
+        let b = body.byte(i)
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 12 {
+            continue
+        }
+        if !(std.text.is_ascii_alnum(b) || b == '+' || b == '/' || b == '=') {
+            return false
+        }
+        compact_len += 1
+    }
+    compact_len >= 20
+}
+
+priv fn open_secret_start(text: str) -> u64 {
+    let spaced = controls_to_spaces(text)
+    let start = earliest_open_secret(spaced)
+    if has_control(text) {
+        let map: Vec<u64> = []
+        let stripped = ""
+        let i: u64 = 0
+        while i < text.len() {
+            if is_control_byte(text.byte(i)) {
+                i += 1
+            } else {
+                let run = i
+                while i < text.len() && !is_control_byte(text.byte(i)) {
+                    map.push(i)
+                    i += 1
+                }
+                stripped.push(text[run..i].clone())
+            }
+        }
+        map.push(text.len())
+        if earliest_open_secret(stripped) is .Some(s) {
+            let idx = if s < map.len() - 1 { s } else { map.len() - 1 }
+            let other = map[idx]
+            if start is .Some(cur) {
+                if other < cur {
+                    start = .Some(other)
+                }
+            } else {
+                start = .Some(other)
+            }
+        }
+    }
+    let last = text.trim_end()
+    let last_start = line_start_of(last, last.len())
+    let start_at = if start is .Some(s) {
+        if s < last_start { s } else { last_start }
+    } else {
+        last_start
+    }
+    if looks_like_pem_body_line(text[last_start..text.len()]) {
+        start_at = 0
+    }
+    line_start_of(text, start_at)
+}
+
+priv fn shrink_open_secret(carry: str, limit: u64) -> str {
+    let low = iv.textutil.ascii_lower(carry)
+    let openers: Vec<(u64, str)> = []
+    for p in pem_prefixes() {
+        let from: u64 = 0
+        while find_from(low, p, from) is .Some(pos) {
+            if prefix_match_ok(carry, pos, p) {
+                openers.push((pos, p.clone()))
+                from = pos + p.len()
+            } else {
+                from = pos + 1
+            }
+        }
+    }
+    for i in 0..carry.len() {
+        if carry.byte(i) == '=' || carry.byte(i) == ':' {
+            if assignment_end(carry, i) is .Some(span) {
+                let seen = false
+                for opener in openers {
+                    if opener.0 == span.0 {
+                        seen = true
+                    }
+                }
+                if !seen {
+                    openers.push((span.0, "password: |"))
+                }
+            }
+        }
+    }
+    openers.sort()
+    if openers.is_empty() {
+        for line in carry.split("\n") {
+            if looks_like_pem_body_line(line) {
+                return "begin private key\n AAAA\n"
+            }
+        }
+        return "password: |\n AAAA\n"
+    }
+    let out = ""
+    let prev_at: Option<u64> = .None
+    for opener in openers {
+        if prev_at is .Some(prev) && prev == opener.0 {
+            continue
+        }
+        prev_at = .Some(opener.0)
+        let line_start = line_start_of(carry, opener.0)
+        let le = line_end_at(carry, line_start)
+        let line = carry[line_start..le].clone()
+        if !out.is_empty() {
+            out.push("\n")
+        }
+        if line.len() <= limit {
+            out.push(line)
+        } else {
+            out.push(opener.1.clone())
+        }
+    }
+    out.push("\n AAAA\n")
+    if out.len() > limit {
+        let last = openers[openers.len() - 1].1.clone()
+        let fallback = last
+        fallback.push("\n AAAA\n")
+        return fallback
+    }
+    out
+}
+
+priv fn tail_flush(mut t: RedactedTail) {
+    let cap = std.u64.saturating_mul(t.limit, 4)
+    let nl: Option<u64> = .None
+    for i in 0..t.pending.len() {
+        if t.pending[i] == '\n' {
+            nl = .Some(i)
+        }
+    }
+    let usable = false
+    let nl_at: u64 = 0
+    if nl is .Some(v) && t.pending.len() - v <= cap {
+        usable = true
+        nl_at = v
+    }
+    if !usable {
+        let all = std.text.from_utf8_lossy(t.pending.view_range(0, t.pending.len()))
+        tail_keep(mut t, all)
+        t.tail.push("\n")
+        t.pending.clear()
+        t.skipping = true
+        return
+    }
+    let head = strip_noise(std.text.from_utf8_lossy(t.pending.view_range(0, nl_at + 1)))
+    let rest: Vec<u8> = []
+    for i in (nl_at + 1)..t.pending.len() {
+        rest.push(t.pending[i])
+    }
+    let cut = open_secret_start(head)
+    tail_keep(mut t, head[0..cut].clone())
+    let carry = head[cut..head.len()].clone()
+    if carry.len() > t.limit {
+        carry = shrink_open_secret(carry, t.limit)
+    }
+    t.pending = std.bytes.of_str(carry)
+    for i in 0..rest.len() {
+        t.pending.push(rest[i])
+    }
+}
+
+pub fn RedactedTail.push(mut t: RedactedTail, bytes: [u8]) {
+    let start: u64 = 0
+    if t.skipping {
+        let found = false
+        for i in 0..bytes.len() {
+            if bytes[i] == '\n' {
+                start = i + 1
+                found = true
+                break
+            }
+        }
+        if !found {
+            return
+        }
+        t.skipping = false
+    }
+    for i in start..bytes.len() {
+        t.pending.push(bytes[i])
+    }
+    if t.pending.len() > std.u64.saturating_mul(t.limit, 4) {
+        tail_flush(mut t)
+    }
+}
+
+pub fn RedactedTail.finish(move t: RedactedTail) -> str {
+    let rest = std.text.from_utf8_lossy(t.pending.view_range(0, t.pending.len()))
+    tail_keep(mut t, rest)
+    t.tail.clone()
+}
+
+// --- scrub + safety predicates ---
+
+pub fn scrub(text: str) -> str {
+    let s = strip_control_bytes(text)
+    s = scrub_windows_home_paths(s)
+    s = scrub_home_paths(s)
+    s = redact_sessions(s)
+    s = redact_jwts(s)
+    s = redact_emails(s)
+    s = redact_phones(s)
+    s = redact_prefix_ci(s, "bearer ")
+    for p in prefixes() {
+        s = redact_prefix_ci(s, p)
+    }
+    redact_assignments(s)
+}
+
+pub fn is_safe_relative(path: str) -> bool {
+    if path.is_empty() {
+        return false
+    }
+    if path.starts_with("/") || path.starts_with("~") || path.starts_with("\\") {
+        return false
+    }
+    if path.contains("..") || path.contains("://") || path.contains("\\") {
+        return false
+    }
+    if path.contains("/home/") || path.contains("/Users/") {
+        return false
+    }
+    !(path.len() >= 2 && path.byte(1) == ':')
+}
+
+pub fn is_safe_output(text: str) -> bool {
+    !(text.contains("/home/") || text.contains("/Users/")
+        || contains_windows_home_path(text) || contains_session(text) || contains_jwt(text)
+        || contains_email(text) || contains_phone(text) || contains_sensitive_assignment(text)
+        || contains_sensitive_prefix(text))
+}
+
+pub fn is_safe_reference(text: str) -> bool {
+    !(text.contains("/home/") || text.contains("/Users/") || contains_session(text)
+        || text.contains("\n") || text.contains("\r") || text.contains("\t")
+        || contains_email(text) || contains_sensitive_prefix(text))
+}
+
+test "sanitize home paths" {
+    assert scrub("/home/alice/project/x.md") == "~/project/x.md"
+    assert scrub("/home/alice/home/x/y") == "~/y"
+    assert scrub("~/home/x/y") == "~/y"
+    assert scrub("/home/onlyuser") == "~/onlyuser"
+    assert scrub("/Users/bob/docs/a.md") == "~/docs/a.md"
+    assert scrub("C:\\Users\\btaylor\\secrets\\api-key.txt") == "~/secrets\\api-key.txt"
+    assert scrub("C:\\Users\\dave") == "~/dave"
+    assert scrub("C:Users\\x") == "C:Users\\x"
+    assert scrub("ratio 1:2") == "ratio 1:2"
+    assert scrub("\\\\server\\users\\bob\\docs") == "~/docs"
+    assert scrub("\\\\server\\public\\docs") == "\\\\server\\public\\docs"
+    assert scrub("https://cdn.example.com/lib.js") == "https://cdn.example.com/lib.js"
+    assert scrub("//cdn.example.com/lib.js") == "//cdn.example.com/lib.js"
+}
+
+test "sanitize sessions jwts emails phones" {
+    assert scrub("id ses_abc123xyz end") == "id [redacted-session] end"
+    assert scrub("ses_short") == "ses_short"
+    assert scrub("tok eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.signaturepart end")
+        == "tok [redacted] end"
+    assert scrub("eyJhbGciOiJIUzI1NiJ9 only") == "eyJhbGciOiJIUzI1NiJ9 only"
+    assert scrub("mail me@example.com.") == "mail [redacted-email]."
+    assert scrub("repo@v1.2.0 pkg@1.0.200") == "repo@v1.2.0 pkg@1.0.200"
+    assert scrub("call +1 (907) 444-7150 now") == "call [redacted-phone] now"
+    assert scrub("call 907-444-7150") == "call [redacted-phone]"
+    assert scrub("call (907) 444-7150") == "call [redacted-phone]"
+    assert scrub("date 2026-12-24 ip 192.168.1.1 v1.2.3") == "date 2026-12-24 ip 192.168.1.1 v1.2.3"
+}
+
+test "sanitize prefixes" {
+    assert scrub("key ghp_abc123def") == "key [redacted]"
+    assert scrub("AKIA123456") == "[redacted]"
+    assert scrub("Authorization: Bearer abc123") == "[redacted]"
+    assert scrub("re_export re_short") == "re_export re_short"
+    assert scrub("re_ResendKey123") == "[redacted]"
+    assert scrub("xghp_abc") == "xghp_abc"
+}
+
+test "sanitize assignments" {
+    assert scrub("password=hunter2 rest") == "[redacted] rest"
+    assert scrub("auth: ok") == "auth: ok"
+    assert scrub("secret: not really?") == "secret: not really?"
+    assert scrub("token_budget: 500") == "token_budget: 500"
+    assert scrub("token-budget.md:1-3") == "token-budget.md:1-3"
+    assert scrub("config/token.json:1") == "config/token.json:1"
+    assert scrub("db.password: hunter2") == "[redacted]"
+    assert scrub("{\"db.password\": \"hunter2\"}") == "{[redacted]}"
+    assert scrub("cookie: session=abc; other=1") == "[redacted]"
+}
+
+test "sanitize pem and multiline mask" {
+    let pem = "-----BEGIN PRIVATE KEY-----\nabc123\n-----END PRIVATE KEY----- tail"
+    assert scrub(pem) == "-----[redacted]tail"
+    assert scrub("begin private key\nabc123") == "[redacted]"
+    let masked = mask_multiline_secrets("password: |\n  hunter2\n  more\nnext: ok")
+    assert masked == "[redacted]\n[redacted]\n[redacted]\nnext: ok"
+    let bold = mask_multiline_secrets("**Password:** |\n  hunter2\nplain")
+    assert bold == "[redacted]\n[redacted]\nplain"
+    let pem_masked = mask_multiline_secrets(pem)
+    assert pem_masked == "-----[redacted]\n[redacted]\n[redacted]tail"
+}
+
+test "sanitize safety predicates" {
+    assert is_safe_relative("work/notes/a.md")
+    assert is_safe_relative("./x")
+    assert !is_safe_relative("/home/alice/x")
+    assert !is_safe_relative("../x")
+    assert !is_safe_relative("a:b")
+    assert !is_safe_relative("")
+    assert is_safe_output("plain text 2026-12-24")
+    assert !is_safe_output("mail me@example.com")
+    assert !is_safe_output("password=hunter2")
+    assert is_safe_reference("work/notes/token-budget.md:1-3")
+    assert is_safe_reference("config/token.json:1")
+    assert is_safe_reference("authorization.md:1")
+    assert !is_safe_reference("ghp_abc.md:1")
+    assert !is_safe_reference("me@example.com.md:1")
+    assert scrub(scrub("password=hunter2 /home/alice/x me@example.com"))
+        == scrub("password=hunter2 /home/alice/x me@example.com")
+    assert is_safe_output(scrub("password=hunter2 /home/alice/x me@example.com ses_abc123xyz"))
+}
+
+test "sanitize redacted tail" {
+    let t = RedactedTail.new(100)
+    t.push(std.bytes.of_str("hello password=hunter2 world"))
+    assert t.finish() == "hello [redacted] world"
+    let t2 = RedactedTail.new(5)
+    t2.push(std.bytes.of_str("0123456789"))
+    assert t2.finish() == "56789"
+}

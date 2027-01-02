@@ -1,0 +1,529 @@
+// Port of drip/src/main.rs (spec section 13): the `iv` CLI with
+// drip/pack/serve subcommands. Exit codes: 0 success (including unknown
+// task / no matches / unavailable source / too-small budget), 1 runtime,
+// write, or gate refusal, 2 usage.
+//
+// Argument parsing is hand-rolled to clap's surface: long options only
+// (plus -h/--help everywhere and -V/--version at the top level),
+// `--opt value` and `--opt=value`, hyphen values only for --question,
+// unknown arguments / positionals / repeated options are usage errors.
+//
+// PORT-NOTEs (deviations from the Rust/clap original):
+// - Help and clap usage-error text is a close hand-rolled approximation
+//   of clap 4 output, not byte-identical (no wrapping, color, or
+//   did-you-mean tips). All `iv: ...` diagnostics are exact.
+// - pack_json/snapshot_json are infallible in the Blood port, so the
+//   Rust "iv: JSON error" exit-1 path before writing is unreachable.
+// - A failed stdout write of a summary/help exits 1; Rust `print!`
+//   would panic. Stderr diagnostics ignore write failures, preserving
+//   the exit code.
+namespace iv
+
+priv struct CliRun {
+    command: str
+    task: str
+    question: str
+    budget: str
+    out: str
+    source: str
+    explain: bool
+    snapshot: bool
+    force: bool
+}
+
+priv enum CliOutcome {
+    Run { run: CliRun }
+    Exit { code: u8, text: str, to_stderr: bool }
+}
+
+priv fn cli_exit(code: u8, text: str, to_stderr: bool) -> CliOutcome {
+    .Exit { code, text: text.clone(), to_stderr }
+}
+
+priv fn cli_usage(command: str) -> str {
+    match command {
+        "drip" => "iv drip [OPTIONS]",
+        "pack" => "iv pack [OPTIONS]",
+        "serve" => "iv serve [OPTIONS]",
+        _ => "iv <COMMAND>",
+    }
+}
+
+priv fn cli_usage_error(message: str, command: str) -> CliOutcome {
+    cli_exit(2,
+        "error: $message\n\nUsage: ${cli_usage(command)}\n\nFor more information, try '--help'.\n",
+        true)
+}
+
+priv fn cli_top_help() -> str {
+    "IV — the context drip: receipt-backed context packs within a token budget\n\nUsage: iv <COMMAND>\n\nCommands:\n  drip   Emit context-pack.md and context-pack.json for one task or question within a token budget\n  pack   Write the pack markdown as one session-start recipe file\n  serve  Run the MCP server on stdio\n  help   Print this message or the help of the given subcommand(s)\n\nOptions:\n  -h, --help     Print help\n  -V, --version  Print version\n"
+}
+
+priv fn cli_sub_help(command: str) -> str {
+    match command {
+        "drip" => "Emit context-pack.md and context-pack.json for one task or question within a token budget\n\nUsage: iv drip [OPTIONS]\n\nOptions:\n      --task <TASK>          [default: ]\n      --question <QUESTION>  [default: ]\n      --budget <BUDGET>      [default: ]\n      --out <OUT>            [default: context-pack]\n      --source <SOURCE>      [default: ]\n      --explain\n      --snapshot\n  -h, --help                 Print help\n",
+        "pack" => "Write the pack markdown as one session-start recipe file\n\nUsage: iv pack [OPTIONS]\n\nOptions:\n      --task <TASK>          [default: ]\n      --question <QUESTION>  [default: ]\n      --budget <BUDGET>      [default: ]\n      --out <OUT>            [default: ]\n      --source <SOURCE>      [default: ]\n      --force\n  -h, --help                 Print help\n",
+        _ => "Run the MCP server on stdio\n\nUsage: iv serve [OPTIONS]\n\nOptions:\n      --source <SOURCE>  [default: ]\n  -h, --help             Print help\n",
+    }
+}
+
+priv fn cli_is_value_option(command: str, name: str) -> bool {
+    match command {
+        "serve" => name == "--source",
+        _ => name == "--task" || name == "--question" || name == "--budget"
+            || name == "--out" || name == "--source",
+    }
+}
+
+priv fn cli_is_flag_option(command: str, name: str) -> bool {
+    match command {
+        "drip" => name == "--explain" || name == "--snapshot",
+        "pack" => name == "--force",
+        _ => false,
+    }
+}
+
+priv fn cli_placeholder(name: str) -> str {
+    match name {
+        "--task" => "TASK",
+        "--question" => "QUESTION",
+        "--budget" => "BUDGET",
+        "--out" => "OUT",
+        _ => "SOURCE",
+    }
+}
+
+priv fn cli_assign(mut run: CliRun, name: str, value: str) {
+    match name {
+        "--task" => run.task = value.clone(),
+        "--question" => run.question = value.clone(),
+        "--budget" => run.budget = value.clone(),
+        "--out" => run.out = value.clone(),
+        "--source" => run.source = value.clone(),
+        "--explain" => run.explain = true,
+        "--snapshot" => run.snapshot = true,
+        "--force" => run.force = true,
+        _ => {},
+    }
+}
+
+priv fn cli_parse_sub(command: str, args: Vec<str>) -> CliOutcome {
+    let run = CliRun {
+        command: command.clone(),
+        task: "",
+        question: "",
+        budget: "",
+        out: if command == "drip" { "context-pack" } else { "" },
+        source: "",
+        explain: false,
+        snapshot: false,
+        force: false,
+    }
+    let seen: Vec<str> = []
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i].clone()
+        if arg == "--" {
+            if i + 1 < args.len() {
+                return cli_usage_error(
+                    "unexpected argument '${args[i + 1]}' found", command)
+            }
+            break
+        }
+        if arg == "-h" || arg == "--help" {
+            return cli_exit(0, cli_sub_help(command), false)
+        }
+        if arg.starts_with("--") {
+            let eq: i64 = -1
+            for j in 0..arg.len() {
+                if arg.byte(j) == '=' {
+                    eq = j.to_i64()
+                    break
+                }
+            }
+            let name = if eq >= 0 {
+                arg[0..eq.to_u64()].clone()
+            } else {
+                arg.clone()
+            }
+            let inline: Option<str> = if eq >= 0 {
+                .Some(arg[eq.to_u64() + 1..arg.len()].clone())
+            } else {
+                .None
+            }
+            if name == "--help" {
+                return cli_usage_error(
+                    "unexpected value '${inline ?? ""}' for '--help' found; no more expected",
+                    command)
+            }
+            if cli_is_flag_option(command, name) {
+                if inline is .Some(value) {
+                    return cli_usage_error(
+                        "unexpected value '$value' for '$name' found; no more expected",
+                        command)
+                }
+                if seen.contains(name.clone()) {
+                    return cli_usage_error(
+                        "the argument '$name' was provided more than once, but cannot be used multiple times",
+                        command)
+                }
+                seen.push(name.clone())
+                cli_assign(mut run, name, "")
+            } else if cli_is_value_option(command, name) {
+                if seen.contains(name.clone()) {
+                    return cli_usage_error(
+                        "the argument '$name <${cli_placeholder(name)}>' was provided more than once, but cannot be used multiple times",
+                        command)
+                }
+                let value: str = ""
+                if inline is .Some(inline_value) {
+                    value = inline_value
+                } else {
+                    // Only --question allows hyphen values; a following
+                    // option-like token means the value is missing. A
+                    // lone "-" is a value.
+                    let next_ok = i + 1 < args.len()
+                        && (name == "--question"
+                            || args[i + 1] == "-"
+                            || !args[i + 1].starts_with("-"))
+                    if !next_ok {
+                        return cli_usage_error(
+                            "a value is required for '$name <${cli_placeholder(name)}>' but none was supplied",
+                            command)
+                    }
+                    i += 1
+                    value = args[i].clone()
+                }
+                seen.push(name.clone())
+                cli_assign(mut run, name, value)
+            } else {
+                return cli_usage_error(
+                    "unexpected argument '$name' found", command)
+            }
+        } else if arg.starts_with("-") && arg != "-" {
+            // Short-option cluster; -h is the only short option here.
+            for j in 1..arg.len() {
+                if arg.byte(j) == 'h' {
+                    return cli_exit(0, cli_sub_help(command), false)
+                }
+                return cli_usage_error(
+                    "unexpected argument '-${arg[j..j + 1].clone()}' found",
+                    command)
+            }
+        } else {
+            return cli_usage_error(
+                "unexpected argument '$arg' found", command)
+        }
+        i += 1
+    }
+    .Run { run }
+}
+
+priv fn cli_parse(args: Vec<str>) -> CliOutcome {
+    if args.is_empty() {
+        return cli_exit(2,
+            "error: 'iv' requires a subcommand but one was not provided\n  [subcommands: drip, pack, serve]\n\nUsage: iv <COMMAND>\n\nFor more information, try '--help'.\n",
+            true)
+    }
+    let first = args[0].clone()
+    if first == "-h" || first == "--help" {
+        return cli_exit(0, cli_top_help(), false)
+    }
+    if first == "-V" || first == "--version" {
+        return cli_exit(0, "iv 0.1.0\n", false)
+    }
+    if first == "help" {
+        if args.len() == 1 {
+            return cli_exit(0, cli_top_help(), false)
+        }
+        let topic = args[1].clone()
+        if topic == "drip" || topic == "pack" || topic == "serve" {
+            if args.len() > 2 {
+                return cli_exit(2,
+                    "error: unrecognized subcommand '${args[2]}'\n\nUsage: iv help [COMMAND]...\n\nFor more information, try '--help'.\n",
+                    true)
+            }
+            return cli_exit(0, cli_sub_help(topic), false)
+        }
+        if topic == "help" {
+            return cli_exit(0,
+                "Print this message or the help of the given subcommand(s)\n\nUsage: iv help [COMMAND]...\n\nArguments:\n  [COMMAND]...  Print help for the subcommand(s)\n",
+                false)
+        }
+        return cli_exit(2,
+            "error: unrecognized subcommand '$topic'\n\nUsage: iv help [COMMAND]...\n\nFor more information, try '--help'.\n",
+            true)
+    }
+    if first == "drip" || first == "pack" || first == "serve" {
+        let rest: Vec<str> = []
+        for i in 1..args.len() {
+            rest.push(args[i].clone())
+        }
+        return cli_parse_sub(first, rest)
+    }
+    if first.starts_with("--") {
+        let eq: i64 = -1
+        for j in 0..first.len() {
+            if first.byte(j) == '=' {
+                eq = j.to_i64()
+                break
+            }
+        }
+        let name = if eq >= 0 {
+            first[0..eq.to_u64()].clone()
+        } else {
+            first.clone()
+        }
+        if (name == "--help" || name == "--version") && eq >= 0 {
+            let value = first[eq.to_u64() + 1..first.len()].clone()
+            return cli_usage_error(
+                "unexpected value '$value' for '$name' found; no more expected",
+                "")
+        }
+        return cli_usage_error("unexpected argument '$name' found", "")
+    }
+    if first.starts_with("-") && first != "-" {
+        for j in 1..first.len() {
+            if first.byte(j) == 'h' {
+                return cli_exit(0, cli_top_help(), false)
+            }
+            if first.byte(j) == 'V' {
+                return cli_exit(0, "iv 0.1.0\n", false)
+            }
+            return cli_usage_error(
+                "unexpected argument '-${first[j..j + 1].clone()}' found", "")
+        }
+    }
+    cli_usage_error("unrecognized subcommand '$first'", "")
+}
+
+// --- Shared resolution ---------------------------------------------------
+
+priv fn cli_err_line(message: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(message)
+}
+
+priv fn cli_write_out(text: str) -> bool needs { std.sys.Stdio } {
+    let wrote: Option<()> = try std.sys.Stdio.write_out(text.clone())
+    wrote.is_some()
+}
+
+priv fn cli_home() -> str needs { std.sys.Env } {
+    std.sys.Env.var("HOME") ?? ""
+}
+
+priv fn cli_resolve_source(source: str, home: str) -> Option<str>
+    needs { std.sys.Stdio } {
+    if source.is_empty() && home.is_empty() {
+        cli_err_line("iv: HOME is not set; pass --source DIR")
+        return .None
+    }
+    if source.is_empty() {
+        return .Some("$home/Projects/studio")
+    }
+    .Some(iv.textutil.expand_home(source, home))
+}
+
+priv fn cli_resolve_selector(task: str, question: str) -> Option<(str, str)>
+    needs { std.sys.Stdio } {
+    let task = task.trim()
+    let question = question.trim()
+    if !task.is_empty() && !question.is_empty() {
+        cli_err_line("iv: pass exactly one of --task or --question, not both")
+        return .None
+    }
+    if task.is_empty() && question.is_empty() {
+        cli_err_line(
+            "iv: --task is required (e.g. --task T-20261224-177) or pass --question \"...\"")
+        return .None
+    }
+    .Some((task, question))
+}
+
+priv fn cli_resolve_budget(raw: str) -> Option<u64> needs { std.sys.Stdio } {
+    let budget = iv.output.parse_budget(raw.trim())
+    if budget is .None {
+        cli_err_line("iv: --budget is required and must be a non-negative integer")
+    }
+    budget
+}
+
+// --- Subcommands ---------------------------------------------------------
+
+priv fn cli_run_drip(run: CliRun) -> u8
+    needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let .Some((task, question)) = cli_resolve_selector(run.task, run.question)
+        else { return 2 }
+    let .Some(budget) = cli_resolve_budget(run.budget) else { return 2 }
+    let home = cli_home()
+    let .Some(source) = cli_resolve_source(run.source, home) else { return 2 }
+    let out_dir = if run.out.is_empty() {
+        "context-pack"
+    } else {
+        iv.textutil.expand_home(run.out, home)
+    }
+    let question_mode = !question.is_empty()
+    let res = iv.pack.drip(source, home, task, question, budget,
+        run.explain, true)
+    let snap: Option<iv.snapshot.Snapshot> = .None
+    if run.snapshot {
+        let built = iv.snapshot.build(source, res.pack, question_mode)
+        let text = iv.snapshot.snapshot_json(built)
+        if !iv.snapshot.snapshot_is_safe(built, text) {
+            cli_err_line(
+                "iv: refusing to write pack: snapshot failed safety check")
+            return 1
+        }
+        snap = .Some(built)
+    }
+    let written: Result<iv.output.Written, iv.output.Error> =
+        try iv.output.write_pack(res, out_dir)
+    match written {
+        .Err(e) => {
+            cli_err_line(e.message)
+            return 1
+        },
+        .Ok(iv.output.Written.Ok) => {},
+        .Ok(_) => {
+            cli_err_line(
+                "iv: refusing to write pack: output failed safety check")
+            return 1
+        },
+    }
+    if snap is .Some(built) {
+        let snap_written: Result<iv.output.Written, iv.output.Error> =
+            try iv.output.write_snapshot(built, out_dir)
+        match snap_written {
+            .Err(e) => {
+                cli_err_line(e.message)
+                return 1
+            },
+            .Ok(iv.output.Written.Ok) => {},
+            .Ok(_) => {
+                cli_err_line(
+                    "iv: refusing to write snapshot: output failed safety check")
+                return 1
+            },
+        }
+    }
+    let summary = iv.output.drip_summary(res.pack, out_dir, question_mode, snap)
+    if cli_write_out(summary) { 0 } else { 1 }
+}
+
+priv fn cli_run_pack(run: CliRun) -> u8
+    needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let .Some((task, question)) = cli_resolve_selector(run.task, run.question)
+        else { return 2 }
+    let .Some(budget) = cli_resolve_budget(run.budget) else { return 2 }
+    if run.out.trim().is_empty() {
+        cli_err_line(
+            "iv: --out FILE is required for pack (the one recipe file to write, e.g. --out AGENTS.md)")
+        return 2
+    }
+    let home = cli_home()
+    let .Some(source) = cli_resolve_source(run.source, home) else { return 2 }
+    let out_file = iv.textutil.expand_home(run.out, home)
+    let res = iv.pack.drip(source, home, task, question, budget, false, true)
+    let written: Result<iv.output.Written, iv.output.Error> =
+        try iv.output.write_pack_file(res, out_file, run.force)
+    match written {
+        .Err(e) => {
+            cli_err_line(e.message)
+            1
+        },
+        .Ok(iv.output.Written.Refused) => {
+            cli_err_line(
+                "iv: refusing to write recipe: output failed safety check")
+            1
+        },
+        .Ok(iv.output.Written.Exists) => {
+            cli_err_line(
+                "iv: refusing to write recipe: $out_file already exists (pass --force to overwrite)")
+            1
+        },
+        .Ok(iv.output.Written.Ok) => {
+            let summary = iv.output.recipe_summary(
+                res.pack, out_file, !question.is_empty())
+            if cli_write_out(summary) { 0 } else { 1 }
+        },
+    }
+}
+
+priv fn cli_run_serve(run: CliRun) -> u8
+    needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let home = cli_home()
+    let .Some(source) = cli_resolve_source(run.source, home) else { return 2 }
+    cli_err_line(
+        "iv: serving the drip over MCP on stdio (protocol ${iv.serve.PROTOCOL_VERSION}; source $source)")
+    let served: Result<(), std.sys.IoError> =
+        try iv.serve.serve_stdio(iv.serve.ServeCtx { source, home })
+    match served {
+        .Ok(_) => 0,
+        .Err(e) => {
+            cli_err_line("iv: io error: ${std.sys.IoKind.message(e.kind)}")
+            1
+        },
+    }
+}
+
+pub fn main() -> u8
+    needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    match cli_parse(std.os.args()) {
+        .Exit { code, text, to_stderr } => {
+            if text.is_empty() {
+                code
+            } else if to_stderr {
+                let wrote: Option<()> =
+                    try std.sys.Stdio.write_err_bytes(text.clone())
+                let _ = wrote
+                code
+            } else if cli_write_out(text) {
+                code
+            } else {
+                1
+            }
+        },
+        .Run { run } => match run.command {
+            "drip" => cli_run_drip(run),
+            "pack" => cli_run_pack(run),
+            _ => cli_run_serve(run),
+        },
+    }
+}
+
+priv fn cli_outcome_code(outcome: CliOutcome) -> u64 {
+    match outcome {
+        .Exit { code, .. } => code.to_u64(),
+        .Run { .. } => 99,
+    }
+}
+
+test "cli parse help version and usage errors" {
+    assert cli_outcome_code(cli_parse([])) == 2
+    assert cli_outcome_code(cli_parse(["--help"])) == 0
+    assert cli_outcome_code(cli_parse(["-V"])) == 0
+    assert cli_outcome_code(cli_parse(["help", "drip"])) == 0
+    assert cli_outcome_code(cli_parse(["nope"])) == 2
+    assert cli_outcome_code(cli_parse(["drip", "--bogus"])) == 2
+    assert cli_outcome_code(cli_parse(["drip", "positional"])) == 2
+    assert cli_outcome_code(cli_parse(
+        ["drip", "--task", "T-1", "--task", "T-2"])) == 2
+    assert cli_outcome_code(cli_parse(["drip", "--task"])) == 2
+    assert cli_outcome_code(cli_parse(["drip", "--task", "--budget", "5"])) == 2
+    assert cli_outcome_code(cli_parse(["serve", "--explain"])) == 2
+    assert cli_outcome_code(cli_parse(["drip", "--explain=true"])) == 2
+}
+
+test "cli parse options equals and hyphen question" {
+    let outcome = cli_parse(
+        ["drip", "--question", "-context drip", "--budget=4000", "--explain"])
+    assert outcome is .Run { run }
+        && run.command == "drip" && run.question == "-context drip"
+        && run.budget == "4000" && run.out == "context-pack" && run.explain
+    let packed = cli_parse(
+        ["pack", "--task=T-1", "--budget", "10", "--out", "AGENTS.md", "--force"])
+    assert packed is .Run { run }
+        && run.task == "T-1" && run.out == "AGENTS.md" && run.force
+    let served = cli_parse(["serve", "--source", "~/studio"])
+    assert served is .Run { run } && run.source == "~/studio"
+}

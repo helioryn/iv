@@ -1,0 +1,516 @@
+// Port of drip/src/index.rs (spec section 6): incremental index cache
+// (`.iv/index.json` under the source root).
+namespace iv.index
+
+pub const CACHE_DIR: str = ".iv"
+pub const CACHE_FILE: str = ".iv/index.json"
+/// Prefix of the directory staged before it becomes `.iv/`.
+pub const STAGING_PREFIX: str = ".iv.tmp-"
+/// Cache file written by earlier versions. It is never read, written or deleted.
+pub const LEGACY_CACHE_FILE: str = ".iv-index.json"
+
+pub struct IndexEntry {
+    pub path: str,
+    // PORT-NOTE: Rust `mtime_ns: u128`; Blood integers stop at u64 and
+    // std.time.Timestamp already saturates to i64 nanoseconds, so u64 holds
+    // every stamp this port can observe. A cache file carrying a larger
+    // number fails to decode and is ignored (re-parsed), never trusted.
+    pub mtime_ns: u64,
+    pub size: u64,
+    pub dropped_receipt: u64,
+    pub dropped_empty: u64,
+    /// Reader-specific count (decision sections).
+    pub meta: u64,
+    /// Per-file chunk limit the entry was built with (0 when unlimited).
+    pub limit: u64,
+    pub facts: Vec<iv.model.Candidate>,
+}
+
+/// True when a cached entry is something the reader for `kind` could have produced.
+pub fn IndexEntry.is_valid_for(entry: IndexEntry, rel: str, kind: str, limit: u64) -> bool {
+    let receipt_kind: str = if kind == "ledger" || kind == "decision" {
+        kind.clone()
+    } else {
+        "file"
+    }
+    let count: u64 = entry.facts.len()
+    if entry.dropped_receipt > std.u64.MAX - count {
+        return false
+    }
+    count += entry.dropped_receipt
+    if entry.dropped_empty > std.u64.MAX - count {
+        return false
+    }
+    count += entry.dropped_empty
+    // No reader emits more candidates than the file has bytes.
+    if entry.path != rel || entry.limit != limit || count > entry.size
+        || entry.meta > entry.size {
+        return false
+    }
+    if limit > 0 && count > limit {
+        return false
+    }
+    for f in entry.facts {
+        if f.kind != kind || f.seq != 0 || f.receipt.kind != receipt_kind
+            || f.receipt.path != rel || f.receipt.line_end > entry.size
+            || !f.receipt.is_valid() || f.text.is_empty() || f.text.len() > 423
+            || iv.textutil.collapse_ws(f.text) != f.text
+            || !iv.sanitize.is_safe_output(f.text)
+            || iv.sanitize.scrub(f.text) != f.text {
+            return false
+        }
+    }
+    true
+}
+
+pub struct Index {
+    pub entries: Map<str, IndexEntry>,
+}
+
+pub fn Index.new() -> Index {
+    Index { entries: Map.new() }
+}
+
+pub fn stamp_of(meta: std.sys.Stat) -> Option<(u64, u64)> {
+    if !(meta.kind is .File) || meta.modified.ns < 0 {
+        return .None
+    }
+    .Some((meta.modified.ns.to_u64(), meta.len))
+}
+
+pub fn stamp(source: str, rel: str) -> Option<(u64, u64)> needs { std.sys.Fs } {
+    let found: Option<(str, std.sys.Stat)> = iv.fsutil.lstat_inside(source, rel)
+    let .Some(pair) = found else { return .None }
+    stamp_of(pair.1)
+}
+
+priv fn join_path(root: str, name: str) -> str {
+    if root.is_empty() {
+        return name.clone()
+    }
+    if root.ends_with("/") {
+        return "$root$name"
+    }
+    "$root/$name"
+}
+
+priv fn parent_of(path: str) -> Option<str> {
+    let cut: Option<u64> = .None
+    for i in 0..path.len() {
+        if path.byte(i) == 47u8 {
+            cut = .Some(i)
+        }
+    }
+    let .Some(i) = cut else { return .None }
+    if i == 0 {
+        return .Some("/")
+    }
+    .Some(path[0..i].clone())
+}
+
+priv fn leaf_of(path: str) -> Option<str> {
+    let name: str = path.clone()
+    for i in 0..path.len() {
+        if path.byte(i) == 47u8 {
+            name = path[i + 1..path.len()].clone()
+        }
+    }
+    if name.is_empty() || name == "." || name == ".." {
+        return .None
+    }
+    .Some(name)
+}
+
+/// Whether `cmd` exits successfully within 5 seconds. The child is killed
+/// past its budget; spawn failure and timeout both answer false.
+priv fn succeeds_within(mut cmd: std.sys.Command) -> bool needs { std.sys.Process } {
+    cmd.stdout = .Null
+    cmd.stderr = .Null
+    std.sys.timeout(mut cmd, 5000000000)
+    let ran: Option<std.sys.Output> = try std.sys.Process.run_status(cmd)
+    let .Some(out) = ran else { return false }
+    !out.timed_out && out.status is .Code { code: 0u8 }
+}
+
+priv fn inside_repo(source: str) -> bool needs { std.sys.Fs } {
+    let resolved: Option<str> = try std.sys.Fs.resolve(source.clone())
+    let cur: str = resolved ?? source.clone()
+    loop {
+        let probe: Option<std.sys.Stat> =
+            try std.sys.Fs.lstat(join_path(cur, ".git"))
+        if probe is .Some(_) {
+            return true
+        }
+        let parent: Option<str> = parent_of(cur)
+        let .Some(next) = parent else { return false }
+        if next == cur {
+            return false
+        }
+        cur = next
+    }
+}
+
+priv fn ignored(source: str, name: str) -> bool needs { std.sys.Process } {
+    let cmd: std.sys.Command = std.sys.command("git")
+    std.sys.arg(mut cmd, "-C")
+    std.sys.arg(mut cmd, source)
+    std.sys.arg(mut cmd, "check-ignore")
+    std.sys.arg(mut cmd, "-q")
+    std.sys.arg(mut cmd, "--")
+    std.sys.arg(mut cmd, name)
+    succeeds_within(mut cmd)
+}
+
+priv fn is_real_dir(path: str) -> bool needs { std.sys.Fs } {
+    let found: Option<std.sys.Stat> = try std.sys.Fs.lstat(path.clone())
+    found is .Some(m) && m.kind is .Dir
+}
+
+/// Resolve a path even when its last component does not exist yet.
+priv fn resolved(path: str) -> Option<str> needs { std.sys.Fs } {
+    // PORT-NOTE: Fs.resolve folds missing trailing components after their
+    // resolved prefix instead of failing like canonicalize, so the
+    // parent+name fallback below only runs for paths resolve rejects
+    // outright. Both sides of the cockpit comparison resolve the same way.
+    let direct: Option<str> = try std.sys.Fs.resolve(path.clone())
+    if direct is .Some(p) {
+        return .Some(p)
+    }
+    let name: Option<str> = leaf_of(path)
+    let .Some(leaf) = name else { return .None }
+    let parent: str = parent_of(path) ?? "."
+    let base: Option<str> = try std.sys.Fs.resolve(parent)
+    let .Some(dir) = base else { return .None }
+    .Some(join_path(dir, leaf))
+}
+
+/// Whether `dir` is the cockpit home (`~/.iv` or `IV_HOME`).
+priv fn is_cockpit_home(dir: str, home: Option<str>, iv_home: Option<str>) -> bool
+    needs { std.sys.Fs } {
+    let target: Option<str> = resolved(dir)
+    let .Some(want) = target else { return false }
+    if home is .Some(h) && !h.is_empty() {
+        let cand: Option<str> = resolved(join_path(h, CACHE_DIR))
+        if cand is .Some(c) && c == want {
+            return true
+        }
+    }
+    if iv_home is .Some(h) && !h.is_empty() {
+        let cand: Option<str> = resolved(h)
+        if cand is .Some(c) && c == want {
+            return true
+        }
+    }
+    false
+}
+
+priv fn cockpit_home(dir: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    is_cockpit_home(dir, std.sys.Env.var("HOME"), std.sys.Env.var("IV_HOME"))
+}
+
+/// Whether an existing `.iv/` looks like one the drip or the cockpit
+/// created: it holds the ignore-all `.gitignore` and only IV's own files.
+priv fn owned_by_iv(dir: str) -> bool needs { std.sys.Fs } {
+    if !is_real_dir(dir) {
+        return false
+    }
+    let ignore: str = join_path(dir, ".gitignore")
+    let meta: Option<std.sys.Stat> = try std.sys.Fs.lstat(ignore.clone())
+    let .Some(m) = meta else { return false }
+    if !(m.kind is .File) || m.len != 2 {
+        return false
+    }
+    let body: Option<str> = iv.fsutil.read_regular(ignore, m, .Some(2))
+    if !(body is .Some(text) && text == "*\n") {
+        return false
+    }
+    let listing: Option<std.os.DirListing> = try std.sys.Fs.list_lossless(dir.clone())
+    let .Some(list) = listing else { return false }
+    if !list.invalid.is_empty() {
+        return false
+    }
+    for e in list.entries {
+        if e.name == ".gitignore" || e.name == "index.json" {
+            if !(e.kind is .File) {
+                return false
+            }
+        } else if e.name == "packs" {
+            if !(e.kind is .Dir) {
+                return false
+            }
+        } else if e.name.starts_with("index.json.tmp-") {
+            if !(e.kind is .File) {
+                return false
+            }
+        } else {
+            return false
+        }
+    }
+    true
+}
+
+/// Create `.iv/` with its `.gitignore` already inside, so a crash cannot
+/// leave an unmarked directory behind. `.Some(false)` when another writer
+/// created `.iv/` first, `.None` on error.
+priv fn create_cache_dir(source: str) -> Option<bool> needs { std.sys.Fs } {
+    let seed: (i32, u64) = std.sys.Fs.temp_seed(STAGING_PREFIX)
+    let staging: str = join_path(source, "${STAGING_PREFIX}${seed.0}-${seed.1}")
+    let made: Option<()> = try std.sys.Fs.create_dir(staging.clone())
+    if made is .None {
+        return .None
+    }
+    let ignore: str = join_path(staging, ".gitignore")
+    let dir: str = join_path(source, CACHE_DIR)
+    let result: Option<bool> = .None
+    let opened: Option<std.os.Fd> = try std.sys.Fs.open(ignore.clone(), .CreateNew)
+    match move opened {
+        .Some(fd) => {
+        let wrote: Option<()> =
+            try std.sys.Fs.write_all(fd, std.bytes.of_str("*\n").view_of())
+        std.sys.Fs.close_quiet(move fd)
+        if wrote is .Some(_) {
+            let present: Option<std.sys.Stat> = try std.sys.Fs.lstat(dir.clone())
+            if present is .Some(_) {
+                result = .Some(false)
+            } else {
+                let renamed: Option<()> =
+                    try std.sys.Fs.rename(staging.clone(), dir.clone())
+                if renamed is .Some(_) {
+                    result = .Some(true)
+                } else {
+                    let now: Option<std.sys.Stat> = try std.sys.Fs.lstat(dir.clone())
+                    if now is .Some(_) {
+                        result = .Some(false)
+                    }
+                }
+            }
+        }
+        }
+        .None => {}
+    }
+    if !(result is .Some(true)) {
+        let _gone: Option<()> = try std.sys.Fs.remove(ignore.clone())
+        let _dir_gone: Option<()> = try std.sys.Fs.remove(staging.clone())
+    }
+    result
+}
+
+priv fn hidden_from_git(source: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    if !inside_repo(source) {
+        return true
+    }
+    ignored(source, CACHE_FILE) && ignored(source, "${CACHE_FILE}.tmp-0-0")
+}
+
+// JSON mirror of the cache file, in serde field order. Decoding through a
+// mirror keeps the on-disk shape exact (sorted entry keys, `meta`/`limit`
+// defaulting to 0) regardless of how iv.model derives its own JSON.
+@derive(std.Json)
+priv struct JsonReceipt {
+    kind: str,
+    reference: str,
+    path: str,
+    line_start: u64,
+    line_end: u64,
+    sha: str,
+}
+
+@derive(std.Json)
+priv struct JsonCandidate {
+    kind: str,
+    text: str,
+    receipt: JsonReceipt,
+    seq: u64,
+}
+
+@derive(std.Json)
+priv struct JsonEntry {
+    path: str,
+    mtime_ns: u64,
+    size: u64,
+    dropped_receipt: u64,
+    dropped_empty: u64,
+    meta: u64 = 0,
+    limit: u64 = 0,
+    facts: Vec<JsonCandidate>,
+}
+
+@derive(std.Json)
+priv struct JsonIndex {
+    entries: Map<str, JsonEntry>,
+}
+
+priv fn encode_index(idx: Index) -> Option<str> {
+    let keys: Vec<str> = []
+    for k in idx.entries.keys_view() {
+        keys.push(k.clone())
+    }
+    keys.sort()
+    let entries: Map<str, JsonEntry> = Map.new()
+    for k in keys {
+        let found: Option<view IndexEntry> = idx.entries.get_view(k)
+        let .Some(entry) = found else { continue }
+        let facts: Vec<JsonCandidate> = []
+        for f in entry.facts {
+            facts.push(JsonCandidate {
+                kind: f.kind.clone(),
+                text: f.text.clone(),
+                receipt: JsonReceipt {
+                    kind: f.receipt.kind.clone(),
+                    reference: f.receipt.reference.clone(),
+                    path: f.receipt.path.clone(),
+                    line_start: f.receipt.line_start,
+                    line_end: f.receipt.line_end,
+                    sha: f.receipt.sha.clone(),
+                },
+                seq: f.seq,
+            })
+        }
+        entries.insert(k.clone(), JsonEntry {
+            path: entry.path.clone(),
+            mtime_ns: entry.mtime_ns,
+            size: entry.size,
+            dropped_receipt: entry.dropped_receipt,
+            dropped_empty: entry.dropped_empty,
+            meta: entry.meta,
+            limit: entry.limit,
+            facts: move facts,
+        })
+    }
+    let compact: str = std.json.encode(JsonIndex { entries: move entries })
+    let pretty: Option<str> = try std.json.format_pretty(compact)
+    let .Some(text) = pretty else { return .None }
+    .Some("$text\n")
+}
+
+priv fn decode_index(text: str) -> Option<Index> {
+    let parsed: Option<JsonIndex> = try std.json.decode<JsonIndex>(text)
+    let .Some(raw) = parsed else { return .None }
+    let idx: Index = Index.new()
+    for pair in raw.entries.entries() {
+        let entry: JsonEntry = pair.1
+        let facts: Vec<iv.model.Candidate> = []
+        for f in entry.facts {
+            facts.push(iv.model.Candidate {
+                kind: f.kind.clone(),
+                text: f.text.clone(),
+                receipt: iv.model.Receipt {
+                    kind: f.receipt.kind.clone(),
+                    reference: f.receipt.reference.clone(),
+                    path: f.receipt.path.clone(),
+                    line_start: f.receipt.line_start,
+                    line_end: f.receipt.line_end,
+                    sha: f.receipt.sha.clone(),
+                },
+                seq: f.seq,
+            })
+        }
+        idx.insert(move IndexEntry {
+            path: entry.path.clone(),
+            mtime_ns: entry.mtime_ns,
+            size: entry.size,
+            dropped_receipt: entry.dropped_receipt,
+            dropped_empty: entry.dropped_empty,
+            meta: entry.meta,
+            limit: entry.limit,
+            facts: move facts,
+        })
+    }
+    .Some(idx)
+}
+
+/// Load the cache; `None` when it is missing, not a regular file or corrupt.
+pub fn Index.try_load(source: str) -> Option<Index> needs { std.sys.Fs, std.sys.Env } {
+    let dir: str = join_path(source, CACHE_DIR)
+    if !owned_by_iv(dir.clone()) || cockpit_home(dir) {
+        return .None
+    }
+    let found: Option<(str, std.sys.Stat)> = iv.fsutil.lstat_inside(source, CACHE_FILE)
+    let .Some(pair) = found else { return .None }
+    let text: Option<str> = iv.fsutil.read_regular(pair.0, pair.1, .None)
+    let .Some(body) = text else { return .None }
+    decode_index(body)
+}
+
+pub fn Index.load(source: str) -> Index needs { std.sys.Fs, std.sys.Env } {
+    Index.try_load(source) ?? Index.new()
+}
+
+/// The cached entry for `rel` when its stamp matches.
+pub fn Index.hit(idx: Index, rel: str, stamp: (u64, u64)) -> Option<IndexEntry> {
+    // PORT-NOTE: Rust returns a reference; Blood returns a clone.
+    let found: Option<IndexEntry> = idx.entries.lookup(rel)
+    let .Some(entry) = found else { return .None }
+    if entry.mtime_ns == stamp.0 && entry.size == stamp.1 {
+        return .Some(entry)
+    }
+    .None
+}
+
+pub fn Index.insert(mut idx: Index, move entry: IndexEntry) {
+    idx.entries.insert(entry.path.clone(), move entry)
+}
+
+/// Atomically write the cache into the self-ignoring `.iv/` directory.
+/// Skips the write when `.iv/` is the cockpit home or an existing directory
+/// IV did not create, when the directory is not writable, or when git would
+/// see the cache. Returns whether the cache is on disk.
+pub fn Index.save(idx: Index, source: str) -> bool
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let dir: str = join_path(source, CACHE_DIR)
+    if cockpit_home(dir.clone()) {
+        return false
+    }
+    let probed: Result<std.sys.Stat, std.sys.IoError> =
+        try std.sys.Fs.lstat(dir.clone())
+    let created: bool = false
+    if probed is .Err(e) {
+        if !(e.kind is .NotFound) {
+            return false
+        }
+        let made: Option<bool> = create_cache_dir(source)
+        let .Some(was_created) = made else { return false }
+        created = was_created
+    }
+    if created {
+        let saved: bool = save_in(idx, source)
+        if !saved {
+            let _gone: Option<()> =
+                try std.sys.Fs.remove(join_path(dir.clone(), ".gitignore"))
+            let _dir_gone: Option<()> = try std.sys.Fs.remove(dir.clone())
+        }
+        return saved
+    }
+    owned_by_iv(dir) && save_in(idx, source)
+}
+
+priv fn save_in(idx: Index, source: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let path: str = join_path(source, CACHE_FILE)
+    let existing: Option<std.sys.Stat> = try std.sys.Fs.lstat(path.clone())
+    if existing is .Some(m) && !(m.kind is .File) {
+        return false
+    }
+    if !hidden_from_git(source) {
+        return false
+    }
+    let encoded: Option<str> = encode_index(idx)
+    let .Some(text) = encoded else { return false }
+    let old: Option<str> = try std.sys.Fs.read_text(path.clone())
+    if old is .Some(body) && body == text {
+        return true
+    }
+    let written: Option<()> =
+        try iv.fsutil.write_atomic(path, std.bytes.of_str(text).view_of())
+    written is .Some(_)
+}
+
+test "index json round trip defaults meta and limit" {
+    let text: str = "{\"entries\":{\"work/ledger.md\":{\"path\":\"work/ledger.md\",\"mtime_ns\":7,\"size\":9,\"dropped_receipt\":1,\"dropped_empty\":2,\"facts\":[]}}}"
+    let decoded: Option<Index> = decode_index(text)
+    assert decoded is .Some(_)
+    let idx: Index = decoded ?? Index.new()
+    let hit: Option<IndexEntry> = idx.hit("work/ledger.md", (7, 9))
+    assert hit is .Some(e) && e.meta == 0 && e.limit == 0 && e.dropped_receipt == 1
+    let encoded: Option<str> = encode_index(idx)
+    assert encoded is .Some(s) && s.ends_with("}\n") && s.contains("\"meta\": 0")
+}

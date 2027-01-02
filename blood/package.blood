@@ -1,0 +1,5 @@
+Package {
+    name: "iv"
+    version: "0.1.0"
+    entry: "iv.main"
+}

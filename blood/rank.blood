@@ -1,0 +1,316 @@
+// Port of drip/src/rank.rs (spec section 8): task/question context,
+// deterministic scoring, ordering and dedup of receipt-backed candidates.
+namespace iv.rank
+
+pub struct TaskContext {
+    pub id: str
+    pub title: str
+    pub keywords: Vec<str>
+    pub ref_ids: Vec<str>
+    pub target_path: str
+    pub found: bool
+    pub question: bool
+}
+
+pub struct Ranked {
+    pub ctx: TaskContext
+    pub facts: Vec<iv.model.Fact>
+    pub dropped_receipt: u64
+    pub dropped_empty: u64
+}
+
+pub fn find_task(c: iv.collect.Collected, task_id: str) -> Option<iv.collect.TaskDoc> {
+    for doc in c.tasks {
+        if doc.id == task_id {
+            return .Some(doc.clone())
+        }
+    }
+    .None
+}
+
+pub fn context(c: iv.collect.Collected, task_id: str) -> TaskContext {
+    let found = find_task(c, task_id)
+    if found is .Some(doc) {
+        let kw_text = doc.title.clone()
+        for section in doc.sections {
+            kw_text.push(" ")
+            kw_text.push(section.heading.clone())
+        }
+        let all_refs = iv.textutil.task_ids(doc.raw, task_id)
+        let keep = if all_refs.len() < 8 { all_refs.len() } else { 8 }
+        return TaskContext {
+            id: task_id.clone(),
+            title: doc.title.clone(),
+            keywords: iv.textutil.keywords(kw_text, 14),
+            ref_ids: all_refs.slice(0, keep),
+            target_path: doc.path.clone(),
+            found: true,
+            question: false,
+        }
+    }
+    TaskContext {
+        id: task_id.clone(),
+        title: "",
+        keywords: iv.textutil.keywords(task_id, 4),
+        ref_ids: [],
+        target_path: "",
+        found: false,
+        question: false,
+    }
+}
+
+pub fn normalize_question(question: str) -> str {
+    let scrubbed = iv.sanitize.scrub(question)
+    let collapsed = iv.textutil.collapse_ws(scrubbed)
+    iv.textutil.ascii_lower(collapsed.trim())
+}
+
+pub fn question_id(question: str) -> str {
+    let norm = normalize_question(question)
+    "Q-${iv.textutil.hex16(iv.textutil.fnv1a64(std.bytes.of_str(norm)))}"
+}
+
+pub fn question_context(question: str) -> TaskContext {
+    let shown = normalize_question(question)
+    TaskContext {
+        id: question_id(question),
+        title: shown.clone(),
+        keywords: iv.textutil.keywords(shown, 14),
+        ref_ids: [],
+        target_path: "",
+        found: false,
+        question: true,
+    }
+}
+
+priv struct Assembled {
+    candidates: Vec<iv.model.Candidate>
+    dropped_receipt: u64
+    dropped_empty: u64
+}
+
+priv fn assemble(c: iv.collect.Collected, ctx: TaskContext) -> Assembled {
+    let out: Vec<iv.model.Candidate> = []
+    let dropped_receipt: u64 = 0
+    let dropped_empty: u64 = 0
+    for doc in c.tasks {
+        let is_target = doc.id == ctx.id
+        let mentioned = iv.textutil.contains_token_ci(doc.raw, ctx.id)
+        let is_ref = ctx.ref_ids.contains(doc.id.clone())
+        let batch = if is_target || mentioned || is_ref {
+            iv.collect.task_facts(doc)
+        } else {
+            iv.collect.task_title_candidate(doc)
+        }
+        dropped_receipt = std.u64.saturating_add(dropped_receipt, batch.dropped_receipt)
+        dropped_empty = std.u64.saturating_add(dropped_empty, batch.dropped_empty)
+        for cand in move batch.facts {
+            out.push(move cand)
+        }
+    }
+    for cand in c.source_facts {
+        out.push(cand.clone())
+    }
+    Assembled { candidates: out, dropped_receipt, dropped_empty }
+}
+
+priv fn add_reason(reason: str, part: str) -> str {
+    if reason.is_empty() {
+        return part.clone()
+    }
+    "$reason; $part"
+}
+
+priv fn score_one(ctx: TaskContext, cand: iv.model.Candidate, commit_pos: u64) -> (u64, str) {
+    let score: u64 = 0
+    let reason = ""
+    let on_target = ctx.found && !ctx.target_path.is_empty()
+        && cand.receipt.path == ctx.target_path
+    if on_target {
+        score += 80
+        reason = add_reason(reason, "target task file")
+    }
+    let mentions_id = !ctx.id.is_empty()
+        && iv.textutil.contains_token_ci(cand.text, ctx.id)
+    if mentions_id {
+        score += 40
+        reason = add_reason(reason, "mentions ${ctx.id}")
+        if cand.kind == "ledger" {
+            score += 20
+            reason = add_reason(reason, "ledger row for task")
+        } else if cand.kind == "decision" {
+            score += 20
+            reason = add_reason(reason, "decision mentions task")
+        } else if cand.kind == "feature" {
+            score += 15
+            reason = add_reason(reason, "feature map mentions task")
+        } else if cand.kind == "commit" {
+            score += 25
+            reason = add_reason(reason, "commit mentions task")
+        } else if cand.kind == "task" && !on_target {
+            score += 10
+            reason = add_reason(reason, "task file mentions task")
+        }
+    }
+    let matched: Vec<str> = []
+    for kw in ctx.keywords {
+        if matched.len() >= 4 {
+            break
+        }
+        if iv.textutil.contains_token_ci(cand.text, kw) {
+            matched.push(kw.clone())
+        }
+    }
+    if !matched.is_empty() {
+        score += matched.len() * 10
+        reason = add_reason(reason, "keywords: ${std.text.join(matched, ", ")}")
+    }
+    let cross = ""
+    for r in ctx.ref_ids {
+        if iv.textutil.contains_token_ci(cand.text, r) || cand.receipt.path.contains(r.clone()) {
+            cross = r.clone()
+            break
+        }
+    }
+    if !cross.is_empty() {
+        score += 30
+        reason = add_reason(reason, "cross-ref $cross")
+    }
+    if cand.kind == "commit" && (!ctx.question || score > 0) {
+        if commit_pos < 10 {
+            score += 8
+            reason = add_reason(reason, "recent commit")
+        } else if commit_pos < 50 {
+            score += 4
+            reason = add_reason(reason, "recent commit")
+        } else {
+            score += 1
+            reason = add_reason(reason, "older commit")
+        }
+    }
+    (score, reason)
+}
+
+priv fn path_key(f: iv.model.Fact) -> str {
+    if f.receipt.kind == "commit" {
+        return "git"
+    }
+    f.receipt.path.clone()
+}
+
+priv fn cmp_u64(a: u64, b: u64) -> Ordering {
+    if a < b {
+        return Ordering.Less
+    }
+    if a > b {
+        return Ordering.Greater
+    }
+    Ordering.Equal
+}
+
+priv fn fact_cmp(a: iv.model.Fact, b: iv.model.Fact) -> Ordering {
+    let c = cmp_u64(b.score, a.score)
+    if !(c is .Equal) {
+        return c
+    }
+    let c2 = std.text.cmp(path_key(a), path_key(b))
+    if !(c2 is .Equal) {
+        return c2
+    }
+    let c3 = cmp_u64(a.receipt.line_start, b.receipt.line_start)
+    if !(c3 is .Equal) {
+        return c3
+    }
+    let c4 = std.text.cmp(a.text, b.text)
+    if !(c4 is .Equal) {
+        return c4
+    }
+    let c5 = std.text.cmp(a.kind, b.kind)
+    if !(c5 is .Equal) {
+        return c5
+    }
+    std.text.cmp(a.receipt.reference, b.receipt.reference)
+}
+
+priv fn rank_with(c: iv.collect.Collected, ctx: TaskContext) -> Ranked {
+    let asm = assemble(c, ctx)
+    let scored: Vec<iv.model.Fact> = []
+    let commit_pos: u64 = 0
+    for cand in move asm.candidates {
+        let scored_one = score_one(ctx, cand, commit_pos)
+        if cand.kind == "commit" {
+            commit_pos += 1
+        }
+        scored.push(iv.model.Fact {
+            id: "",
+            kind: cand.kind.clone(),
+            text: cand.text.clone(),
+            receipt: cand.receipt.clone(),
+            score: scored_one.0,
+            reason: scored_one.1,
+            tokens: 0,
+            included: false,
+            omitted_reason: "",
+        })
+    }
+    scored.sort_by { (a: iv.model.Fact, b: iv.model.Fact) -> Ordering => fact_cmp(a, b) }
+    let seen: Vec<str> = []
+    let out: Vec<iv.model.Fact> = []
+    for i in 0..scored.len() {
+        let f = scored[i].clone()
+        let norm = iv.textutil.ascii_lower(iv.textutil.collapse_ws(f.text))
+        let fresh = !seen.contains(norm.clone())
+        if fresh {
+            seen.push(move norm)
+        }
+        let omitted = if !fresh {
+            "duplicate"
+        } else if f.score == 0 {
+            "excluded_unnecessary"
+        } else {
+            ""
+        }
+        out.push(iv.model.Fact {
+            id: "F${iv.textutil.pad4(i + 1)}",
+            omitted_reason: omitted,
+            ..f
+        })
+    }
+    Ranked {
+        ctx: ctx.clone(),
+        facts: out,
+        dropped_receipt: asm.dropped_receipt,
+        dropped_empty: asm.dropped_empty,
+    }
+}
+
+pub fn rank(c: iv.collect.Collected, task_id: str) -> Ranked {
+    let ctx = context(c, task_id)
+    rank_with(c, ctx)
+}
+
+pub fn rank_question(c: iv.collect.Collected, question: str) -> Ranked {
+    let ctx = question_context(question)
+    rank_with(c, ctx)
+}
+
+pub fn fact_block(f: iv.model.Fact) -> str {
+    let reason = iv.textutil.limit(f.reason, 90)
+    let head = if reason.is_empty() {
+        "### ${f.id} · ${f.kind} · score ${f.score}"
+    } else {
+        "### ${f.id} · ${f.kind} · score ${f.score} · $reason"
+    }
+    "$head\n${f.text}\nreceipt: ${f.receipt.reference}\n"
+}
+
+pub fn estimate_tokens(bytes: u64) -> u64 {
+    if bytes == 0 {
+        return 0
+    }
+    (bytes - 1) / 4 + 1
+}
+
+pub fn shown_title(title: str) -> str {
+    iv.model.excerpt(title, 200)
+}
