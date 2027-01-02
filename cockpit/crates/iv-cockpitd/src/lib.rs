@@ -213,6 +213,10 @@ async fn security_headers(req: axum::extract::Request, next: middleware::Next) -
     res
 }
 
+pub fn origin_allowed(origin: &str, port: u16) -> bool {
+    origin == format!("http://127.0.0.1:{port}") || origin == format!("http://localhost:{port}")
+}
+
 async fn origin_check(
     State(state): State<Arc<AppState>>,
     req: axum::extract::Request,
@@ -220,10 +224,7 @@ async fn origin_check(
 ) -> Response {
     if let Some(origin) = req.headers().get("origin") {
         let origin = origin.to_str().unwrap_or("");
-        let port = state.port;
-        let allowed = origin == format!("http://127.0.0.1:{port}")
-            || origin == format!("http://localhost:{port}");
-        if !allowed {
+        if !origin_allowed(origin, state.port) {
             return (StatusCode::FORBIDDEN, "bad origin").into_response();
         }
     }
@@ -1758,7 +1759,16 @@ fn slug(s: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::is_loopback_bind;
+    use super::{is_loopback_bind, origin_allowed};
+    #[test]
+    fn origin_pinned_to_daemon_port() {
+        assert!(origin_allowed("http://127.0.0.1:8787", 8787));
+        assert!(origin_allowed("http://localhost:8787", 8787));
+        assert!(!origin_allowed("http://127.0.0.1:9999", 8787));
+        assert!(!origin_allowed("http://localhost:9999", 8787));
+        assert!(!origin_allowed("https://example.com", 8787));
+        assert!(!origin_allowed("http://127.0.0.1:8787.evil", 8787));
+    }
     #[test]
     fn loopback_allowed() {
         assert!(is_loopback_bind("127.0.0.1"));

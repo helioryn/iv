@@ -23,6 +23,15 @@ pub fn shutdown_signal() -> Option<i32> {
     }
 }
 
+/// Start the same graceful shutdown that a termination signal starts.
+pub fn request_shutdown() {
+    #[cfg(unix)]
+    let sig = libc::SIGTERM;
+    #[cfg(not(unix))]
+    let sig = 15;
+    let _ = SHUTDOWN.compare_exchange(0, sig, Ordering::SeqCst, Ordering::SeqCst);
+}
+
 #[cfg(unix)]
 extern "C" fn on_signal(sig: libc::c_int) {
     SHUTDOWN.store(sig, Ordering::SeqCst);

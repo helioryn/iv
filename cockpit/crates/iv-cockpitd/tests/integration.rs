@@ -52,6 +52,75 @@ fn start_daemon(home: &std::path::Path, port: u16) -> (Child, String) {
     (child, token)
 }
 
+#[test]
+fn origin_and_csp_are_enforced() {
+    let tmp = tempfile::tempdir().unwrap();
+    let port = free_port();
+    let (mut child, token) = start_daemon(tmp.path(), port);
+    let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    stream
+        .write_all(
+            format!(
+                "GET /api/health HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: https://evil.example\r\nX-Cockpit-Token: {}\r\nConnection: close\r\n\r\n",
+                token.trim()
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+    let mut resp = String::new();
+    use std::io::Read;
+    stream.read_to_string(&mut resp).unwrap();
+    assert!(
+        resp.contains("403"),
+        "expected bad origin 403, got: {}",
+        resp
+    );
+
+    let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    stream
+        .write_all(
+            format!(
+                "GET /api/health HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: http://127.0.0.1:{port}\r\nX-Cockpit-Token: {}\r\nConnection: close\r\n\r\n",
+                token.trim()
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+    let mut resp = String::new();
+    stream.read_to_string(&mut resp).unwrap();
+    assert!(
+        resp.contains("200"),
+        "expected matching origin 200, got: {}",
+        resp
+    );
+    assert!(
+        resp.to_ascii_lowercase()
+            .contains("content-security-policy:"),
+        "expected CSP header, got: {}",
+        resp
+    );
+
+    let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    stream
+        .write_all(
+            format!(
+                "GET /api/health HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: http://127.0.0.1:9\r\nX-Cockpit-Token: {}\r\nConnection: close\r\n\r\n",
+                token.trim()
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+    let mut resp = String::new();
+    stream.read_to_string(&mut resp).unwrap();
+    assert!(
+        resp.contains("403"),
+        "expected other loopback port origin 403, got: {}",
+        resp
+    );
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 fn http_json(port: u16, token: &str, method: &str, path: &str, body: Option<&str>) -> String {
     let mut stream = std::net::TcpStream::connect(format!("127.0.0.1:{}", port)).unwrap();
     let payload = body.unwrap_or("");

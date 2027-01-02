@@ -37,6 +37,10 @@ fn script(path: &Path, body: &str) {
 
 impl Daemon {
     fn start(root: &Path, harness: &str) -> Self {
+        Self::start_with(root, harness, false)
+    }
+
+    fn start_with(root: &Path, harness: &str, watch_stdin: bool) -> Self {
         let wt = root.join("wt");
         let bin = root.join("bin");
         let ui = root.join("ui");
@@ -67,7 +71,12 @@ echo PACK > "$out/context-pack.md"; echo '{}' > "$out/context-pack.json""#,
             .local_addr()
             .unwrap()
             .port();
-        let mut child = Command::new(env!("CARGO_BIN_EXE_iv-cockpitd"))
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_iv-cockpitd"));
+        if watch_stdin {
+            cmd.env("IV_COCKPITD_EXIT_ON_STDIN_CLOSE", "1")
+                .stdin(Stdio::piped());
+        }
+        let mut child = cmd
             .arg("--iv-home")
             .arg(&home)
             .args(["--port", &port.to_string()])
@@ -581,4 +590,19 @@ fn institution_routes_require_token_and_own_origin() {
     }
     let q = format!("/api/live/events?token={}", d.token);
     assert_eq!(d.request("GET", &q, "", "").0, 401);
+}
+
+#[test]
+fn closing_stdin_shuts_the_daemon_down_gracefully() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let t = tempfile::tempdir().unwrap();
+    let pidfile = t.path().join("pid");
+    let mut d = Daemon::start_with(t.path(), &with_child(&pidfile, "wait"), true);
+    let sid = d.run();
+    d.wait_for("working");
+    let child = read_pid(&pidfile);
+    drop(d.child.stdin.take());
+    assert!(d.child.wait().unwrap().success());
+    wait_gone(child);
+    assert_eq!(d.status(&sid), "stopped");
 }
