@@ -438,3 +438,166 @@ fn nested_blocks_are_masked_in_linear_time() {
     assert!(out.ends_with("next: fine\n"));
     assert_eq!(out.lines().count(), raw.lines().count());
 }
+
+#[test]
+fn later_key_on_the_same_line_extends_the_block() {
+    let raw = "xx token: | **password:** |\n a\n hunter2value\nnext: fine\n";
+    let out = iv::sanitize::mask_multiline_secrets(raw);
+    assert!(!out.contains("hunter2value"), "{out}");
+    assert!(out.ends_with("next: fine\n"));
+
+    let mut long = "token: | ".repeat(20000);
+    long.push_str("\n  body\nnext: fine\n");
+    let out = iv::sanitize::mask_multiline_secrets(&long);
+    assert!(!out.contains("body"));
+}
+
+#[test]
+fn unterminated_pem_masks_the_rest_of_the_file() {
+    let cases = [
+        "-----BEGIN RSA PRIVATE KEY-----\n> MIIEowIBAAKCAQEA\nThis is ordinary prose.\n",
+        "-----BEGIN RSA PRIVATE KEY-----\n# MIIEowIBAAKCAQEA\nThis is ordinary prose.\n",
+        "-----BEGIN RSA PRIVATE KEY-----\n// MIIEowIBAAKCAQEA\nThis is ordinary prose.\n",
+        "-----BEGIN RSA PRIVATE KEY-----\n...\nMIIEowIBAAKCAQEA\nThis is ordinary prose.\n",
+        "-----BEGIN RSA PRIVATE KEY-----\nMIIE owIB AAKA CQEA\nThis is ordinary prose.\n",
+    ];
+    for raw in cases {
+        let out = iv::sanitize::mask_multiline_secrets(raw);
+        assert!(!out.contains("MIIE"), "{raw} -> {out}");
+        assert!(!out.contains("ordinary prose"), "{raw} -> {out}");
+        assert_eq!(out.lines().count(), raw.lines().count());
+        let scrubbed = scrub(raw);
+        assert!(!scrubbed.contains("MIIE"), "{raw} -> {scrubbed}");
+        assert!(!scrubbed.contains("ordinary prose"), "{raw} -> {scrubbed}");
+    }
+}
+
+#[test]
+fn quoted_multiline_keys_stay_masked() {
+    let raw = "\"password\": |\n  hunter2value\nnext: fine\n";
+    let out = iv::sanitize::mask_multiline_secrets(raw);
+    assert!(!out.contains("hunter2value"), "{out}");
+    assert!(out.ends_with("next: fine\n"), "{out}");
+}
+
+fn streamed(raw: &str) -> String {
+    let mut t = iv::sanitize::RedactedTail::new(4096);
+    for chunk in raw.as_bytes().chunks(997) {
+        t.push(chunk);
+    }
+    t.finish()
+}
+
+#[test]
+fn redacted_tail_masks_secrets_across_chunks() {
+    let body = "MIIEowIBAAKCAQEAkeymaterialkeymaterial\n".repeat(1500);
+    for head in [
+        "-----BEGIN RSA PRIVATE KEY-----",
+        "x\u{1}BEGIN PRIVATE KEY",
+        "-----BEGIN PRI\u{7f}VATE KEY-----",
+    ] {
+        let end = if head.contains("RSA") {
+            "END RSA PRIVATE KEY"
+        } else {
+            "END PRIVATE KEY"
+        };
+        let out = streamed(&format!("{head}\n{body}-----{end}-----\nafter\n"));
+        assert!(!out.contains("keymaterial"), "head={head:?} out={out}");
+        assert!(out.ends_with("after\n"), "head={head:?} out={out}");
+        assert!(!streamed(&format!("{head}\n{body}")).contains("keymaterial"));
+    }
+    let yaml = format!("password: |\n{}\nafter\n", "  hunter2value\n".repeat(4000));
+    let out = streamed(&yaml);
+    assert!(!out.contains("hunter2value"), "{out}");
+    assert!(out.ends_with("after\n"));
+    let gap = format!(
+        "{}password: |\n\n\n  hunter2value\nafter\n",
+        "line of text\n".repeat(1300)
+    );
+    assert!(!streamed(&gap).contains("hunter2value"));
+    let words = format!(
+        "xbegin private key\n{}end private key\n",
+        "plain words here\n".repeat(2000)
+    );
+    assert!(streamed(&words).ends_with("end private key\n"));
+}
+
+#[test]
+fn redacted_tail_strips_terminal_colors() {
+    assert_eq!(
+        streamed("\u{1b}[91m\u{1b}[1mError:\u{1b}[0m bad\n").trim(),
+        "Error: bad"
+    );
+    let out = streamed("x\u{1b}[1mBEGIN PRIVATE KEY\u{1b}[0m\nMIIEkeymaterial\nEND PRIVATE KEY\n");
+    assert!(!out.contains("keymaterial"), "ansi-pem {out}");
+    let split = streamed("pass\u{1b}[31mword=hunter2value\u{1b}[0m\n");
+    assert!(!split.contains("hunter2value"), "{split}");
+    assert!(!split.contains("pass word"), "{split}");
+}
+
+#[test]
+fn redacted_tail_keeps_nested_pem_closed_when_shrinking() {
+    let nested = format!(
+        "password: |\n{}\n-----BEGIN RSA PRIVATE KEY-----\n{}\n",
+        "  hunter2value\n".repeat(80),
+        "MIIEowIBAAKCAQEAkeymaterialkeymaterial\n".repeat(400)
+    );
+    let out = streamed(&nested);
+    assert!(!out.contains("keymaterial"), "{out}");
+    assert!(!out.contains("hunter2value"), "{out}");
+}
+
+#[test]
+fn block_and_bold_keys_on_one_line_do_not_panic() {
+    for raw in [
+        "token: | **token:** |\n",
+        "token: | **token:** |\n  secretvalue\nnext: fine\n",
+        "xx token: | **password:** |\n a\n hunter2value\nnext: fine\n",
+    ] {
+        let out = iv::sanitize::mask_multiline_secrets(raw);
+        assert!(!out.contains("secretvalue"), "{out}");
+        assert!(!out.contains("hunter2value"), "{out}");
+    }
+}
+
+#[test]
+fn overlapping_keys_never_panic() {
+    let keys = ["token", "password", "secret", "api_key"];
+    let mut state = 0xC0FFEE_u64;
+    let mut next = || {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+        state
+    };
+    for _ in 0..400 {
+        let mut raw = String::new();
+        let lines = 1 + (next() % 6) as usize;
+        for _ in 0..lines {
+            let parts = 1 + (next() % 4) as usize;
+            for p in 0..parts {
+                if p > 0 {
+                    raw.push(' ');
+                }
+                let key = keys[(next() as usize) % keys.len()];
+                if next() % 2 == 0 {
+                    raw.push_str("**");
+                    raw.push_str(key);
+                    raw.push_str(":**");
+                } else {
+                    raw.push_str(key);
+                    raw.push(':');
+                }
+                match next() % 3 {
+                    0 => raw.push_str(" |"),
+                    1 => raw.push_str(" value"),
+                    _ => raw.push_str(" |"),
+                }
+            }
+            raw.push('\n');
+            if next() % 2 == 0 {
+                raw.push_str("  bodyvalue\n");
+            }
+        }
+        let masked = std::panic::catch_unwind(|| iv::sanitize::mask_multiline_secrets(&raw));
+        assert!(masked.is_ok(), "panic on {raw:?}");
+    }
+}

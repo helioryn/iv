@@ -502,7 +502,7 @@ fn long_stderr_does_not_leak_a_cut_private_key() {
     let t = tempfile::tempdir().unwrap();
     let d = Daemon::start(
         t.path(),
-        "echo '-----BEGIN RSA PRIVATE KEY-----' >&2
+        "printf 'x\\001BEGIN RSA PRIVATE KEY-----\\n' >&2
 i=0
 while [ $i -lt 400 ]; do echo 'MIIEowIBAAKCAQEAkeymaterialkeymaterial' >&2; i=$((i+1)); done
 echo '-----END RSA PRIVATE KEY-----' >&2

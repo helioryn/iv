@@ -15,6 +15,7 @@ export function parseSse(buffer: string): { events: string[]; rest: string } {
 
 const RETRY_MIN = 500;
 const RETRY_MAX = 10000;
+const STABLE_AFTER = 5000;
 
 function seqOf(data: string): number | undefined {
   try {
@@ -63,19 +64,19 @@ export function streamEvents(url: string, token: string, onEvent: (data: string)
         if (res.status === 401 || res.status === 403 || res.status === 404) return;
         if (res.ok && res.body) {
           const opened = Date.now();
-          const reader = res.body.getReader();
-          const decoder = new TextDecoder();
-          let buffer = "";
-          for (;;) {
-            const { done, value } = await reader.read();
-            if (done) {
-              if (Date.now() - opened > RETRY_MAX) delay = RETRY_MIN;
-              break;
+          try {
+            const reader = res.body.getReader();
+            const decoder = new TextDecoder();
+            let buffer = "";
+            for (;;) {
+              const { done, value } = await reader.read();
+              if (done) break;
+              const parsed = parseSse(buffer + decoder.decode(value, { stream: true }));
+              buffer = parsed.rest;
+              parsed.events.forEach(deliver);
             }
-            delay = RETRY_MIN;
-            const parsed = parseSse(buffer + decoder.decode(value, { stream: true }));
-            buffer = parsed.rest;
-            parsed.events.forEach(deliver);
+          } finally {
+            if (Date.now() - opened >= STABLE_AFTER) delay = RETRY_MIN;
           }
         }
       } catch {

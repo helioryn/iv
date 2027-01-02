@@ -505,7 +505,8 @@ All emitted text (fact excerpts, reasons, notes, status details, JSON) is scrubb
   `sk-`, `re_`, `Bearer …`; `re_` requires a token-like tail (≥16 chars, or ≥8 chars including a
   digit) so identifiers like `re_export` are preserved;
 - PEM private-key blocks (`BEGIN [RSA|EC|OPENSSH|ENCRYPTED] PRIVATE KEY`) are redacted through the
-  matching `END ... PRIVATE KEY` line (header + base64 body), not just the header;
+  matching `END ... PRIVATE KEY` line (header + base64 body), not just the header; without an end
+  marker the redaction covers the rest of the text;
 - sensitive key/value assignments, matched case-insensitively on the key (`=` or `:` forms, quoted
   or unquoted keys): `password`/`passwd`, `*token*` (excluding plural/counter keys such as
   `tokens`, `estimated_tokens`, `token_count`, `*_budget`, `*_limit`, `*_usage`), `*secret*`,

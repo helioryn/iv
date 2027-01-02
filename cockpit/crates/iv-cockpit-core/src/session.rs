@@ -4,7 +4,7 @@ use crate::drip::{infuse_prompt, record_for, ThreadDrip};
 use crate::worktree::WorktreeLock;
 use crate::EventLog;
 use anyhow::{bail, Context, Result};
-use iv_adapter::control::SessionControl;
+use iv_adapter::control::{SessionControl, StderrSink};
 use iv_adapter::process::{pid_alive, pid_start, shutdown_signal};
 use iv_adapter::{Adapter, EventType, NormalizedEvent, PermissionMode};
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
@@ -149,6 +149,18 @@ pub fn end_stale_sessions(conn: &Connection) -> Result<usize> {
         }
     }
     Ok(ended)
+}
+
+struct RedactedStderr(iv::sanitize::RedactedTail);
+
+impl StderrSink for RedactedStderr {
+    fn push(&mut self, bytes: &[u8]) {
+        self.0.push(bytes);
+    }
+
+    fn finish(self: Box<Self>) -> String {
+        self.0.finish()
+    }
 }
 
 /// A bounded, redacted tail of harness stderr.
@@ -296,6 +308,9 @@ impl Session {
         };
 
         let (control, rx) = SessionControl::new();
+        control.set_stderr_sink(Box::new(RedactedStderr(iv::sanitize::RedactedTail::new(
+            4096,
+        ))));
         let mut count = 0;
         let result = std::thread::scope(|scope| {
             let ctl = control.clone();
