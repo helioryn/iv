@@ -570,7 +570,9 @@ fn institution_routes_require_token_and_own_origin() {
         ("POST", "/api/records/rebuild"),
         ("GET", "/api/gh/preflight"),
     ] {
-        assert_eq!(d.request(method, path, "", "{}").0, 401, "{method} {path}");
+        // Unauthenticated checks can be rejected before a request body is read;
+        // send an empty body so the early response cannot race a TCP reset.
+        assert_eq!(d.request(method, path, "", "").0, 401, "{method} {path}");
         let mut s = TcpStream::connect(("127.0.0.1", d.port)).unwrap();
         write!(s, "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: http://127.0.0.1:1\r\nAuthorization: Bearer {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", d.token).unwrap();
         let mut out = String::new();
