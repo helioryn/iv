@@ -11,6 +11,27 @@ const sse = (...seqs: number[]) => ({
   body: new Response(seqs.map((seq) => `data: ${JSON.stringify({ seq })}\n\n`).join("")).body,
 });
 
+it("dedupes keyed streams across reconnects", async () => {
+  vi.useFakeTimers();
+  const frames = (...f: object[]) => ({
+    ok: true,
+    status: 200,
+    body: new Response(f.map((x) => `data: ${JSON.stringify(x)}\n\n`).join("")).body,
+  });
+  const a = { seq: 5, ts: "a" };
+  const b = { seq: 1, ts: "b" };
+  (globalThis as any).fetch = vi
+    .fn()
+    .mockResolvedValueOnce(frames(a, b))
+    .mockResolvedValueOnce(frames(a, b, { seq: 2, ts: "c" }))
+    .mockResolvedValue({ ok: false, status: 401 });
+  const seen: string[] = [];
+  const close = streamEvents("/live", "tok", (d) => seen.push(JSON.parse(d).ts), (d) => d);
+  await vi.advanceTimersByTimeAsync(600);
+  expect(seen).toEqual(["a", "b", "c"]);
+  close();
+});
+
 it("reconnects with backoff and does not repeat events", async () => {
   vi.useFakeTimers();
   const fetchMock = vi

@@ -491,6 +491,126 @@ impl WorktreeManager {
         }
     }
 
+    pub fn head_sha(wt: &Path) -> Result<String> {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(wt)
+            .arg("rev-parse")
+            .arg("HEAD")
+            .output()?;
+        if !out.status.success() {
+            bail!(
+                "git rev-parse HEAD failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    }
+
+    /// Isolated detached checkout for independent review. Files are marked read-only.
+    pub fn create_readonly_checkout(repo: &Path, dest: &Path, sha: &str) -> Result<()> {
+        if dest.exists() {
+            Self::restore_writable_checkout(dest)?;
+            Self::remove(repo, dest, true)?;
+        }
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .arg("worktree")
+            .arg("add")
+            .arg("--detach")
+            .arg(dest)
+            .arg(sha)
+            .output()?;
+        if !out.status.success() {
+            bail!(
+                "git worktree add --detach failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        make_tree_readonly(dest)?;
+        Ok(())
+    }
+
+    pub fn is_readonly_checkout(path: &Path) -> bool {
+        let probe = path.join("README.md");
+        if probe.exists() {
+            return probe
+                .metadata()
+                .map(|m| m.permissions().readonly())
+                .unwrap_or(false);
+        }
+        path.metadata()
+            .map(|m| m.permissions().readonly())
+            .unwrap_or(false)
+    }
+
+    /// Explicit merge only. Never passes `--auto`. Caller must already have passed the review gate.
+    pub fn merge_pr(wt: &Path, match_head: Option<&str>) -> Result<String> {
+        let pf = Self::gh_preflight();
+        if !pf.available {
+            bail!("gh not available: {}", pf.error.unwrap_or_default());
+        }
+        if !pf.authenticated {
+            bail!("gh not authenticated: {}", pf.error.unwrap_or_default());
+        }
+        refuse_iv_commits(wt, &Self::default_branch(wt)?)?;
+        let mut cmd = Command::new("gh");
+        cmd.arg("pr").arg("merge").arg("--merge").current_dir(wt);
+        if let Some(sha) = match_head {
+            if !sha.is_empty() {
+                cmd.arg("--match-head-commit").arg(sha);
+            }
+        }
+        let out = cmd.output()?;
+        if !out.status.success() {
+            bail!(
+                "gh pr merge failed: {}",
+                iv_adapter::redact_text(&String::from_utf8_lossy(&out.stderr))
+            );
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    }
+
+    /// Restore write permission on a review checkout without following symlinks.
+    pub fn restore_writable_checkout(root: &Path) -> Result<()> {
+        set_tree_mode(root, false)
+    }
+
+    /// Read GitHub check rollup for the current branch PR. Never trusts a client-supplied status.
+    /// `expected_sha` must match `headRefOid`; otherwise the status is `unknown`.
+    pub fn pr_checks_status(wt: &Path, expected_sha: &str) -> Result<String> {
+        let pf = Self::gh_preflight();
+        if !pf.available {
+            bail!("gh not available: {}", pf.error.unwrap_or_default());
+        }
+        if !pf.authenticated {
+            bail!("gh not authenticated: {}", pf.error.unwrap_or_default());
+        }
+        let out = Command::new("gh")
+            .args(["pr", "view", "--json", "statusCheckRollup,headRefOid"])
+            .current_dir(wt)
+            .output()?;
+        if !out.status.success() {
+            bail!(
+                "gh pr view failed: {}",
+                iv_adapter::redact_text(&String::from_utf8_lossy(&out.stderr))
+            );
+        }
+        let parsed: serde_json::Value = serde_json::from_slice(&out.stdout)?;
+        let oid = parsed
+            .get("headRefOid")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if expected_sha.is_empty() || oid != expected_sha {
+            return Ok("unknown".into());
+        }
+        Ok(classify_check_rollup(parsed.get("statusCheckRollup")))
+    }
+
     pub fn create_pr(wt: &Path, title: &str, body: &str) -> Result<String> {
         Self::create_pr_on(wt, title, body, None)
     }
@@ -582,6 +702,88 @@ fn reject_unsafe_push_ref(spec: &str, cur_branch: &str, default_branch: &str) ->
         bail!("refusing to push a branch other than the current thread branch");
     }
     Ok(())
+}
+
+fn make_tree_readonly(root: &Path) -> Result<()> {
+    set_tree_mode(root, true)
+}
+
+fn set_tree_mode(root: &Path, readonly: bool) -> Result<()> {
+    fn walk(path: &Path, readonly: bool) -> Result<()> {
+        let meta = std::fs::symlink_metadata(path)?;
+        if meta.file_type().is_symlink() {
+            return Ok(());
+        }
+        if meta.is_dir() {
+            for entry in std::fs::read_dir(path)? {
+                let entry = entry?;
+                let p = entry.path();
+                if p.file_name().and_then(|n| n.to_str()) == Some(".git") {
+                    continue;
+                }
+                walk(&p, readonly)?;
+            }
+        }
+        let mut perms = meta.permissions();
+        perms.set_readonly(readonly);
+        std::fs::set_permissions(path, perms)?;
+        Ok(())
+    }
+    walk(root, readonly)
+}
+
+fn classify_check_rollup(rollup: Option<&serde_json::Value>) -> String {
+    let Some(serde_json::Value::Array(items)) = rollup else {
+        return "unknown".into();
+    };
+    if items.is_empty() {
+        return "unknown".into();
+    }
+    let mut pending = false;
+    for item in items {
+        let conclusion = item
+            .get("conclusion")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_ascii_uppercase();
+        let status = item
+            .get("status")
+            .and_then(|v| v.as_str())
+            .or_else(|| item.get("state").and_then(|v| v.as_str()))
+            .unwrap_or("")
+            .to_ascii_uppercase();
+        if matches!(
+            conclusion.as_str(),
+            "FAILURE" | "CANCELLED" | "TIMED_OUT" | "ACTION_REQUIRED" | "STARTUP_FAILURE"
+        ) || matches!(status.as_str(), "FAILURE" | "ERROR" | "FAILED")
+        {
+            return "fail".into();
+        }
+        if conclusion.is_empty()
+            && !matches!(
+                status.as_str(),
+                "SUCCESS" | "COMPLETED" | "NEUTRAL" | "SKIPPED"
+            )
+        {
+            pending = true;
+        }
+        if matches!(
+            status.as_str(),
+            "PENDING" | "QUEUED" | "IN_PROGRESS" | "WAITING" | "REQUESTED"
+        ) {
+            pending = true;
+        }
+        if !conclusion.is_empty()
+            && !matches!(conclusion.as_str(), "SUCCESS" | "NEUTRAL" | "SKIPPED")
+        {
+            pending = true;
+        }
+    }
+    if pending {
+        "pending".into()
+    } else {
+        "green".into()
+    }
 }
 
 fn configured_remote(wt: &Path, remote: &str) -> Result<bool> {

@@ -30,12 +30,25 @@ function seqOf(data: string): number | undefined {
  * Stream server-sent events with the token in a header. Reconnects with backoff and skips events
  * already delivered. Returns a function that closes the stream.
  */
-export function streamEvents(url: string, token: string, onEvent: (data: string) => void): () => void {
+export function streamEvents(
+  url: string,
+  token: string,
+  onEvent: (data: string) => void,
+  keyOf?: (data: string) => string
+): () => void {
   const controller = new AbortController();
   const { signal } = controller;
   let lastSeq = -Infinity;
+  const seen = new Set<string>();
   const deliver = (data: string) => {
     if (signal.aborted) return;
+    if (keyOf) {
+      const key = keyOf(data);
+      if (seen.has(key)) return;
+      seen.add(key);
+      onEvent(data);
+      return;
+    }
     const seq = seqOf(data);
     if (seq !== undefined) {
       if (seq <= lastSeq) return;

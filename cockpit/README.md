@@ -1,12 +1,14 @@
-# IV cockpit (Phase 3 slices 1–2)
+# IV cockpit (Phase 3 slices 1–5)
 
-Local-first Rust workspace: daemon (`iv-cockpitd`), CLI (`iv-cockpit`), core, adapter contract and OpenCode adapter, plus a loopback-only web UI.
+Local-first Rust workspace: daemon (`iv-cockpitd`), CLI (`iv-cockpit`), core, adapter contract and harness adapters, plus a loopback-only web UI.
+
+P3-S5 adds the institution layer: roster roles, markdown-canonical `work/` records with a SQLite projection, task/decision/approval flows, independent review gate, receipts/replay, and the live **IV / The Drip** bloodstream view driven by real daemon events.
 
 ## Crates
 
 - `iv-adapter` — adapter contract + normalized events + permission hook
 - `iv-adapter-opencode` — OpenCode subprocess adapter
-- `iv-cockpit-core` — SQLite schema/migrations, projects, threads, event log, policy, worktree manager
+- `iv-cockpit-core` — SQLite schema/migrations, projects, threads, event log, policy, worktree manager, roster roles, markdown records, review gate, receipts/replay
 - `iv-cockpitd` — daemon (Unix socket + loopback HTTP API/UI)
 - `iv-cockpit-cli` — `iv-cockpit` CLI
 
@@ -91,6 +93,15 @@ npm run test
 ```
 
 No TCP listener beyond loopback; no external assets/CDN in the UI bundle.
+
+
+## P3-S5 institution layer
+
+- Roles: `master`, `chief`, `engineer`, `reviewer`, `webmaster`, `uiux`, `radar`. Reviewer and radar are read-only.
+- Canonical records stay in `work/{ledger.md,decisions.md,tasks/,features/,knowledge/}`. SQLite stores operational state and a rebuildable projection.
+- Merge stays an explicit confirmed action. The daemon blocks merge until an independent `approve` or `approve_with_notes` exists for the current `head_sha` and checks are green. There is no auto-merge path.
+- Live view reads `/api/live` and SSE `/api/live/events`; empty state is shown when no events exist.
+
 
 ## Permission modes and adapters
 

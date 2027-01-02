@@ -12,6 +12,10 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
         include_str!("../../../migrations/0002_policy_approval.sql"),
     ),
     (
+        "0003_institution",
+        include_str!("../../../migrations/0003_institution.sql"),
+    ),
+    (
         "0004_session_owner",
         include_str!("../../../migrations/0004_session_owner.sql"),
     ),
@@ -64,6 +68,7 @@ impl Database {
                 )?;
             }
         }
+        crate::roles::seed_roles(&self.conn)?;
         Ok(())
     }
 }

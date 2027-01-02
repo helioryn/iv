@@ -1,4 +1,5 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
+import "./drip.css";
 import { RunPrompt, eventSummary } from "./RunPrompt";
 import { streamEvents } from "./stream";
 
@@ -17,7 +18,8 @@ type EventItem = {
   type?: string;
   actor?: string;
   ts?: string;
-  payload?: any;
+  payload?: unknown;
+  receipt_refs?: string[];
   session_id?: string | null;
 };
 
@@ -31,6 +33,68 @@ type WorktreeStatus = {
   unstaged: FileChange[];
   untracked: string[];
   clean: boolean;
+};
+
+type RosterCell = {
+  role: string;
+  actor?: string | null;
+  thread_id?: string | null;
+  session_id?: string | null;
+  status: string;
+};
+
+type TaskRecord = {
+  id: string;
+  title: string;
+  status: string;
+  owner_role?: string | null;
+  risk_tier?: string | null;
+};
+
+type DecisionRecord = {
+  id: string;
+  scope?: string | null;
+  text: string;
+  source_ref?: string | null;
+};
+
+type ApprovalRecord = {
+  id: string;
+  action: string;
+  status: string;
+  risk_tier: string;
+};
+
+type ReceiptRecord = {
+  id: string;
+  kind: string;
+  reference: string;
+};
+
+type ReplayFrame = {
+  seq: number;
+  ts: string;
+  event_type: string;
+  actor: string;
+  payload?: unknown;
+  receipt_refs?: string[];
+};
+
+type LiveSnapshot = {
+  roster: RosterCell[];
+  bag_level: number;
+  drip_rate: number;
+  infusions: ReplayFrame[];
+  tasks: TaskRecord[];
+  events_total: number;
+};
+
+type MergeReadiness = {
+  ready: boolean;
+  review_ok: boolean;
+  checks_green: boolean;
+  head_sha: string;
+  reasons: string[];
 };
 
 declare global {
@@ -80,6 +144,15 @@ function isSessionStart(payload: unknown): boolean {
   }
 }
 
+function isChecksRefresh(payload: unknown): boolean {
+  try {
+    const value = typeof payload === "string" ? JSON.parse(payload) : payload;
+    return (value as any)?.checks_status !== undefined;
+  } catch {
+    return false;
+  }
+}
+
 export function App() {
   const [threads, setThreads] = useState<Thread[]>([]);
   const [selected, setSelected] = useState<string | null>(null);
@@ -101,9 +174,41 @@ export function App() {
   const [prBody, setPrBody] = useState("");
   const [actionResult, setActionResult] = useState<string | null>(null);
 
+  const [live, setLive] = useState<LiveSnapshot | null>(null);
+  const [tasks, setTasks] = useState<TaskRecord[]>([]);
+  const [decisions, setDecisions] = useState<DecisionRecord[]>([]);
+  const [approvals, setApprovals] = useState<ApprovalRecord[]>([]);
+  const [receipts, setReceipts] = useState<ReceiptRecord[]>([]);
+  const [replay, setReplay] = useState<ReplayFrame[]>([]);
+  const [readiness, setReadiness] = useState<MergeReadiness | null>(null);
+  const [taskTitle, setTaskTitle] = useState("");
+  const [decisionTitle, setDecisionTitle] = useState("");
+  const [reviewActor, setReviewActor] = useState("reviewer");
+  const [reviewSha, setReviewSha] = useState("");
+  const [reviewVerdict, setReviewVerdict] = useState("approve");
+  const [uiError, setUiError] = useState<string | null>(null);
+
   async function loadThreads() {
     const data = await apiFetch("/threads");
-    setThreads(data.threads || []);
+    setThreads((data.threads || []).filter((t: Thread) => t.title !== "institution"));
+  }
+
+  async function loadLive() {
+    const data = await apiFetch("/live");
+    if (data.ok && data.live) setLive(data.live);
+  }
+
+  async function loadInstitution() {
+    const [t, d, a, r] = await Promise.all([
+      apiFetch("/tasks"),
+      apiFetch("/decisions"),
+      apiFetch("/approvals"),
+      apiFetch("/receipts"),
+    ]);
+    setTasks(t.tasks || []);
+    setDecisions(d.decisions || []);
+    setApprovals(a.approvals || []);
+    setReceipts(r.receipts || []);
   }
 
   async function loadStatus(tid: string) {
@@ -118,8 +223,37 @@ export function App() {
     if (data.ok) setDiffText(data.diff || "");
   }
 
+  async function loadReplay(tid: string) {
+    const data = await apiFetch(`/threads/${tid}/replay`);
+    if (data.ok) setReplay(data.replay || []);
+  }
+
+  async function loadReadiness(tid: string) {
+    const data = await apiFetch(`/threads/${tid}/merge-readiness`);
+    if (data.ok) setReadiness(data.readiness);
+  }
+
   useEffect(() => {
     loadThreads();
+    loadLive();
+    loadInstitution();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const close = streamEvents(
+      `${API}/live/events`,
+      token(),
+      () => {
+        clearTimeout(timer);
+        timer = setTimeout(() => {
+          loadLive().catch(() => {});
+          loadInstitution().catch(() => {});
+        }, 100);
+      },
+      (data) => data
+    );
+    return () => {
+      clearTimeout(timer);
+      close();
+    };
   }, []);
 
   useEffect(() => {
@@ -143,11 +277,25 @@ export function App() {
       }, 50);
     };
     refreshRunning();
+    let refresh: ReturnType<typeof setTimeout> | undefined;
+    let gateChanged = false;
+    const refreshThread = (ev: EventItem) => {
+      // Readiness queries GitHub checks, so harness output does not trigger it.
+      if (!ev.session_id && !isChecksRefresh(ev.payload)) gateChanged = true;
+      clearTimeout(refresh);
+      refresh = setTimeout(() => {
+        loadLive().catch(() => {});
+        loadReplay(selected).catch(() => {});
+        if (gateChanged) loadReadiness(selected).catch(() => {});
+        gateChanged = false;
+      }, 100);
+    };
     const close = streamEvents(`${API}/threads/${encodeURIComponent(selected)}/events`, token(), (data) => {
       try {
         const ev = JSON.parse(data) as EventItem;
         setEvents((prev) => (ev.seq !== undefined && prev.some((x) => x.seq === ev.seq) ? prev : [...prev, ev]));
         if (ev.session_id && isSessionStart(ev.payload)) refreshRunning();
+        refreshThread(ev);
       } catch {
         /* ignore */
       }
@@ -155,6 +303,7 @@ export function App() {
     return () => {
       live = false;
       clearTimeout(timer);
+      clearTimeout(refresh);
       close();
     };
   }, [selected]);
@@ -163,15 +312,19 @@ export function App() {
     if (!selected) return;
     setStatus(null);
     setDiffText("");
+    setReplay([]);
+    setReadiness(null);
     const t = threads.find((x) => x.id === selected);
     if (t?.permission_mode) setMode(t.permission_mode);
     loadStatus(selected).catch(() => {});
     loadDiff(selected, "unstaged").catch(() => {});
+    loadReplay(selected).catch(() => {});
+    loadReadiness(selected).catch(() => {});
   }, [selected, threads]);
 
   async function createThread(e: React.FormEvent) {
     e.preventDefault();
-    await fetch(`${API}/threads`, {
+    const res = await fetch(`${API}/threads`, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
@@ -179,8 +332,15 @@ export function App() {
       },
       body: JSON.stringify({ project, title }),
     });
+    const data = await res.json();
+    if (!data.ok) {
+      setUiError(data.error || "thread create failed");
+      return;
+    }
+    setUiError(null);
     setTitle("");
     loadThreads();
+    loadLive();
   }
 
   async function stopSession(e: React.FormEvent) {
@@ -255,19 +415,116 @@ export function App() {
     setConfirmAction(null);
   }
 
+  async function createTask(e: React.FormEvent) {
+    e.preventDefault();
+    if (!project || !taskTitle) return;
+    await apiFetch("/tasks", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ project, title: taskTitle, request: taskTitle }),
+    });
+    setTaskTitle("");
+    loadInstitution();
+    loadLive();
+  }
+
+  async function createDecision(e: React.FormEvent) {
+    e.preventDefault();
+    if (!project || !decisionTitle) return;
+    await apiFetch("/decisions", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ project, title: decisionTitle, bullets: [decisionTitle] }),
+    });
+    setDecisionTitle("");
+    loadInstitution();
+  }
+
+  async function decideApproval(id: string, approve: boolean) {
+    await apiFetch(`/approvals/${id}/decide`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ approve, role: "master", approver: "master" }),
+    });
+    loadInstitution();
+  }
+
+  async function startReview() {
+    if (!selected) return;
+    const data = await apiFetch(`/threads/${selected}/review/start`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ actor: reviewActor }),
+    });
+    setActionResult(data.ok ? `review checkout ${data.checkout}` : data.error || "review start failed");
+  }
+
+  async function submitReview() {
+    if (!selected) return;
+    const data = await apiFetch(`/threads/${selected}/review`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        actor: reviewActor,
+        role: "reviewer",
+        verdict: reviewVerdict,
+        head_sha: reviewSha || readiness?.head_sha || "",
+      }),
+    });
+    setActionResult(data.ok ? `review ${data.review?.verdict}` : data.error || "review failed");
+    loadReadiness(selected);
+  }
+
+  async function requestMerge() {
+    if (!selected) return;
+    setConfirmAction("merge");
+  }
+
+  async function doMerge() {
+    if (!selected) return;
+    const data = await apiFetch(`/threads/${selected}/merge`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ confirm: true, role: "master", actor: "master" }),
+    });
+    setActionResult(data.ok ? "merged" : data.error || "merge blocked");
+    setConfirmAction(null);
+    loadReadiness(selected);
+  }
+
+  const bagFill = useMemo(() => {
+    if (!live) return 0;
+    return Math.min(100, live.bag_level * 12);
+  }, [live]);
+
   return (
-    <div className="drip-shell" style={{ display: "flex", height: "100vh", fontFamily: "sans-serif" }}>
-      <aside style={{ width: 280, borderRight: "1px solid #ccc", padding: 12, display: "flex", flexDirection: "column", gap: 12 }}>
+    <div className="drip-shell">
+      <aside className="bag">
         <h2>IV / The Drip</h2>
         <section>
           <h3>Bag</h3>
-          <p style={{ color: "#666", fontSize: 12 }}>roster cells placeholder</p>
-          <div style={{ display: "grid", gridTemplateColumns: "repeat(4, 1fr)", gap: 4 }}>
-            {Array.from({ length: 8 }).map((_, i) => (
-              <div key={i} style={{ border: "1px solid #ddd", borderRadius: 4, padding: 4, textAlign: "center", fontSize: 10 }}>
-                cell {i + 1}
+          <p className="muted">
+            bag level {live ? live.bag_level : 0} · drip rate {live ? live.drip_rate : 0}/min · events{" "}
+            {live ? live.events_total : 0}
+          </p>
+          <div className="bag-meter" data-testid="bag-level">
+            <span style={{ width: `${bagFill}%` }} />
+          </div>
+        </section>
+        <section>
+          <h3>Roster cells</h3>
+          <div data-testid="roster-cells">
+            {(live?.roster || []).map((cell) => (
+              <div
+                key={cell.role}
+                className={`cell${cell.status !== "idle" ? " active" : ""}`}
+                data-testid={`cell-${cell.role}`}
+              >
+                {cell.role}
+                <div className="muted">{cell.status}</div>
               </div>
             ))}
+            {!live?.roster?.length && <p className="muted">no roster assignments yet</p>}
           </div>
         </section>
         <section>
@@ -294,7 +551,25 @@ export function App() {
           </form>
         </section>
       </aside>
-      <main style={{ flex: 1, padding: 12, overflow: "auto" }}>
+      <main className="main">
+        <section className="bloodstream" data-testid="bloodstream">
+          <div className="vein" />
+          <h3 style={{ margin: 12 }}>Bloodstream</h3>
+          <p className="muted" style={{ margin: "0 12px" }}>
+            live infusions from daemon events only
+          </p>
+          <ul data-testid="infusions">
+            {(live?.infusions || []).map((inf, i) => (
+              <li key={`${inf.ts}-${inf.seq}-${i}`}>
+                {inf.event_type} · {inf.actor} · seq {inf.seq}
+              </li>
+            ))}
+          </ul>
+          {!live?.infusions?.length && <p className="muted" style={{ margin: 12 }}>no infusions yet</p>}
+        </section>
+
+        {uiError && <div data-testid="ui-error" className="panel">{uiError}</div>}
+
         {selected && <RunPrompt key={selected} threadId={selected} token={token} onStarted={setSessionId} />}
         <h3>Thread events</h3>
         <ul>
@@ -303,12 +578,75 @@ export function App() {
               {ev.type} {ev.actor}{" "}
               {ev.session_id && <code title="session id" style={{ fontSize: 11 }}>{ev.session_id} </code>}
               <span style={{ color: "#666" }}>{eventSummary(ev.payload)}</span>
+              {ev.receipt_refs?.length ? ` · ${ev.receipt_refs.join(", ")}` : ""}
             </li>
           ))}
         </ul>
 
+        <section className="panel">
+          <h3>Tasks</h3>
+          <form onSubmit={createTask} style={{ display: "flex", gap: 4 }}>
+            <input placeholder="task title" value={taskTitle} onChange={(e) => setTaskTitle(e.target.value)} />
+            <button type="submit">Record task</button>
+          </form>
+          <ul data-testid="task-rail">
+            {tasks.map((t) => (
+              <li key={t.id}>
+                {t.id} · {t.title} · {t.status}
+              </li>
+            ))}
+          </ul>
+        </section>
+
+        <section className="panel">
+          <h3>Decisions</h3>
+          <form onSubmit={createDecision} style={{ display: "flex", gap: 4 }}>
+            <input
+              placeholder="decision title"
+              value={decisionTitle}
+              onChange={(e) => setDecisionTitle(e.target.value)}
+            />
+            <button type="submit">Record decision</button>
+          </form>
+          <ul>
+            {decisions.map((d) => (
+              <li key={d.id}>
+                {d.scope || d.text} {d.source_ref ? `· ${d.source_ref}` : ""}
+              </li>
+            ))}
+          </ul>
+        </section>
+
+        <section className="panel">
+          <h3>Approvals</h3>
+          <ul data-testid="approval-list">
+            {approvals.map((a) => (
+              <li key={a.id}>
+                {a.action} · {a.status} · {a.risk_tier}{" "}
+                {a.status === "pending" && (
+                  <>
+                    <button onClick={() => decideApproval(a.id, true)}>Approve</button>
+                    <button onClick={() => decideApproval(a.id, false)}>Deny</button>
+                  </>
+                )}
+              </li>
+            ))}
+          </ul>
+        </section>
+
+        <section className="panel">
+          <h3>Receipts</h3>
+          <ul data-testid="receipt-list">
+            {receipts.map((r) => (
+              <li key={r.id}>
+                {r.kind}: {r.reference}
+              </li>
+            ))}
+          </ul>
+        </section>
+
         {selected && (
-          <section style={{ marginTop: 16 }}>
+          <section className="panel">
             <h3>Permission mode</h3>
             <select
               value={mode}
@@ -339,36 +677,82 @@ export function App() {
             </div>
             <pre style={{ background: "#f4f4f4", padding: 8, maxHeight: 200, overflow: "auto" }} data-testid="diff-view">{diffText}</pre>
 
+            <h3 style={{ marginTop: 12 }}>Independent review</h3>
+            <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+              <input value={reviewActor} onChange={(e) => setReviewActor(e.target.value)} placeholder="reviewer actor" />
+              <input value={reviewSha} onChange={(e) => setReviewSha(e.target.value)} placeholder="head sha" />
+              <select value={reviewVerdict} onChange={(e) => setReviewVerdict(e.target.value)} data-testid="verdict-selector">
+                <option value="approve">approve</option>
+                <option value="approve_with_notes">approve_with_notes</option>
+                <option value="fail">fail</option>
+              </select>
+              <button onClick={startReview} data-testid="review-start">Start review checkout</button>
+              <button onClick={submitReview} data-testid="review-submit">Submit verdict</button>
+            </div>
+            {readiness && (
+              <div data-testid="merge-readiness">
+                ready: {String(readiness.ready)} · review: {String(readiness.review_ok)} · checks:{" "}
+                {String(readiness.checks_green)}
+                {readiness.reasons.length ? ` · ${readiness.reasons.join("; ")}` : ""}
+              </div>
+            )}
+
+            <h3 style={{ marginTop: 12 }}>Replay</h3>
+            <ol data-testid="replay-timeline">
+              {replay.map((frame) => (
+                <li key={frame.seq}>
+                  #{frame.seq} {frame.ts} {frame.event_type} {frame.actor}
+                  {frame.receipt_refs?.length ? ` · ${frame.receipt_refs.join(", ")}` : ""}
+                </li>
+              ))}
+            </ol>
+
             <h3 style={{ marginTop: 12 }}>Actions</h3>
             <div style={{ display: "flex", gap: 8 }}>
               <button onClick={() => setConfirmAction("commit")} data-testid="commit-btn">Commit</button>
               <button onClick={() => setConfirmAction("push")} data-testid="push-btn">Push</button>
               <button onClick={() => setConfirmAction("pr")} data-testid="pr-btn">PR</button>
+              <button onClick={requestMerge} data-testid="merge-btn">Merge</button>
             </div>
             {actionResult && <div style={{ fontSize: 12, marginTop: 4 }}>{actionResult}</div>}
 
             {confirmAction === "commit" && (
-              <div data-testid="confirm-dialog" style={{ border: "1px solid #999", padding: 8, marginTop: 8 }}>
-                <p>Confirm commit?</p>
-                <input placeholder="commit message" value={commitMsg} onChange={(e) => setCommitMsg(e.target.value)} />
-                <button onClick={doCommit} data-testid="confirm-yes">Yes</button>
-                <button onClick={() => setConfirmAction(null)} data-testid="confirm-no">No</button>
+              <div className="confirm-overlay">
+                <div data-testid="confirm-dialog">
+                  <p>Confirm commit?</p>
+                  <input placeholder="commit message" value={commitMsg} onChange={(e) => setCommitMsg(e.target.value)} />
+                  <button onClick={doCommit} data-testid="confirm-yes">Yes</button>
+                  <button onClick={() => setConfirmAction(null)} data-testid="confirm-no">No</button>
+                </div>
               </div>
             )}
             {confirmAction === "push" && (
-              <div data-testid="confirm-dialog" style={{ border: "1px solid #999", padding: 8, marginTop: 8 }}>
-                <p>Confirm push?</p>
-                <button onClick={doPush} data-testid="confirm-yes">Yes</button>
-                <button onClick={() => setConfirmAction(null)} data-testid="confirm-no">No</button>
+              <div className="confirm-overlay">
+                <div data-testid="confirm-dialog">
+                  <p>Confirm push?</p>
+                  <button onClick={doPush} data-testid="confirm-yes">Yes</button>
+                  <button onClick={() => setConfirmAction(null)} data-testid="confirm-no">No</button>
+                </div>
               </div>
             )}
             {confirmAction === "pr" && (
-              <div data-testid="confirm-dialog" style={{ border: "1px solid #999", padding: 8, marginTop: 8 }}>
-                <p>Confirm PR?</p>
-                <input placeholder="PR title" value={prTitle} onChange={(e) => setPrTitle(e.target.value)} />
-                <textarea placeholder="PR body" value={prBody} onChange={(e) => setPrBody(e.target.value)} />
-                <button onClick={doPr} data-testid="confirm-yes">Yes</button>
-                <button onClick={() => setConfirmAction(null)} data-testid="confirm-no">No</button>
+              <div className="confirm-overlay">
+                <div data-testid="confirm-dialog">
+                  <p>Confirm PR?</p>
+                  <input placeholder="PR title" value={prTitle} onChange={(e) => setPrTitle(e.target.value)} />
+                  <textarea placeholder="PR body" value={prBody} onChange={(e) => setPrBody(e.target.value)} />
+                  <button onClick={doPr} data-testid="confirm-yes">Yes</button>
+                  <button onClick={() => setConfirmAction(null)} data-testid="confirm-no">No</button>
+                </div>
+              </div>
+            )}
+            {confirmAction === "merge" && (
+              <div className="confirm-overlay">
+                <div data-testid="confirm-dialog">
+                  <p>Confirm merge? This stays blocked until independent review and green checks.</p>
+                  <button onClick={doMerge} data-testid="confirm-yes">Yes</button>
+                  <button onClick={() => setConfirmAction(null)} data-testid="confirm-no">No</button>
+                </div>
               </div>
             )}
           </section>

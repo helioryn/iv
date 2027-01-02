@@ -342,6 +342,14 @@ fn redact_assignments(input: &str) -> String {
                     let value = after[sep_off + 1..]
                         .trim()
                         .trim_matches(|c: char| c == ';' || c == ',' || c == '"' || c == '\'');
+                    let value = value
+                        .split_once("//")
+                        .map(|(head, _)| head)
+                        .or_else(|| value.split_once('#').map(|(head, _)| head))
+                        .unwrap_or(value)
+                        .trim()
+                        .trim_end_matches(';')
+                        .trim();
                     let value_low = value.to_ascii_lowercase();
                     if value_low == "string"
                         || value_low.starts_with("string ")

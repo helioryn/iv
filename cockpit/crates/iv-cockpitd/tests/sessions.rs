@@ -536,3 +536,49 @@ fn git_actions_wait_for_a_running_session() {
     assert_eq!(d.post(&format!("/api/sessions/{sid}/stop"), "").0, 200);
     d.wait_for("\"status\":\"stopped\"");
 }
+
+#[test]
+fn institution_routes_require_token_and_own_origin() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let t = tempfile::tempdir().unwrap();
+    let d = Daemon::start(t.path(), "true");
+    for (method, path) in [
+        ("GET", "/api/projects"),
+        ("POST", "/api/projects"),
+        ("GET", "/api/roles"),
+        ("GET", "/api/live"),
+        ("GET", "/api/live/events"),
+        ("GET", "/api/threads/x/replay"),
+        ("GET", "/api/threads/x/worktree/status"),
+        ("GET", "/api/threads/x/worktree/diff"),
+        ("POST", "/api/threads/x/commit"),
+        ("POST", "/api/threads/x/push"),
+        ("POST", "/api/threads/x/pr"),
+        ("POST", "/api/threads/x/mode"),
+        ("POST", "/api/threads/x/role"),
+        ("POST", "/api/threads/x/review/start"),
+        ("POST", "/api/threads/x/review"),
+        ("POST", "/api/threads/x/checks"),
+        ("GET", "/api/threads/x/merge-readiness"),
+        ("POST", "/api/threads/x/merge"),
+        ("GET", "/api/tasks"),
+        ("POST", "/api/tasks/x"),
+        ("GET", "/api/decisions"),
+        ("GET", "/api/approvals"),
+        ("POST", "/api/approvals/x/decide"),
+        ("GET", "/api/receipts"),
+        ("POST", "/api/records/rebuild"),
+        ("GET", "/api/gh/preflight"),
+    ] {
+        // Unauthenticated checks can be rejected before a request body is read;
+        // send an empty body so the early response cannot race a TCP reset.
+        assert_eq!(d.request(method, path, "", "").0, 401, "{method} {path}");
+        let mut s = TcpStream::connect(("127.0.0.1", d.port)).unwrap();
+        write!(s, "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: http://127.0.0.1:1\r\nAuthorization: Bearer {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", d.token).unwrap();
+        let mut out = String::new();
+        s.read_to_string(&mut out).unwrap();
+        assert!(out.starts_with("HTTP/1.1 403"), "{method} {path}");
+    }
+    let q = format!("/api/live/events?token={}", d.token);
+    assert_eq!(d.request("GET", &q, "", "").0, 401);
+}

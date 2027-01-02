@@ -1,0 +1,123 @@
+:root {
+  color: #1b2430;
+  background: #f4f7fb;
+  font-family: "Segoe UI", sans-serif;
+}
+
+body {
+  margin: 0;
+}
+
+.drip-shell {
+  display: flex;
+  height: 100vh;
+}
+
+.bag {
+  width: 300px;
+  border-right: 1px solid #c9d4e3;
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  overflow: auto;
+  background: #eef4fb;
+}
+
+.main {
+  flex: 1;
+  padding: 12px;
+  overflow: auto;
+}
+
+.bloodstream {
+  position: relative;
+  min-height: 180px;
+  border: 1px solid #b7c6d8;
+  border-radius: 12px;
+  background: linear-gradient(#f8fbff, #e7eef8);
+  overflow: hidden;
+  padding-bottom: 18px;
+}
+
+.vein {
+  position: absolute;
+  left: 8%;
+  right: 8%;
+  bottom: 10px;
+  height: 8px;
+  border-radius: 999px;
+  background: #c4454d;
+  opacity: 0.35;
+  pointer-events: none;
+  z-index: 0;
+}
+
+.bloodstream > *:not(.vein) {
+  position: relative;
+  z-index: 1;
+}
+
+.confirm-overlay {
+  position: fixed;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.45);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 20;
+}
+
+.confirm-overlay > div {
+  background: #fff;
+  padding: 16px;
+  border-radius: 8px;
+  min-width: 280px;
+}
+
+.cell {
+  display: inline-block;
+  min-width: 64px;
+  margin: 4px;
+  padding: 6px 4px;
+  border: 1px solid #9aadc2;
+  border-radius: 999px;
+  text-align: center;
+  font-size: 11px;
+  background: #fff;
+}
+
+.cell.active {
+  border-color: #c4454d;
+  box-shadow: 0 0 0 2px rgba(196, 69, 77, 0.15);
+}
+
+.bag-meter {
+  height: 12px;
+  background: #d9e3ef;
+  border-radius: 999px;
+  overflow: hidden;
+}
+
+.bag-meter > span {
+  display: block;
+  height: 100%;
+  background: #c4454d;
+}
+
+.muted {
+  color: #5b6b7c;
+  font-size: 12px;
+}
+
+.panel {
+  border: 1px solid #d5deea;
+  border-radius: 8px;
+  padding: 8px;
+  margin-top: 12px;
+  background: #fff;
+}
+
+button, input, select, textarea {
+  font: inherit;
+}
